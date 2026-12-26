@@ -13,7 +13,8 @@
 //!   point, because ours is quieter and looks the same: the reference's pointer cannot move, so its
 //!   pick changes nothing visible.
 //!
-//! Taken: the button planes ([`swallow`]), the raw message queues, the mouse accumulators, and the
+//! Taken: the button planes ([`swallow`]), the touch plane ([`swallow_touches`]), the raw message
+//! queues, the mouse accumulators, and the
 //! window's cursor position, blanked so every hit-test takes its pointer-outside-the-window path
 //! ([`CoveredPointer`]). Not taken: synthetic probe input, written in `Update` or ordered after
 //! [`CoverInput`]. The cursor art (the plain arrow) lives in [`crate::cursor`]. There is no dev
@@ -23,6 +24,7 @@ use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::input::mouse::{
     AccumulatedMouseMotion, AccumulatedMouseScroll, MouseButtonInput, MouseMotion, MouseWheel,
 };
+use bevy::input::touch::{TouchInput, Touches};
 use bevy::math::DVec2;
 use bevy::prelude::*;
 use bevy::window::{CursorLeft, CursorMoved, PrimaryWindow};
@@ -79,6 +81,21 @@ where
     input.release_all();
 }
 
+/// `swallow` for touch ([`Touches`]): an arrival is erased edge and all, and a touch held from
+/// before the cover is released once with a real edge, so a gesture in flight unwinds — the same
+/// shape the key plane takes. The released remnant of an erased arrival hands a phantom release
+/// edge to a finger no consumer ever classified, which every touch reader ignores by id.
+fn swallow_touches(touches: &mut Touches) {
+    for id in touches
+        .iter_just_pressed()
+        .map(|t| t.id())
+        .collect::<Vec<_>>()
+    {
+        touches.clear_just_pressed(id);
+    }
+    touches.release_all();
+}
+
 /// `swallow` for a non-`Copy` button type (`ButtonInput<Key>`).
 fn swallow_cloned<T>(input: &mut ButtonInput<T>)
 where
@@ -100,6 +117,7 @@ struct RawInput<'w> {
     motion: ResMut<'w, Messages<MouseMotion>>,
     wheel: ResMut<'w, Messages<MouseWheel>>,
     moved: ResMut<'w, Messages<CursorMoved>>,
+    touch: ResMut<'w, Messages<TouchInput>>,
 }
 
 impl RawInput<'_> {
@@ -109,6 +127,7 @@ impl RawInput<'_> {
         self.motion.clear();
         self.wheel.clear();
         self.moved.clear();
+        self.touch.clear();
     }
 }
 
@@ -141,6 +160,7 @@ fn swallow_input_under_the_cover(
     mut window: Query<&mut Window, With<PrimaryWindow>>,
     mut departures: MessageReader<CursorLeft>,
     mut buttons: Buttons,
+    mut touches: ResMut<Touches>,
     mut raw: RawInput,
 ) {
     // Read before anything below writes it: bevy_winit has already applied this frame's cursor
@@ -172,6 +192,7 @@ fn swallow_input_under_the_cover(
     }
 
     buttons.swallow_all();
+    swallow_touches(&mut touches);
     raw.drain();
 
     // Re-stash before blanking so the stash tracks the real cursor through the load.

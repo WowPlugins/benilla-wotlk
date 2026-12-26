@@ -128,6 +128,11 @@ impl PluginGroup for GamePlugins {
             .add(crate::go_difficulty::plugin)
             .add(crate::occlusion::OcclusionPlugin)
             .add(crate::scene_keys::plugin)
+            // Raises the Android soft keyboard while a text field has focus; a noop elsewhere.
+            .add(crate::android_keyboard::AndroidKeyboardPlugin)
+            // The touch arbiter (`crate::touch`): the resources the input pass, the mover and the
+            // camera read. Ahead of the input pass by its own ordering.
+            .add(crate::touch::TouchPlugin)
             .add(PlayerPlugin)
             .add(crate::screen_fade::ScreenFadePlugin)
             // After PlayerPlugin, whose `control` it overrides in the same stage.

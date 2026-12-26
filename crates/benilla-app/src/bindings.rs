@@ -128,6 +128,43 @@ pub(crate) struct BindingsState {
     /// The last bit-clearing Stop's keep-smoothing argument: `CameraOrSelectOrMoveStop`'s sticky
     /// flag, false from every other Stop.
     keep_smoothing: bool,
+    /// The touch layer's held sources ([`TouchAxes`]), synced by the pass's head each frame.
+    touch: TouchAxes,
+}
+
+/// The virtual stick's and swipe-look's contributions (`crate::touch`): a HELD source riding the
+/// same bits a Lua `Start` sets, synced by the input pass's head and never a key-down edge — no
+/// binding body runs for it, so it cannot trip an autorun or cast cancel, which read the press
+/// edges alone. `clear_held` and the window-deactivate sweep leave it alone: a finger still down
+/// keeps walking across both, as a held key does not survive the sweep either way it lands.
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct TouchAxes {
+    /// The stick's forward deflection (`MOVEFORWARD`'s bit `0x10`).
+    pub(crate) forward: bool,
+    /// Backward (`0x20`).
+    pub(crate) backward: bool,
+    /// Strafe left (`0x40`) — the stick's lateral axis is always-strafe (`Q`/`E`'s job), never
+    /// the turn keys, which only strafe under the look (`A`/`D`'s).
+    pub(crate) strafe_left: bool,
+    /// Strafe right (`0x80`).
+    pub(crate) strafe_right: bool,
+    /// One look finger held: the turn channel, the right button's job (`0x1`).
+    pub(crate) look_turn: bool,
+    /// Two or more look fingers held: the orbit channel, the left button's job (`0x2`); the turn
+    /// bit drops so the two never ride together, which would read as the both-button run.
+    pub(crate) look_orbit: bool,
+}
+
+impl TouchAxes {
+    /// The bits of the input-control's word these hold.
+    fn word(self) -> u32 {
+        u32::from(self.forward) << 4
+            | u32::from(self.backward) << 5
+            | u32::from(self.strafe_left) << 6
+            | u32::from(self.strafe_right) << 7
+            | u32::from(self.look_turn)
+            | u32::from(self.look_orbit) << 1
+    }
 }
 
 /// The physical input a latch waits on: a keyboard key by its code, not its name, so its release
@@ -144,9 +181,23 @@ impl BindingsState {
     pub(crate) fn keep_smoothing(&self) -> bool {
         self.keep_smoothing
     }
-    /// Is a held bit set right now (the reference's input-control flag word)?
+    /// The touch layer's frame state, written by the input pass's head ([`run_input_pass`]) ahead
+    /// of the pass and of every consumer of the held bits.
+    pub(crate) fn set_touch_axes(&mut self, t: TouchAxes) {
+        self.touch = t;
+    }
+    /// Is a held bit set right now (the reference's input-control flag word)? The stick's
+    /// deflections ride the movement bits as held sources ([`TouchAxes`]): a touch reader and a
+    /// key down on the same command walk together, and a `Stop` clears the key's bit only.
     pub(crate) fn pressed(&self, i: Input) -> bool {
-        self.held.contains(&i)
+        let held = self.held.contains(&i);
+        match i {
+            Input::MoveForward => held || self.touch.forward,
+            Input::MoveBackward => held || self.touch.backward,
+            Input::StrafeLeft => held || self.touch.strafe_left,
+            Input::StrafeRight => held || self.touch.strafe_right,
+            _ => held,
+        }
     }
 
     /// Both mouse bits held by their Lua Starts, the both-button run: MOVEANDSTEER's body
@@ -177,6 +228,7 @@ impl Plugin for BindingsPlugin {
                 // come with the load. The pass runs at the glue screens too, its world half only
                 // in the world.
                 run_input_pass
+                    .after(crate::touch::TouchInputSet)
                     .in_set(crate::ui_script::UiPress)
                     .in_set(crate::ui_script::PointerArbiter)
                     .in_set(BindingSet),
@@ -630,6 +682,9 @@ fn taken_in_order(keys: Vec<KeyboardInput>, p: &mut DispatchInputs) -> Vec<Taken
 pub(crate) struct DispatchLocals {
     same_vm: crate::ui_script::VmMemo<bool>,
     notches: WheelNotches,
+    /// Whether the touch layers held a look session last frame: the swipe's engage reads as the
+    /// rising edge of this.
+    touch_look_held: bool,
 }
 
 /// The input pass (`0x480410` at `0x47f12d`): it takes the frame's input messages one at a time in
@@ -649,13 +704,70 @@ pub(crate) fn run_input_pass(
 ) {
     use crate::ui_script::UiWalk;
     // The pass's messages in the window's order, and the modifier word ahead of the first.
-    let (events, mut mods) = {
+    let (mut events, mut mods) = {
         let mut p = inputs.get_mut(world);
         let keyboard: Vec<KeyboardInput> = p.keyboard.read().cloned().collect();
         let events = taken_in_order(keyboard, &mut p);
         let mods = ModWord::before(&p.keys, &events);
         (events, mods)
     };
+    // ── Touch (Android) ── the arbiter's per-frame outputs enter the pass here, ahead of the
+    // UI's head: the stick rides the bindings' held word ([`TouchAxes`], read by the mover and
+    // the camera's word gates the frame over), a swipe becomes one relative move of the look
+    // (`Taken::Look`, the same message the mouse's device motions take), a tap on the UI becomes
+    // a left click's two edges (`Taken::Button`), and a swipe's first frame engages the look
+    // session whose word the bits below hold. One look finger is the turn channel (the right
+    // button's job), two or more the orbit (the left's); their bit set is one or the other, so
+    // they never read as the both-button run. A finger lifting drops the bits, and the frame's
+    // look session sees the word lose its mouse bit — the same path a released button takes —
+    // whose last clear ends the session with its keep-smoothing argument.
+    let look = world
+        .get_resource::<crate::touch::TouchLook>()
+        .copied()
+        .unwrap_or_default();
+    let pointer = world
+        .get_resource::<crate::touch::TouchPointer>()
+        .copied()
+        .unwrap_or_default();
+    let mv = world
+        .get_resource::<crate::touch::TouchMove>()
+        .copied()
+        .unwrap_or_default();
+    {
+        let look_turn = look.active && look.finger_count == 1;
+        let look_orbit = look.active && look.finger_count >= 2;
+        if let Some(mut binds) = world.get_resource_mut::<BindingsState>() {
+            binds.set_touch_axes(crate::bindings::TouchAxes {
+                forward: mv.forward,
+                backward: mv.backward,
+                strafe_left: mv.strafe_left,
+                strafe_right: mv.strafe_right,
+                look_turn,
+                look_orbit,
+            });
+        }
+        // The session's engage is the rising edge, the reference's own engage inside the Start
+        // call (`0x6047e0` at `0x5fa264`); the falling edge rides the word through the frame's
+        // look session, which disengages a held button the word no longer holds.
+        let held = look_turn || look_orbit;
+        if held && !locals.touch_look_held {
+            crate::player::camera::engage_look_in_call(world, look_turn);
+        }
+        locals.touch_look_held = held;
+        // The swipe as one relative move, ahead of the tap's edges: the same order the window's
+        // own motion and buttons arrive in.
+        if look.active && look.delta != Vec2::ZERO {
+            events.push(Taken::Look(look.delta));
+        }
+        for (edge, state) in [
+            (pointer.just_pressed, ButtonState::Pressed),
+            (pointer.just_released, ButtonState::Released),
+        ] {
+            if edge {
+                events.push(Taken::Button(MouseButton::Left, state));
+            }
+        }
+    }
     let mut ui = UiWalk::begin(world, ui_inputs, &mut ui_locals, mods, &events);
     let in_world = world
         .get_resource::<State<crate::char_select::ClientState>>()

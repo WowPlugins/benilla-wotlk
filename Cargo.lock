@@ -159,7 +159,6 @@ dependencies = [
  "ndk-context",
  "ndk-sys 0.6.0+11769913",
  "num_enum",
- "simd_cesu8",
  "thiserror 2.0.18",
 ]
 
@@ -500,6 +499,15 @@ name = "benilla-adt"
 version = "0.1.0"
 dependencies = [
  "benilla-bytes",
+]
+
+[[package]]
+name = "benilla-android"
+version = "0.1.0"
+dependencies = [
+ "benilla-app",
+ "benilla-buildstamp",
+ "bevy",
 ]
 
 [[package]]

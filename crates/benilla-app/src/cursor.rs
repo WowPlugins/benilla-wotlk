@@ -370,6 +370,7 @@ impl Plugin for CursorPlugin {
                 // The device's cursor draw, over every presented frame (`0x687a90`), last in the
                 // frame's paint: the cursor's quad is packed with the layers'.
                 other::place_software_cursor
+                    .in_set(SoftwareCursorPaint)
                     .in_set(crate::screen_layer::LayerPaints)
                     .in_set(crate::game_loop::RenderStep::Layers)
                     .run_if(resource_exists::<crate::video::VideoConfig>)
@@ -382,6 +383,9 @@ impl Plugin for CursorPlugin {
 /// `gxCursor` off the OS cursor is a transparent image and the cursor draws in the frame instead,
 /// at the pointer, as the reference's device draws its cursor texture over each frame it presents
 /// (`0x687a90`), so it moves at the frame rate.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct SoftwareCursorPaint;
+
 #[cfg(not(target_os = "macos"))]
 mod other {
     use super::{cursor_path, payload_icon, CURSOR_STEMS};

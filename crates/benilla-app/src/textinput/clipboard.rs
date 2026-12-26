@@ -19,6 +19,10 @@ trait Pasteboard {
     fn name(&self) -> &'static str;
 }
 
+/// The desktop pasteboards: macOS, Windows, and Linux/X11 (the Wayland half is below). arboard
+/// has no Android backend at all, so a phone build never compiles this leg; [`NoClipboard`]
+/// stands in there until a JNI ClipboardManager shim exists.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 impl Pasteboard for arboard::Clipboard {
     fn read_text(&mut self) -> Result<Option<String>, String> {
         // `ContentNotAvailable` is arboard's empty clipboard, not a failure.
@@ -42,6 +46,27 @@ impl Pasteboard for arboard::Clipboard {
         } else {
             "arboard/x11"
         }
+    }
+}
+
+/// Android/iOS: no OS clipboard backend yet (arboard has none, and no JNI ClipboardManager shim
+/// exists). A no-op backend stands in, so EditBox copy/cut/paste chords log a name and do
+/// nothing instead of failing to compile.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+struct NoClipboard;
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+impl Pasteboard for NoClipboard {
+    fn read_text(&mut self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn write_text(&mut self, _text: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn name(&self) -> &'static str {
+        "none (no OS clipboard on this platform)"
     }
 }
 
@@ -85,7 +110,8 @@ pub(crate) fn wayland_display(handle: Option<&RawHandleWrapper>) -> Option<*mut 
     }
 }
 
-/// Off the Wayland-capable platforms the backend is always [`arboard`].
+/// Off the Wayland-capable platforms the backend is [`arboard`] (desktop) or [`NoClipboard`]
+/// (the phones, where arboard has no backend).
 #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "android")))))]
 pub(crate) fn wayland_display(_handle: Option<&RawHandleWrapper>) -> Option<*mut c_void> {
     None
@@ -139,6 +165,7 @@ impl HostClipboard {
         self.opened = true;
         self.backend = match wl_display {
             Some(display) => Some(open_wayland(display)),
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             None => match arboard::Clipboard::new() {
                 Ok(clipboard) => Some(Box::new(clipboard)),
                 Err(e) => {
@@ -146,6 +173,8 @@ impl HostClipboard {
                     None
                 }
             },
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            None => Some(Box::new(NoClipboard)),
         };
         if let Some(backend) = &self.backend {
             info!("clipboard: {}{}", backend.name(), session_note());

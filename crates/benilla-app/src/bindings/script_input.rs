@@ -52,7 +52,8 @@ fn held_input(input: HeldInput) -> Input {
 }
 
 impl BindingsState {
-    /// The held bits of the input control's word (`[InputControl+4]`).
+    /// The held bits of the input control's word (`[InputControl+4]`), with the touch layers' own
+    /// held bits over them ([`TouchAxes::word`]).
     pub(crate) fn control_word(&self) -> u32 {
         self.held
             .iter()
@@ -69,6 +70,7 @@ impl BindingsState {
                 Input::Descend => HeldInput::Descend.bit(),
             })
             .fold(0, |w, b| w | b)
+            | self.touch.word()
     }
 
     /// The input control's world enter clears every held bit, the started ones too (`0x5fa450` at

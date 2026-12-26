@@ -228,6 +228,16 @@ const CENSUS: &[(&str, &str)] = &[
     // The input pass (`0x480410`): every key and click, in arrival order, its UI handlers then its
     // binding (`bindings::run_input_pass`).
     ("benilla_app::bindings::", "Input"),
+    // The touch arbiter (Android; `WOW_TOUCH=1` on a desktop): one pass, before the input pass,
+    // that decides per finger what it drives (stick / UI pointer / camera look).
+    ("benilla_app::touch::classify_touches", "Input"),
+    // The Android soft keyboard's driver: the focus the layer update's tick resolved raises and
+    // lowers the IME in the same paint's drain, everywhere it compiles (the desktop runs it too;
+    // it just never fires).
+    (
+        "benilla_app::android_keyboard::drive_soft_keyboard",
+        "Paint/LayerUpdate",
+    ),
     ("benilla_app::sound::toggle_mute", "Input"),
     ("benilla_app::debug_panel::", "Input"),
     ("benilla_app::ui_chat::", "Input"),
@@ -669,6 +679,9 @@ const POST_CENSUS: &[(&str, &str)] = &[
     // cursor; every layer's quads packed after their paints (`0x4a8720`).
     ("benilla_app::ui_pass::rebuild_ui_mesh", "Render/Layers"),
     ("benilla_app::loading_screen::", "Render/Layers"),
+    // The floating stick's paint: three quads appended to the UI pass's overlay lane, above the
+    // FrameXML frames' keys and below the capture's cursor icon (`u64::MAX`).
+    ("benilla_app::touch::joystick::drive_stick", "Render/Layers"),
     ("benilla_app::game_tip::", "Render/Layers"),
     ("benilla_app::screen_fade::", "Render/Layers"),
     ("benilla_app::cinematic::feed_ui", "Render/Layers"),

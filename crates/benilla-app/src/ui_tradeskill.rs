@@ -322,6 +322,10 @@ impl Plugin for UiTradeSkillPlugin {
                 // the frame's keys and tick.
                 drain_trade_skill
                     .in_set(crate::ui_script::UiPress)
+                    // The touch arbiter's tap enters the same press pass as new input, and this
+                    // drains the last pass's cast edges ahead of it (`0x47f149` before `0x47f12d`):
+                    // the same order the reference runs its queued recasts before its input.
+                    .after(crate::touch::TouchInputSet)
                     .before(crate::bindings::BindingSet),
             );
     }

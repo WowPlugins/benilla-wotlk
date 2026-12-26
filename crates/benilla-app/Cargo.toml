@@ -19,8 +19,6 @@ trace_chrome = ["bevy/trace_chrome"]
 
 [dependencies]
 anyhow.workspace = true
-# The EditBox clipboard, on the main thread as NSPasteboard requires; bevy_egui's 3.x.
-arboard = "3"
 benilla-ui = { path = "../benilla-ui" }
 benilla-cinematics = { path = "../benilla-cinematics" }
 bevy.workspace = true
@@ -128,6 +126,31 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_WindowsProgramming",
     "Win32_UI_Input_KeyboardAndMouse",
 ] }
+
+# arboard has no Android backend at all (its linux module is `cfg(not(target_os = "android"))`,
+# and there is no android module anywhere in the crate), so an unconditional `arboard = "3"` in
+# [dependencies] fails to compile on aarch64-linux-android with "cannot find `Clipboard` in
+# `platform`" etc. — not a runtime gap, a missing type. Moved here so a phone build never asks
+# for it; `textinput/clipboard.rs`'s arboard impl block and its one call site are `#[cfg(not(any(
+# target_os = "android", target_os = "ios")))]` to match, with a no-op backend standing in for
+# Android until a JNI ClipboardManager shim exists.
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+# The EditBox clipboard, on the main thread as NSPasteboard requires; bevy_egui's 3.x.
+arboard = "3"
+
+# Android: turns on bevy_winit's NativeActivity backend, which is what makes
+# `bevy::android::ANDROID_APP` exist at all (crates/benilla-android reads it — see its
+# src/lib.rs). Cargo unifies feature sets across every place a workspace names the same
+# dependency at the same version, so this ADDS the feature on top of whatever
+# `[workspace.dependencies] bevy = ...` already specifies rather than replacing it — no version
+# given here on purpose, so it can never drift from the workspace pin.
+#
+# `android-native-activity`, not `android-game-activity`: NativeActivity is the older, simpler
+# activity class and the one `benilla-android`'s scaffold targets, and the one cargo-apk builds
+# against with no extra Gradle/Java. The workspace's bevy feature list already leaves
+# `android-game-activity` out, so the union carries exactly one of the two.
+[target.'cfg(target_os = "android")'.dependencies]
+bevy = { workspace = true, features = ["android-native-activity"] }
 
 # The login cycle's fake realmd runs the server half of SRP6 (`net::io::cycle_tests`).
 [dev-dependencies]

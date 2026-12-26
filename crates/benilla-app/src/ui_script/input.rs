@@ -27,6 +27,9 @@ pub(crate) struct PointerFeed<'w> {
     synthetic: Res<'w, super::SyntheticPointer>,
     /// A capture owns the pointer ([`super::CapturePointerPinned`]): no OS cursor in the shot.
     capture_pinned: Res<'w, super::CapturePointerPinned>,
+    /// The UI finger as `crate::touch` arbitrates it, absent in a harness without a touch layer;
+    /// its release frame still carries `pos`.
+    touch: Option<Res<'w, crate::touch::TouchPointer>>,
 }
 
 impl PointerFeed<'_> {
@@ -188,6 +191,9 @@ impl UiWalk {
             return None;
         };
         let (focused, cursor, height, wl_display) = window?;
+        // Touch (Android): the UI finger stands in for a missing cursor, and still resolves on
+        // its release frame — the release half of a tap reads the same point its press did.
+        let touch = p.pointer.touch.as_deref().and_then(|t| t.pos);
         let moved = messages.iter().any(|m| matches!(m, Taken::Pointer(_)));
         // The pointer where the pass begins. The headless hover probe's aim stands in for a missing
         // cursor, so `PointerOverUi` rises and falls over a panel in an automated run as it does
@@ -195,7 +201,7 @@ impl UiWalk {
         let pointer = if moved {
             locals.pointer
         } else {
-            cursor.or_else(crate::target::hover_probe_point)
+            cursor.or(touch).or_else(crate::target::hover_probe_point)
         };
         // One call into the engine with the `World` lent.
         macro_rules! lua {

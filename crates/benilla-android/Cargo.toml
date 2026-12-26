@@ -1,0 +1,94 @@
+[package]
+name = "benilla-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = """The Android entry point: a #[bevy_main] fn main() in a cdylib, matching bevy's \
+    own maintained mobile example. The macro generates the real android_main/AndroidApp/ANDROID_APP \
+    plumbing itself; this crate only sets WOW_DATA/BENILLA_HOME before calling the same \
+    benilla_app::run() the desktop `benilla` launcher calls. Keep the desktop crate's bin \
+    untouched -- this is a parallel entry point, not a replacement, so `cargo dev` on desktop \
+    stays unaffected."""
+
+[lints]
+workspace = true
+
+# Android needs a cdylib the JVM/NativeActivity loads (libbenilla_android.so), not a bin target.
+# cargo-apk specifically requires a cdylib; the desktop `benilla` crate's bin stays as the sole
+# desktop entry point.
+[lib]
+name = "benilla_android"
+crate-type = ["cdylib"]
+
+[dependencies]
+# `default-features = false` for the same reason crates/benilla/Cargo.toml gives: without it,
+# this crate's own defaults would compile the full dev tree regardless of what
+# `--no-default-features` says at the top level. The player-build gate must be explicit at every
+# entry point, not just the desktop one.
+benilla-app = { path = "../benilla-app", default-features = false }
+
+# Needed directly (not just transitively through benilla-app) for `bevy::prelude::bevy_main` --
+# the attribute macro this crate's src/lib.rs uses on its `fn main()`. `default-features = false`
+# here too, matching benilla-app's own pin. The workspace's shared `[workspace.dependencies] bevy`
+# entry supplies the version and feature list; this just opts in.
+bevy.workspace = true
+
+[build-dependencies]
+benilla-buildstamp = { path = "../benilla-buildstamp" }
+
+# Read by `cargo apk build` (see docs/android-port.md) to generate AndroidManifest.xml and package
+# the APK -- there is no hand-written manifest anywhere in this crate; this section IS the
+# manifest's source of truth for a cargo-apk build.
+#
+# Shaped against bevy's own maintained `examples/mobile/Cargo.toml` (which benilla-twow confirmed
+# field-for-field before shipping this same scaffold; its annotations on each field carry over).
+[package.metadata.android]
+package = "com.benilla.wotlk"
+apk_name = "benilla"
+# aarch64 only for the first pass; add "armv7-linux-androideabi" back once aarch64 alone is
+# confirmed working end to end.
+build_targets = ["aarch64-linux-android"]
+# Strips debug symbols from the shared library, shrinking the APK; remove if a debug build needs
+# symbols for on-device gdb.
+strip = "strip"
+# UNSET on purpose, unlike bevy's example (which points these at its own `assets/` folder): all of
+# benilla's assets are compiled into the binary via `include_dir` or fetched from the player's own
+# WOWDATA/benilla-config at runtime (this crate's src/lib.rs) -- there is no separate assets
+# folder for cargo-apk to bundle. Leave `assets`/`resources` absent unless that changes.
+
+[package.metadata.android.sdk]
+# bevy's example pins 31 as the known-working starting point; this SDK has platforms android-34
+# and android-37 installed but not 31, so the target starts at 34 -- a deliberate raise in the
+# direction the 31 note anticipates (target_sdk declares runtime behaviour, higher is safe),
+# verified to build and package. Raise further only with a platform installed.
+target_sdk_version = 34
+# cpal's Android backend links `-laaudio` UNCONDITIONALLY -- it has no Oboe/OpenSL ES fallback
+# path, so the crate simply requires AAudio to exist at link time, and AAudio joined the NDK
+# sysroot at API level 26 (Android 8.0). Below 26 the link fails outright:
+#   ld.lld: error: unable to find library -laaudio
+# 26 is the floor cpal's chosen backend imposes, not a preference picked here. (benilla-twow hit
+# exactly this failure at cargo-apk's default 23.)
+min_sdk_version = 26
+
+# cargo-apk (confirmed against the 0.10 line benilla-twow pins, `cargo install cargo-apk
+# --locked`) only emits a `<uses-permission>` into the generated manifest for what's listed here;
+# nothing else in this file implies INTERNET, and no dependency's own manifest fragment merges one
+# in either (cargo-apk 0.10 has no manifest merging step at all -- this file is the WHOLE source
+# of truth for what ends up in the APK). Without this entry the installed app has no network
+# access whatsoever: realmlist/login connect over a plain TCP socket (`benilla-app`'s net layer),
+# and Android denies socket() with EACCES for any app lacking this permission.
+[[package.metadata.android.uses_permission]]
+name = "android.permission.INTERNET"
+
+# Not strictly required to open a socket, but the net layer commonly checks
+# reachability/connectivity type via it before attempting a connection; harmless to include even
+# if nothing currently reads it.
+[[package.metadata.android.uses_permission]]
+name = "android.permission.ACCESS_NETWORK_STATE"
+
+[package.metadata.android.application]
+label = "Benilla"
+# No `icon` line: bevy's example points this at its own `@mipmap/ic_launcher`, which lives in a
+# `resources` folder this crate doesn't have (see the note above). Add an icon + the matching
+# `resources = "..."` path together once real app assets exist -- cargo-apk's default (no icon
+# entry) is fine for a first "does it build and open a window" pass.

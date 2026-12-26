@@ -35,6 +35,7 @@ pub const MAIN_THREAD_STACK: usize = 8 << 20;
 
 mod account_data;
 pub mod addon_harness;
+mod android_keyboard;
 mod area;
 mod area_poi;
 mod area_trigger;
@@ -43,6 +44,7 @@ mod asset_churn;
 mod async_clock;
 mod aura_visual;
 mod auto_combat;
+mod touch;
 mod bindings;
 mod blob_shadow;
 mod bowstring;

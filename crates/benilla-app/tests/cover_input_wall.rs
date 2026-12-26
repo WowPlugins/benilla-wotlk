@@ -32,6 +32,8 @@ const VERDICTS: &[(&str, Verdict)] = &[
     ("CursorMoved", Swallowed),
     ("AccumulatedMouseMotion", Swallowed),
     ("AccumulatedMouseScroll", Swallowed),
+    ("Touches", Swallowed),
+    ("TouchInput", Swallowed),
     // The pointer position is a field, not a message; the cover blanks it.
     ("cursor_position", Swallowed),
     ("physical_cursor_position", Swallowed),
