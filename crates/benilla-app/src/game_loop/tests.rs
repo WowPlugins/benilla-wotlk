@@ -231,13 +231,17 @@ const CENSUS: &[(&str, &str)] = &[
     // The touch arbiter (Android; `WOW_TOUCH=1` on a desktop): one pass, before the input pass,
     // that decides per finger what it drives (stick / UI pointer / camera look).
     ("benilla_app::touch::classify_touches", "Input"),
-    // The Android soft keyboard's driver: the focus the layer update's tick resolved raises and
-    // lowers the IME in the same paint's drain, everywhere it compiles (the desktop runs it too;
-    // it just never fires).
+    // The Android soft keyboard's toggle: the overlay button's tap flips the IME in the same
+    // input frame, everywhere it compiles (the desktop runs it too; it just never fires).
+    ("benilla_app::android_keyboard::toggle_keyboard", "Input"),
+    // The native settings screen's three inputs (the overlay's open tap, the modal field's keys,
+    // the modal taps), in the same input frame their messages arrive.
     (
-        "benilla_app::android_keyboard::drive_soft_keyboard",
-        "Paint/LayerUpdate",
+        "benilla_app::android_settings::open_or_close",
+        "Input",
     ),
+    ("benilla_app::android_settings::take_typed", "Input"),
+    ("benilla_app::android_settings::take_taps", "Input"),
     ("benilla_app::sound::toggle_mute", "Input"),
     ("benilla_app::debug_panel::", "Input"),
     ("benilla_app::ui_chat::", "Input"),
@@ -682,6 +686,13 @@ const POST_CENSUS: &[(&str, &str)] = &[
     // The floating stick's paint: three quads appended to the UI pass's overlay lane, above the
     // FrameXML frames' keys and below the capture's cursor icon (`u64::MAX`).
     ("benilla_app::touch::joystick::drive_stick", "Render/Layers"),
+    // The overlay buttons' paint (keyboard + settings toggles) and the native settings screen's
+    // modal panel, the same append lane one z-band apart.
+    (
+        "benilla_app::touch::overlay::drive_overlay_paint",
+        "Render/Layers",
+    ),
+    ("benilla_app::android_settings::paint", "Render/Layers"),
     ("benilla_app::game_tip::", "Render/Layers"),
     ("benilla_app::screen_fade::", "Render/Layers"),
     ("benilla_app::cinematic::feed_ui", "Render/Layers"),

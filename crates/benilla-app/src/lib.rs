@@ -35,7 +35,12 @@ pub const MAIN_THREAD_STACK: usize = 8 << 20;
 
 mod account_data;
 pub mod addon_harness;
+/// The hand-written JNI shims for the device surfaces `android-activity` does not bind (the IME's
+/// real visibility, the display cutout). `pub`: `benilla-android`'s entry point sets the cutout
+/// mode before `run()`.
+pub mod android_jni;
 mod android_keyboard;
+mod android_settings;
 mod area;
 mod area_poi;
 mod area_trigger;

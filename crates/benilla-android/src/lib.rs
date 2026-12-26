@@ -50,8 +50,33 @@ fn read_line(dir: &std::path::Path, name: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The device-window posture, set once at startup, before the first frame:
+///
+/// * `FLAG_KEEP_SCREEN_ON` — the client is a game played with both thumbs; the screen going dark
+///   mid-play is not a state it can ride through. On the first device run, the screen's own
+///   timeout fired while the client sat in the background-load lull, the pause handoff outlived
+///   the system's 5-second focus-event budget, and the system killed the process as an ANR. The
+///   flag removes the trigger: while the window is visible the screen stays on, exactly as the
+///   stock client (and every game) does. A deliberate power press still pauses the app.
+/// * `layoutInDisplayCutoutMode = short_edges` ([`benilla_app::android_jni::
+///   set_cutout_short_edges`]) — draw under the camera notch instead of leaving the system's
+///   black pillar at one screen edge.
+#[cfg(target_os = "android")]
+fn set_device_window_mode() {
+    use bevy::android::android_activity::WindowManagerFlags;
+    if let Some(app) = bevy::android::ANDROID_APP.get() {
+        app.set_window_flags(WindowManagerFlags::KEEP_SCREEN_ON, WindowManagerFlags::empty());
+    }
+    benilla_app::android_jni::set_cutout_short_edges();
+}
+
+/// Desktop has no device window posture; the split keeps `main()` free of cfg noise.
+#[cfg(not(target_os = "android"))]
+fn set_device_window_mode() {}
+
 #[bevy::prelude::bevy_main]
 fn main() {
+    set_device_window_mode();
     // Desktop has a real shell environment; Android has none. `std::env::set_var` still works —
     // it's process-local state, not a shell feature — so setting it here, first thing, is
     // sufficient; nothing downstream needs to know it's running on Android instead of reading a
@@ -112,6 +137,13 @@ fn main() {
     // verbatim (`realmlist.rs`), never persisted anywhere. An IPv6 literal is written bare —
     // `2001:db8::1:3724` splits on the *last* colon, so a bare literal with a port works — or
     // without a port, where the protocol's `AUTH_PORT` applies.
+    //
+    // `$WOW_HOST_FILE` names this file for the native settings screen (`android_settings.rs`),
+    // whose Save rewrites it: the screen edits exactly what this startup read. Set before
+    // `run()`, unconditionally — the screen only writes when it saves, and the path existing
+    // costs nothing on a desktop test where the screen is unreachable anyway.
+    let host_file = base.join(HOST_FILE);
+    std::env::set_var("WOW_HOST_FILE", &host_file);
     if let Some(host) = read_line(&base, HOST_FILE) {
         std::env::set_var("WOW_HOST", host);
     }

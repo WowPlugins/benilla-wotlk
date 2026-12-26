@@ -540,6 +540,7 @@ dependencies = [
  "image",
  "include_dir",
  "indexmap",
+ "jni 0.21.1",
  "kira",
  "libc",
  "md-5",

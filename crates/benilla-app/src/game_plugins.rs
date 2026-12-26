@@ -130,6 +130,10 @@ impl PluginGroup for GamePlugins {
             .add(crate::scene_keys::plugin)
             // Raises the Android soft keyboard while a text field has focus; a noop elsewhere.
             .add(crate::android_keyboard::AndroidKeyboardPlugin)
+            // The native settings screen (the logon server's address), opened from the touch
+            // layer's overlay button; its modal state gates the touch arbiter and this group's
+            // input pass. Registered before TouchPlugin, whose arbiter reads the state.
+            .add(crate::android_settings::AndroidSettingsPlugin)
             // The touch arbiter (`crate::touch`): the resources the input pass, the mover and the
             // camera read. Ahead of the input pass by its own ordering.
             .add(crate::touch::TouchPlugin)
@@ -898,6 +902,11 @@ pub(crate) mod schedule_tests {
                 "AppExit",
                 TypeId::of::<bevy::ecs::message::Messages<bevy::app::AppExit>>,
             ),
+            // The quad pass's writers append draws that each carry their own layer and z_key,
+            // and the pass stable-sorts by both before it draws ([`crate::ui_pass`]) — the
+            // writers' push order never reaches the screen, so any order between them leaves
+            // one frame.
+            ("UiQuads", TypeId::of::<crate::ui_pass::UiQuads>),
         ];
         const STREAMS: &[ClassRow] = &[
             ("SoundKits", TypeId::of::<crate::sound::SoundKits>),

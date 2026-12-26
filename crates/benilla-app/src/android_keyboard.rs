@@ -1,126 +1,111 @@
-//! Triggers the Android soft keyboard when a text field opens, and dismisses it when the field
-//! closes. The scheme is benilla-twow's (`crates/benilla-app/src/android_keyboard.rs` there),
-//! carried over for the Android port (`docs/android-port.md`): the JNI side of raising the IME is
-//! `android-activity`'s `show_soft_input` on `bevy::android::ANDROID_APP`, and the only question
-//! is *when* — answered by the same two independent "a text field has focus" signals, because
-//! there are two independent text-input systems in this client and neither is aware of the other:
+//! Raises and lowers the Android soft keyboard — from the touch overlay's keyboard button, not
+//! from anything the game UI does.
 //!
-//! - [`UiKeyboardCapture::typing`]: the single flag the whole in-game FrameXML `EditBoxState`
-//!   system already drives while a chat box, the macro editor, or any other addon `<EditBox>` has
-//!   focus (`ui_script`'s own doc on the field: "A focused EditBox eats every key"). One flag
-//!   covers every FrameXML text field the client has, hooked here once rather than at each of
-//!   their call sites.
-//! - The login screen's own `LoginForm` (`crate::login`): a *separate*, simpler glue-widget text
-//!   system the FrameXML flag above does not reach. Its fields have no "nothing focused" state —
-//!   so on that screen a login field is *always* logically focused, and "should the keyboard be
-//!   up" reduces to "is the login screen the active [`ClientState`]".
+//! The first scheme drove the IME from "a text field has focus": the FrameXML
+//! `UiKeyboardCapture::typing` flag OR the login screen being up, shown on the rise, retried
+//! every two seconds while held. On-device that read as *the keyboard you cannot dismiss*:
+//! on the login screen the OR holds every frame, so the retry clock re-raised the keyboard
+//! every two seconds forever — hiding it from the system (the back gesture, the IME's own
+//! collapse button) bought two seconds of quiet, then it came back. And that was the scheme
+//! working as designed: the design itself was wrong, because *whether the on-screen keyboard
+//! is present is the player's decision* on a touch device, not a consequence of where an edit
+//! cursor happens to be — a chat box can be open while you read the screen, a login field is
+//! always "focused", and neither implies you want the keyboard up.
 //!
-//! `char_select`'s name box is a third glue-widget text field (its own `focused` state, not
-//! `LoginForm`'s) and is not wired in here — flagged as a follow-up rather than guessed at,
-//! since getting its exact focus field wrong would silently misfire the keyboard on that one
-//! screen instead of failing to compile where it would be caught.
+//! So the keyboard is now a device surface the player toggles, exactly like the stick and the
+//! buttons: the overlay's keyboard button ([`crate::touch::overlay`]) publishes
+//! [`OverlayTap::Keyboard`], and each tap flips [`SoftKeyboardVisible`], firing the JNI
+//! show/hide **once** on the flip. No retry clock: a show request can still be silently
+//! dropped before the window has focus, but a tap proves the window *has* focus — the finger
+//! just landed on it — so the one fire-and-forget request lands. [`UiKeyboardCapture`] is no
+//! longer read here (the FrameXML side still drives it for its own key-routing decisions);
+//! nothing about edit focus moves the IME any more.
 //!
-//! Off Android this whole plugin is a deliberate no-op (see the two [`keyboard_edge`] bodies
-//! below) rather than something every caller gates with its own `#[cfg]` — the same split
-//! `textinput::clipboard` already uses for its own platform backends.
+//! Off Android the JNI edge is a deliberate no-op ([`keyboard_edge`]) rather than something
+//! every caller gates with its own `#[cfg]` — the same split `textinput::clipboard` already
+//! uses for its own platform backends. The toggle itself runs everywhere: the state machine is
+//! platform-neutral, only its effect is not.
 
 use bevy::prelude::*;
 
-use crate::char_select::ClientState;
-use crate::ui_script::UiKeyboardCapture;
+use crate::touch::overlay::OverlayTap;
 
 pub(crate) struct AndroidKeyboardPlugin;
 
 impl Plugin for AndroidKeyboardPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<WasTyping>()
-            // After the UI input pass, the one writer of `UiKeyboardCapture`, in the layer
-            // update's drain: the focus the tick resolved raises and lowers the IME in the same
-            // paint, before the target clicks read `State<ClientState>` behind it. `UiDrain`'s
-            // membership puts it in the Paint/LayerUpdate slot, which orders it against every
-            // earlier slot's systems by the slot chain.
+        app.init_resource::<SoftKeyboardVisible>()
+            .add_message::<SoftKeyboardRequest>()
+            // The toggle reads, never writes, its inputs, so it rides the press pass's slot at
+            // the chain's tail: the overlay's `OverlayTap` and the settings chain's
+            // `SoftKeyboardRequest`s are both written earlier in the same input frame, and the
+            // JNI edge lands before the input pass reads the state they moved.
             .add_systems(
                 Update,
-                drive_soft_keyboard
-                    // In the layer update's drain, between the loot's and the cursor's: the focus
-                    // the tick resolved raises and lowers the IME before the target clicks behind
-                    // it read `State<ClientState>`. `UiDrain`'s membership puts it in the
-                    // Paint/LayerUpdate slot, whose chain orders it against every earlier slot.
-                    .in_set(crate::ui_script::UiDrain)
-                    .after(crate::game_loop::LayerDrain::Idle)
-                    .before(crate::game_loop::LayerDrain::Cursor),
+                toggle_keyboard
+                    .in_set(crate::ui_script::UiPress)
+                    .after(crate::ui_tradeskill::drain_trade_skill)
+                    .before(crate::bindings::BindingSet),
             );
     }
 }
 
-/// Last frame's answer, so the real JNI call in [`keyboard_edge`] fires on the transition — not
-/// every frame regardless of whether anything changed — and, while typing holds, on a slow retry
-/// clock ([`SHOW_RETRY`]): the show request is JNI fire-and-forget with no result to inspect, and
-/// one raised too early (app start, before the window has focus) is silently dropped by the
-/// input-method manager, so the request needs to be re-raised until the window is ready. The
-/// manager folds a repeat into a no-op once the keyboard is already up.
-#[derive(Resource)]
-struct WasTyping {
-    value: bool,
-    /// The [`Time`] stamp of the last show request, for the retry clock; `None` once typing has
-    /// dropped, so the next rise fires immediately.
-    last_show: Option<std::time::Duration>,
-}
+/// Whether the player has asked the soft keyboard up. The JNI show/hide rides this flag's
+/// edges — never "because a field has focus" (see the module doc on why that scheme lost).
+#[derive(Resource, Default)]
+pub(crate) struct SoftKeyboardVisible(pub(crate) bool);
 
-impl Default for WasTyping {
-    fn default() -> Self {
-        Self {
-            value: false,
-            last_show: None,
-        }
-    }
-}
+/// A module other than the overlay button asking the keyboard up or down — the settings screen
+/// (its input field is why the screen opened, so it raises the keyboard with itself) requests
+/// `true` on open and `false` on close. The same edge rule applies: a request that matches the
+/// current state is a no-op, so a caller can fire it on every state change without bookkeeping.
+#[derive(Message, Clone, Copy)]
+pub(crate) struct SoftKeyboardRequest(pub(crate) bool);
 
-/// The retry period while typing holds. Long enough that a dropped request costs a couple of
-/// seconds, short enough that the login screen feels prompt.
-const SHOW_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
-
-fn drive_soft_keyboard(
-    capture: Res<UiKeyboardCapture>,
-    client_state: Res<State<ClientState>>,
-    mut was_typing: ResMut<WasTyping>,
-    time: Res<Time>,
+/// The toggle: the soft keyboard's whole state machine. The settings chain
+/// ([`crate::android_settings`]) orders itself against this system's name — it writes a
+/// `SoftKeyboardRequest` this consumes at the chain's tail.
+///
+/// Both edges read the IME's *real* visibility first ([`crate::android_jni::soft_input_visible`]):
+/// the system can put the keyboard away on its own (the IME's collapse button, the back gesture),
+/// and our flag cannot know. Syncing before each flip means a manual hide is absorbed for free —
+/// the next tap raises the keyboard again on the *first* press, instead of one press spending
+/// itself un-flipping stale state.
+pub(crate) fn toggle_keyboard(
+    mut visible: ResMut<SoftKeyboardVisible>,
+    mut taps: MessageReader<OverlayTap>,
+    mut requests: MessageReader<SoftKeyboardRequest>,
 ) {
-    let typing = capture.typing || *client_state.get() == ClientState::Login;
-    if typing != was_typing.value {
-        was_typing.value = typing;
-        if typing {
-            was_typing.last_show = Some(time.elapsed());
+    // The real state, when it can be read; the tracked flag where it cannot (desktop, or a JNI
+    // answer that came back `None`). One query per input frame that has work: two attached-JNI
+    // calls at most, and only on a tap or a request.
+    let shown = crate::android_jni::soft_input_visible().unwrap_or(visible.0);
+    visible.0 = shown;
+    for request in requests.read() {
+        if shown != request.0 {
+            visible.0 = request.0;
+            keyboard_edge(request.0);
+            break; // One edge per frame; a stale second request reads next frame's state.
         }
-        keyboard_edge(typing);
-        return;
     }
-    // Typing holds: re-raise the show request on the retry clock ([`WasTyping`]). The hide side
-    // needs no clock — one `hide` on the fall edge ends the keyboard, as a held key's release
-    // ends a latch.
-    if typing && show_retry_due(was_typing.last_show, time.elapsed()) {
-        was_typing.last_show = Some(time.elapsed());
-        keyboard_edge(true);
+    for tap in taps.read() {
+        if matches!(tap, OverlayTap::Keyboard) {
+            visible.0 = !shown;
+            keyboard_edge(visible.0);
+            break;
+        }
     }
-}
-
-/// Is a new show request due? `true` without a stamp (a hand-seeded state should not occur, but
-/// re-raising into an already-up keyboard is harmless) or once the last one is [`SHOW_RETRY`] old.
-/// `saturating_sub`, not `-`: a stamp past `elapsed` (a warped clock) subtracts to zero, never
-/// panics.
-fn show_retry_due(last: Option<std::time::Duration>, elapsed: std::time::Duration) -> bool {
-    last.is_none_or(|stamp| elapsed.saturating_sub(stamp) >= SHOW_RETRY)
 }
 
 /// Show or hide the real IME. `show_implicit`/`hide_implicit_only` both `false`: this is an
-/// explicit trigger from a focus change this module tracked itself, not the OS's own
-/// implicit-focus heuristic, so neither flag's "only if implicit" carve-out applies.
+/// explicit toggle the player pressed, not the OS's own implicit-focus heuristic, so neither
+/// flag's "only if implicit" carve-out applies.
 #[cfg(target_os = "android")]
 fn keyboard_edge(show: bool) {
     let Some(app) = bevy::android::ANDROID_APP.get() else {
-        // Before `#[bevy_main]` has set the handle (very early startup) — nothing to call yet;
-        // `drive_soft_keyboard` runs every frame this plugin is active, so the next transition
-        // (or the next frame, if `typing` is already true once the handle lands) retries.
+        // Before `#[bevy_main]` has set the handle (very early startup) — nothing to call yet.
+        // The request came from a button the player tapped, so the app is up; this arm is
+        // unreachable in practice and costs a silent no-op if it ever weren't.
         return;
     };
     if show {
@@ -131,7 +116,7 @@ fn keyboard_edge(show: bool) {
 }
 
 /// Every other target: the whole point of the split above is that no caller needs its own
-/// `#[cfg(target_os = "android")]` — `drive_soft_keyboard` runs everywhere, unconditionally, and
+/// `#[cfg(target_os = "android")]` — `toggle_keyboard` runs everywhere, unconditionally, and
 /// simply has nothing to do off Android.
 #[cfg(not(target_os = "android"))]
 fn keyboard_edge(_show: bool) {}
@@ -140,103 +125,48 @@ fn keyboard_edge(_show: bool) {}
 mod tests {
     use super::*;
 
+    /// `OverlayTap` is registered by the touch layer's overlay plugin in the real app; the
+    /// toggle's own tests register it directly so they need no window or touch hardware.
     fn keyboard_app() -> App {
         let mut app = App::new();
-        // `Time` for the retry clock: a bare vendored `App::new()` does not seat it.
-        app.add_plugins((bevy::time::TimePlugin, bevy::state::app::StatesPlugin))
-            .init_state::<ClientState>()
-            .init_resource::<UiKeyboardCapture>()
+        app.add_message::<OverlayTap>()
+            .init_resource::<SoftKeyboardVisible>()
             .add_plugins(AndroidKeyboardPlugin);
         app
     }
 
-    /// `ClientState` defaults to `Login` (see its own `#[default]`), so the driver should read
-    /// "typing" from the very first frame — before anything ever sets `UiKeyboardCapture::typing`
-    /// — since a login field is always logically focused on that screen.
+    /// One tap on the overlay's keyboard button raises the keyboard.
     #[test]
-    fn the_login_screen_starts_typing_with_no_frame_focused() {
+    fn one_tap_shows_the_keyboard() {
         let mut app = keyboard_app();
-        app.update();
-        assert!(app.world().resource::<WasTyping>().value);
-    }
-
-    /// Leaving the login screen for character select, with no FrameXML box focused either, drops
-    /// back to "not typing" — the keyboard should not stay pinned open once there is nothing left
-    /// on screen that reads its input.
-    #[test]
-    fn leaving_login_with_nothing_else_focused_stops_typing() {
-        let mut app = keyboard_app();
-        app.update();
+        app.update(); // arm the reader
         app.world_mut()
-            .resource_mut::<NextState<ClientState>>()
-            .set(ClientState::CharSelect);
+            .write_message(OverlayTap::Keyboard);
         app.update();
-        assert!(!app.world().resource::<WasTyping>().value);
+        assert!(app.world().resource::<SoftKeyboardVisible>().0);
     }
 
-    /// A FrameXML box (chat, the macro editor, …) taking focus on a *non*-login screen is the
-    /// other half of the OR — it alone should be enough to raise `typing`.
+    /// The next tap lowers it: the button is a toggle, and the keyboard's fate is the player's
+    /// decision, re-decidable as often as they like — nothing re-raises it behind their back.
     #[test]
-    fn a_framexml_box_focused_outside_login_still_types() {
+    fn the_next_tap_hides_it_again() {
         let mut app = keyboard_app();
         app.update();
-        app.world_mut()
-            .resource_mut::<NextState<ClientState>>()
-            .set(ClientState::CharSelect);
-        app.update(); // land on CharSelect, not typing yet
-        assert!(!app.world().resource::<WasTyping>().value);
-        app.world_mut().resource_mut::<UiKeyboardCapture>().typing = true;
+        app.world_mut().write_message(OverlayTap::Keyboard);
         app.update();
-        assert!(app.world().resource::<WasTyping>().value);
+        app.world_mut().write_message(OverlayTap::Keyboard);
+        app.update();
+        assert!(!app.world().resource::<SoftKeyboardVisible>().0);
     }
 
-    /// The retry clock, as a pure table: the startup request may have been dropped before the
-    /// window had focus (the JNI side reports no result to check), so a stamp older than
-    /// [`SHOW_RETRY`] — or its absence — is due again, and a fresh stamp is not. The system-level
-    /// behaviour is covered by [`a_fresh_show_stamp_is_left_alone`] (a held typing never re-stamps
-    /// frame after frame); a live-clock re-fire is not testable here, because a test App's ticks
-    /// are microseconds wide and a vendored `Time<Real>` advance does not move the virtual elapsed
-    /// this driver reads.
+    /// Without a tap nothing happens: the keyboard no longer arrives on its own — no login
+    /// screen, no focused edit box, no retry clock raising it behind the player's back.
     #[test]
-    fn the_retry_clock_refires_only_when_the_last_show_is_old_enough() {
-        use std::time::Duration;
-
-        assert!(show_retry_due(None, Duration::ZERO), "no stamp: due");
-        assert!(
-            show_retry_due(Some(Duration::ZERO), SHOW_RETRY),
-            "a stamp exactly one period old: due"
-        );
-        assert!(
-            show_retry_due(Some(Duration::ZERO), SHOW_RETRY + Duration::from_secs(5)),
-            "a stale stamp: due"
-        );
-        assert!(
-            !show_retry_due(Some(Duration::from_secs(10)), Duration::from_secs(10)),
-            "just fired: not due"
-        );
-        assert!(
-            !show_retry_due(Some(Duration::from_secs(10)), Duration::from_secs(11)),
-            "fresh: not due"
-        );
-        // A stamp in the "future" cannot happen off `elapsed`, but the arithmetic must not panic.
-        assert!(!show_retry_due(Some(Duration::from_secs(10)), Duration::from_secs(1)));
-    }
-
-    /// …and while the stamp is fresh, the request is not re-raised every frame.
-    #[test]
-    fn a_fresh_show_stamp_is_left_alone() {
+    fn no_tap_no_keyboard() {
         let mut app = keyboard_app();
-        app.update(); // the rise fired the show, stamping the clock
-        let stamped = app
-            .world()
-            .resource::<WasTyping>()
-            .last_show
-            .expect("typing holds, so the rise stamped a show");
         app.update();
-        assert_eq!(
-            app.world().resource::<WasTyping>().last_show,
-            Some(stamped),
-            "a fresh stamp is not re-stamped frame after frame"
-        );
+        app.update();
+        app.update();
+        assert!(!app.world().resource::<SoftKeyboardVisible>().0);
     }
 }

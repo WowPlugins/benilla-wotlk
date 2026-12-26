@@ -465,6 +465,11 @@ pub(crate) struct DispatchInputs<'w, 's> {
     // The clock read as the pass takes each event, stored as its time (`0x868d77`, `0xb499a4`).
     clock: crate::async_clock::AsyncClock<'w>,
     event_time: ResMut<'w, crate::async_clock::InputEventTime>,
+    // The native settings screen's modal state: while it is open, key messages are its field's
+    // alone ([`crate::android_settings`]'s module doc) and this pass passes none on — the same
+    // take-over the loading cover does with everything. An `Option` because the settings plugin
+    // is not in every test app's build, exactly like `cover` above.
+    settings: Option<Res<'w, crate::android_settings::AndroidSettings>>,
     // The relative moves this pass, each handled at its own clock read for the look's sets; under
     // `RelativeMoves::Polled` the accumulated delta, which the poll writes.
     moves_from: Option<Res<'w, RelativeMoves>>,
@@ -703,10 +708,20 @@ pub(crate) fn run_input_pass(
     mut ui_locals: Local<crate::ui_script::UiLocals>,
 ) {
     use crate::ui_script::UiWalk;
-    // The pass's messages in the window's order, and the modifier word ahead of the first.
+    // The pass's messages in the window's order, and the modifier word ahead of the first. The
+    // settings screen open is the keyboard's modal take-over: its field reads the same
+    // `KeyboardInput` messages itself, so this pass collects no keys at all while it holds.
     let (mut events, mut mods) = {
         let mut p = inputs.get_mut(world);
-        let keyboard: Vec<KeyboardInput> = p.keyboard.read().cloned().collect();
+        let keyboard: Vec<KeyboardInput> = if p
+            .settings
+            .as_deref()
+            .is_some_and(|s| s.open)
+        {
+            Vec::new()
+        } else {
+            p.keyboard.read().cloned().collect()
+        };
         let events = taken_in_order(keyboard, &mut p);
         let mods = ModWord::before(&p.keys, &events);
         (events, mods)

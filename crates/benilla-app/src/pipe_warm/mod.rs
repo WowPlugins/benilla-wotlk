@@ -276,8 +276,12 @@ struct WarmBoothCam;
 /// Warm-pass state; the loading screen holds its cover on [`Self::satisfied`].
 #[derive(Resource, Default)]
 pub(crate) struct WarmPass {
-    /// `Time<Real>` when the menagerie spawned under this cover, `None` when idle.
+    /// `Time<Real>` when the menagerie spawned under this cover, `None` when idle. Reset per
+    /// timeout round, so each round's timer measures only itself.
     spawned_at: Option<f32>,
+    /// Timeout rounds served this cover ([`WARM_TIMEOUT_ROUNDS`]). Reset when the menagerie
+    /// spawns.
+    timeouts: u32,
     /// This cover's warm work is done (drained, timed out, or not applicable).
     done: bool,
     /// The 1x1 stand-in texture [`warm_effect_lane`] binds, held strong for the pass's life.
@@ -357,9 +361,17 @@ type WarmRigVis<'w, 's> = Query<
     (With<WarmRig>, Without<WarmBoothCam>),
 >;
 
-/// Never hold a cover unbounded: on timeout the pass warns and releases, and what remains
-/// compiles live.
+/// Never hold a cover unbounded: after [`WARM_TIMEOUT_ROUNDS`] rounds of
+/// [`WARM_TIMEOUT_SECS`] the pass warns and releases, and what remains compiles live.
 const WARM_TIMEOUT_SECS: f32 = 10.0;
+/// How many timeout rounds the cover is held before the live-compile fallback. On-device a
+/// single round was a trap: the collider builds (which outrank the compiles on the async pool)
+/// starved the warm for its whole budget, the cover released with thousands of pipelines still
+/// pending, and the world camera then compiled them all LIVE — minutes of apparent freeze, an
+/// ANR kill. A held cover compiles the same queues without a frame's rendering demanding more:
+/// the rigs keep revealing, the pending drains, the cover lifts on `pending == 0`. Twelve
+/// rounds ≈ two minutes, far past any real starvation, before the release gives up.
+const WARM_TIMEOUT_ROUNDS: u32 = 12;
 fn run_warm_pass(
     mut commands: Commands,
     mut warm: ResMut<WarmPass>,
@@ -410,6 +422,7 @@ fn run_warm_pass(
             return;
         }
         warm.spawned_at = Some(now);
+        warm.timeouts = 0;
         warm.last_reveal = now;
         warm.revealed = 0;
         warm.reveal_frames = 0;
@@ -535,10 +548,28 @@ fn run_warm_pass(
             warm.reveal_frames,
         );
     } else if now - spawned >= WARM_TIMEOUT_SECS {
-        warm.done = true;
-        warm.effect_tex = None;
-        despawn_rigs(&mut commands, &rigs);
-        warn!("pipeline warm: TIMED OUT with {pending} pipelines pending — cover released");
+        // The round timer, not the cover: while compiles are still landing, holding the cover is
+        // strictly better than releasing it into a live-compile storm (see
+        // [`WARM_TIMEOUT_ROUNDS`]). The pass gives up only after the last round.
+        if warm.timeouts + 1 >= WARM_TIMEOUT_ROUNDS {
+            warm.done = true;
+            warm.effect_tex = None;
+            despawn_rigs(&mut commands, &rigs);
+            warn!(
+                "pipeline warm: GAVE UP after {WARM_TIMEOUT_ROUNDS} timeout rounds, {pending} \
+                 pipelines pending — cover released, the rest compiles live"
+            );
+        } else {
+            warm.timeouts += 1;
+            warm.spawned_at = Some(now);
+            warn!(
+                "pipeline warm: {pending} pipelines pending after {:.1}s (round {}/{}) — cover \
+                 held, compiles continue",
+                now - spawned,
+                warm.timeouts,
+                WARM_TIMEOUT_ROUNDS,
+            );
+        }
     }
 }
 

@@ -32,12 +32,15 @@
 //! | Role | Claimed when | Drives |
 //! |---|---|---|
 //! | [`Role::Joystick`] | touchdown inside the joystick zone (and no joystick finger yet) | [`TouchMove`] → WASD |
+//! | [`Role::Overlay`] | touchdown inside an overlay button's circle ([`overlay::hit`]) | nothing while held; a tap on lift publishes [`overlay::OverlayTap`] |
 //! | [`Role::Ui`] | touchdown over a mouse-enabled UI frame | [`TouchPointer`] → the UI pointer |
 //! | [`Role::Look`] | anything else | [`TouchLook`] → camera yaw/pitch, and world taps. One finger turns the body (right-click's job); two or more orbit the camera only (left-click's — `TouchLook::finger_count` is how `player::camera` tells them apart) |
 //!
 //! The order matters: the joystick is tested first so it keeps working even if an addon parks a
 //! transparent full-screen frame over the world (a real failure mode — a frame that takes the
-//! mouse would otherwise swallow the whole left thumb).
+//! mouse would otherwise swallow the whole left thumb), and the overlay buttons are tested
+//! before the FrameXML hit-test for the mirror-image reason — they must stay clickable even
+//! when a full-screen frame covers their corner.
 //!
 //! # Mice are unaffected
 //!
@@ -50,12 +53,21 @@ use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
 mod joystick;
+pub(crate) mod overlay;
 
 /// What a finger was claimed for on touchdown. Assigned once; never reassigned.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Role {
     /// Left-thumb movement stick.
     Joystick,
+    /// An overlay button ([`overlay::hit`]): drives nothing while held, and lifts as an
+    /// [`overlay::OverlayTap`] if the finger barely moved — the world tap's own test, so a
+    /// sliding press off the button never toggles the device control it guards.
+    Overlay,
+    /// The native settings screen's modal finger: while the panel is open it owns every touch,
+    /// and a tap on lift publishes [`crate::android_settings::SettingsTap`] for the panel's own
+    /// buttons to resolve.
+    Settings,
     /// Driving the UI pointer (this finger came down over a mouse-enabled frame).
     Ui,
     /// Free-swipe camera look, and — if it barely moves before lifting — a world tap.
@@ -271,7 +283,8 @@ impl Plugin for TouchPlugin {
                     .in_set(TouchInputSet)
                     .in_set(crate::ui_script::UiPress),
             )
-            .add_plugins(joystick::JoystickVisualsPlugin);
+            .add_plugins(joystick::JoystickVisualsPlugin)
+            .add_plugins(overlay::OverlayButtonPlugin);
     }
 }
 
@@ -293,6 +306,11 @@ fn classify_touches(
     mut pointer: ResMut<TouchPointer>,
     mut anchor: ResMut<JoystickAnchor>,
     mut taps: MessageWriter<TouchWorldTap>,
+    mut overlay_taps: MessageWriter<overlay::OverlayTap>,
+    mut settings_taps: MessageWriter<crate::android_settings::SettingsTap>,
+    // An `Option` because the settings plugin is not in every test app's build, the same shape
+    // the input pass's loading-cover read takes.
+    settings: Option<Res<crate::android_settings::AndroidSettings>>,
 ) {
     // Reset the per-frame outputs. The *fingers* persist; their published effects do not.
     *mv = TouchMove::default();
@@ -325,10 +343,20 @@ fn classify_touches(
         let pos = t.position();
         let in_zone = pos.x <= win_w * cfg.zone_w && pos.y >= win_h * (1.0 - cfg.zone_h);
 
-        let role = if in_zone && !fingers.has_role(Role::Joystick) {
+        let role = if settings.as_deref().is_some_and(|s| s.open) {
+            // The modal panel owns every finger: no stick, no UI, no look — see
+            // [`crate::android_settings`]'s module doc. The claim is re-derived on release from
+            // the stored position, so the panel's buttons may move under a held finger freely.
+            Role::Settings
+        } else if in_zone && !fingers.has_role(Role::Joystick) {
             // The stick wins its zone outright — see the module doc on full-screen addon frames.
             anchor.centre = Some(pos);
             Role::Joystick
+        } else if overlay::hit(pos, Vec2::new(win_w, win_h)).is_some() {
+            // A button claims its finger before the FrameXML hit-test — see the module doc on
+            // the mirror-image ordering. Which button the tap lands on is re-derived from the
+            // stored position on release, so the claim itself doesn't need to carry it.
+            Role::Overlay
         } else if hits_ui(script.as_deref(), win_h, pos) {
             Role::Ui
         } else {
@@ -391,6 +419,13 @@ fn classify_touches(
                 look.active = true;
                 look.finger_count += 1;
             }
+            Role::Overlay => {
+                // Publishes nothing while held: the tap verdict is the release's ([`overlay`]).
+            }
+            Role::Settings => {
+                // The modal panel's finger publishes nothing while held either; its lift is the
+                // [`crate::android_settings::SettingsTap`], in the release pass below.
+            }
             Role::Ui => {
                 pointer.pos = Some(f.pos);
                 pointer.just_pressed |= touches.just_pressed(f.id);
@@ -413,6 +448,23 @@ fn classify_touches(
                 Role::Ui => {
                     pointer.pos = Some(f.pos);
                     pointer.just_released = true;
+                }
+                Role::Overlay => {
+                    // The same tap test a world tap uses, so a press that slides off (or a
+                    // screen-edge system gesture that never settles) never toggles the control.
+                    if f.age <= cfg.tap_max_secs && f.travel <= cfg.tap_max_px {
+                        if let Some(tap) = overlay::hit(f.pos, Vec2::new(win_w, win_h)) {
+                            overlay_taps.write(tap);
+                        }
+                    }
+                }
+                Role::Settings => {
+                    // The modal panel's tap, resolved by the panel's own hit tests
+                    // ([`crate::android_settings::take_taps`]) — the same tap test keeps a
+                    // slide across the panel from landing on a button.
+                    if f.age <= cfg.tap_max_secs && f.travel <= cfg.tap_max_px {
+                        settings_taps.write(crate::android_settings::SettingsTap { pos: f.pos });
+                    }
                 }
                 Role::Look => {
                     if f.age <= cfg.tap_max_secs && f.travel <= cfg.tap_max_px {

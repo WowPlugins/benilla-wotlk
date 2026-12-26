@@ -88,6 +88,18 @@ impl Realmlist {
         }
         self.address = address.to_string();
     }
+
+    /// Points at an already normalized `address` **regardless of the env pin**: the settings
+    /// screen's save is the player retargeting the session, and the `$WOW_HOST` env is that
+    /// player's *previous* save read at startup — a lock the player outranks, not one they
+    /// bound themselves into. `set` keeps its pin for the CVar path, which a scripted
+    /// environment can still write.
+    pub(crate) fn retarget(&mut self, address: &str) {
+        if self.address == address {
+            return;
+        }
+        self.address = address.to_string();
+    }
 }
 
 /// Normalizes typed or pasted text into a `host[:port]`, checking syntax only; reachability

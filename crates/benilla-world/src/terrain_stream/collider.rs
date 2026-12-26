@@ -10,7 +10,8 @@ use benilla_formats::CollisionMesh;
 use bevy::ecs::system::SystemState;
 use bevy::prelude::*;
 use bevy::tasks::futures_lite::future;
-use bevy::tasks::{block_on, AsyncComputeTaskPool, Task};
+use bevy::tasks::futures_lite::future;
+use bevy::tasks::{block_on, Task};
 
 /// Wall clock per frame for attaching finished colliders (one costs ~0.004 ms plus ~1.8e-5 ms per
 /// triangle); the rest wait, and the streamer loads far enough ahead that none is reachable yet.
@@ -272,9 +273,19 @@ pub(super) fn impassable_wall_data(
     (!tris.is_empty()).then_some((verts, tris))
 }
 
-/// Builds a static trimesh [`Collider`] on the async compute pool, for [`finish_colliders`].
+/// Builds a static trimesh [`Collider`] for [`finish_colliders`].
+///
+/// The builds run on **their own pool**, not `AsyncComputeTaskPool`: bevy's render pipeline cache
+/// compiles its naga shaders on that same pool, and behind the loading cover the two bursts
+/// overlap — a cold entry queues hundreds of collider builds, which as a FIFO queue starved the
+/// pipeline warm behind them for minutes (on-device: 5,662 pipelines still pending at the warm
+/// timeout, each build ~0.8 s on a phone core). A dedicated pool gives the compiles the async
+/// pool back: its threads park at no cost while there is nothing to build, so the full-core
+/// width costs nothing outside a burst.
 pub fn build_collider_task(verts: Vec<Vec3>, tris: Vec<[u32; 3]>) -> Task<Collider> {
-    AsyncComputeTaskPool::get().spawn(async move { Collider::trimesh(verts, tris) })
+    static POOL: std::sync::OnceLock<bevy::tasks::TaskPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(bevy::tasks::TaskPool::new)
+        .spawn(async move { Collider::trimesh(verts, tris) })
 }
 
 #[cfg(test)]

@@ -151,6 +151,10 @@ arboard = "3"
 # `android-game-activity` out, so the union carries exactly one of the two.
 [target.'cfg(target_os = "android")'.dependencies]
 bevy = { workspace = true, features = ["android-native-activity"] }
+# The hand-written JNI shims (`android_jni.rs`): the IME's real visibility for the keyboard
+# toggle, the display-cutout mode for the stock-client fullscreen look. android-activity's own
+# version, so the two crates' `JavaVM` types unify into one.
+jni = "0.21.1"
 
 # The login cycle's fake realmd runs the server half of SRP6 (`net::io::cycle_tests`).
 [dev-dependencies]
