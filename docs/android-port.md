@@ -131,14 +131,15 @@ tar -xf "$env:TEMP\android-ndk-r28b-windows.zip" -C "$env:LOCALAPPDATA\Android\S
 Rename-Item "$env:LOCALAPPDATA\Android\Sdk\ndk\android-ndk-r28b" "28.2.13676358"
 ```
 
-**每次跑 aarch64 编译前设两个环境变量**（PowerShell）：
+**每次跑 aarch64 编译前设三个环境变量**（PowerShell）：
 
 ```powershell
 $env:ANDROID_NDK_HOME = "$env:LOCALAPPDATA\Android\Sdk\ndk\28.2.13676358"
 $env:CC_aarch64_linux_android = "$env:ANDROID_NDK_HOME\toolchains\llvm\prebuilt\windows-x86_64\bin\aarch64-linux-android26-clang.cmd"
+$env:AR_aarch64_linux_android = "$env:ANDROID_NDK_HOME\toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-ar.exe"
 ```
 
-（API 26 与 `min_sdk_version` 一致；`cargo apk build` 时 cargo-apk 自己定位 NDK，此设置主要为裸 `cargo check`/`cargo build` 服务。）
+（API 26 与 `min_sdk_version` 一致；`cargo apk build` 时 cargo-apk 自己定位 NDK，此设置主要为裸 `cargo check`/`cargo build` 服务。`cargo apk build` 只需前两个；裸 `cargo check/build --target aarch64-linux-android` 还需第三个 `AR_aarch64_linux_android`——某依赖的 build script 要归档目标平台的静态库，cc-rs 不猜 `AR_<triple>`，缺了报 `unable to find library -lstdc++` 一类的链接器错。r28 的 bin 里没有按 triple 命名的 ar，统一用 `llvm-ar.exe` 带目标参数即可。）
 
 **坑位与现象**：
 

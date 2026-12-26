@@ -86,9 +86,26 @@ name = "android.permission.INTERNET"
 [[package.metadata.android.uses_permission]]
 name = "android.permission.ACCESS_NETWORK_STATE"
 
+# The custom client root (`wow-root.txt` may point anywhere on the shared storage -- a TF card,
+# another /sdcard folder): reading it needs the all-files access special permission, granted by
+# the player once in system settings (the same grant Winlator asks for). Side-load friendly;
+# Google Play distribution would refuse this permission, which is not this build's channel.
+[[package.metadata.android.uses_permission]]
+name = "android.permission.MANAGE_EXTERNAL_STORAGE"
+
 [package.metadata.android.application]
 label = "Benilla"
+# The stock client draws fullscreen: without an explicit theme the generated manifest's default
+# leaves the system bar visible, which in landscape eats screen and reads as a bug.
+theme = "@android:style/Theme.NoTitleBar.Fullscreen"
 # No `icon` line: bevy's example points this at its own `@mipmap/ic_launcher`, which lives in a
 # `resources` folder this crate doesn't have (see the note above). Add an icon + the matching
 # `resources = "..."` path together once real app assets exist -- cargo-apk's default (no icon
 # entry) is fine for a first "does it build and open a window" pass.
+
+[package.metadata.android.application.activity]
+# `sensorLandscape`, not `landscape`: landscape pins the screen but ignores the sensor's answer
+# of *which* landscape (upside-down on a phone charging cable-down), while sensorLandscape uses
+# both and -- the point here -- overrides the player's own portrait lock, as Winlator does. The
+# 3.3.5a UI is authored landscape-only; a portrait frame would letterbox every glue screen.
+orientation = "sensorLandscape"

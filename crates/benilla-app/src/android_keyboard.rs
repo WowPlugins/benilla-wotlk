@@ -53,22 +53,63 @@ impl Plugin for AndroidKeyboardPlugin {
     }
 }
 
-/// Last frame's answer, so the real JNI call in [`keyboard_edge`] fires only on the transition —
-/// not every frame regardless of whether anything changed.
-#[derive(Resource, Default)]
-struct WasTyping(bool);
+/// Last frame's answer, so the real JNI call in [`keyboard_edge`] fires on the transition — not
+/// every frame regardless of whether anything changed — and, while typing holds, on a slow retry
+/// clock ([`SHOW_RETRY`]): the show request is JNI fire-and-forget with no result to inspect, and
+/// one raised too early (app start, before the window has focus) is silently dropped by the
+/// input-method manager, so the request needs to be re-raised until the window is ready. The
+/// manager folds a repeat into a no-op once the keyboard is already up.
+#[derive(Resource)]
+struct WasTyping {
+    value: bool,
+    /// The [`Time`] stamp of the last show request, for the retry clock; `None` once typing has
+    /// dropped, so the next rise fires immediately.
+    last_show: Option<std::time::Duration>,
+}
+
+impl Default for WasTyping {
+    fn default() -> Self {
+        Self {
+            value: false,
+            last_show: None,
+        }
+    }
+}
+
+/// The retry period while typing holds. Long enough that a dropped request costs a couple of
+/// seconds, short enough that the login screen feels prompt.
+const SHOW_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn drive_soft_keyboard(
     capture: Res<UiKeyboardCapture>,
     client_state: Res<State<ClientState>>,
     mut was_typing: ResMut<WasTyping>,
+    time: Res<Time>,
 ) {
     let typing = capture.typing || *client_state.get() == ClientState::Login;
-    if typing == was_typing.0 {
+    if typing != was_typing.value {
+        was_typing.value = typing;
+        if typing {
+            was_typing.last_show = Some(time.elapsed());
+        }
+        keyboard_edge(typing);
         return;
     }
-    was_typing.0 = typing;
-    keyboard_edge(typing);
+    // Typing holds: re-raise the show request on the retry clock ([`WasTyping`]). The hide side
+    // needs no clock — one `hide` on the fall edge ends the keyboard, as a held key's release
+    // ends a latch.
+    if typing && show_retry_due(was_typing.last_show, time.elapsed()) {
+        was_typing.last_show = Some(time.elapsed());
+        keyboard_edge(true);
+    }
+}
+
+/// Is a new show request due? `true` without a stamp (a hand-seeded state should not occur, but
+/// re-raising into an already-up keyboard is harmless) or once the last one is [`SHOW_RETRY`] old.
+/// `saturating_sub`, not `-`: a stamp past `elapsed` (a warped clock) subtracts to zero, never
+/// panics.
+fn show_retry_due(last: Option<std::time::Duration>, elapsed: std::time::Duration) -> bool {
+    last.is_none_or(|stamp| elapsed.saturating_sub(stamp) >= SHOW_RETRY)
 }
 
 /// Show or hide the real IME. `show_implicit`/`hide_implicit_only` both `false`: this is an
@@ -101,7 +142,8 @@ mod tests {
 
     fn keyboard_app() -> App {
         let mut app = App::new();
-        app.add_plugins(bevy::state::app::StatesPlugin)
+        // `Time` for the retry clock: a bare vendored `App::new()` does not seat it.
+        app.add_plugins((bevy::time::TimePlugin, bevy::state::app::StatesPlugin))
             .init_state::<ClientState>()
             .init_resource::<UiKeyboardCapture>()
             .add_plugins(AndroidKeyboardPlugin);
@@ -115,7 +157,7 @@ mod tests {
     fn the_login_screen_starts_typing_with_no_frame_focused() {
         let mut app = keyboard_app();
         app.update();
-        assert!(app.world().resource::<WasTyping>().0);
+        assert!(app.world().resource::<WasTyping>().value);
     }
 
     /// Leaving the login screen for character select, with no FrameXML box focused either, drops
@@ -129,7 +171,7 @@ mod tests {
             .resource_mut::<NextState<ClientState>>()
             .set(ClientState::CharSelect);
         app.update();
-        assert!(!app.world().resource::<WasTyping>().0);
+        assert!(!app.world().resource::<WasTyping>().value);
     }
 
     /// A FrameXML box (chat, the macro editor, …) taking focus on a *non*-login screen is the
@@ -142,9 +184,59 @@ mod tests {
             .resource_mut::<NextState<ClientState>>()
             .set(ClientState::CharSelect);
         app.update(); // land on CharSelect, not typing yet
-        assert!(!app.world().resource::<WasTyping>().0);
+        assert!(!app.world().resource::<WasTyping>().value);
         app.world_mut().resource_mut::<UiKeyboardCapture>().typing = true;
         app.update();
-        assert!(app.world().resource::<WasTyping>().0);
+        assert!(app.world().resource::<WasTyping>().value);
+    }
+
+    /// The retry clock, as a pure table: the startup request may have been dropped before the
+    /// window had focus (the JNI side reports no result to check), so a stamp older than
+    /// [`SHOW_RETRY`] — or its absence — is due again, and a fresh stamp is not. The system-level
+    /// behaviour is covered by [`a_fresh_show_stamp_is_left_alone`] (a held typing never re-stamps
+    /// frame after frame); a live-clock re-fire is not testable here, because a test App's ticks
+    /// are microseconds wide and a vendored `Time<Real>` advance does not move the virtual elapsed
+    /// this driver reads.
+    #[test]
+    fn the_retry_clock_refires_only_when_the_last_show_is_old_enough() {
+        use std::time::Duration;
+
+        assert!(show_retry_due(None, Duration::ZERO), "no stamp: due");
+        assert!(
+            show_retry_due(Some(Duration::ZERO), SHOW_RETRY),
+            "a stamp exactly one period old: due"
+        );
+        assert!(
+            show_retry_due(Some(Duration::ZERO), SHOW_RETRY + Duration::from_secs(5)),
+            "a stale stamp: due"
+        );
+        assert!(
+            !show_retry_due(Some(Duration::from_secs(10)), Duration::from_secs(10)),
+            "just fired: not due"
+        );
+        assert!(
+            !show_retry_due(Some(Duration::from_secs(10)), Duration::from_secs(11)),
+            "fresh: not due"
+        );
+        // A stamp in the "future" cannot happen off `elapsed`, but the arithmetic must not panic.
+        assert!(!show_retry_due(Some(Duration::from_secs(10)), Duration::from_secs(1)));
+    }
+
+    /// …and while the stamp is fresh, the request is not re-raised every frame.
+    #[test]
+    fn a_fresh_show_stamp_is_left_alone() {
+        let mut app = keyboard_app();
+        app.update(); // the rise fired the show, stamping the clock
+        let stamped = app
+            .world()
+            .resource::<WasTyping>()
+            .last_show
+            .expect("typing holds, so the rise stamped a show");
+        app.update();
+        assert_eq!(
+            app.world().resource::<WasTyping>().last_show,
+            Some(stamped),
+            "a fresh stamp is not re-stamped frame after frame"
+        );
     }
 }

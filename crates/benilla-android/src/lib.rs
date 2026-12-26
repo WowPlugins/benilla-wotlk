@@ -34,6 +34,22 @@ use benilla_app::BuildId;
 const WOWDATA_DIRNAME: &str = "WOWDATA";
 const CONFIG_DIRNAME: &str = "benilla-config";
 
+/// Optional one-line config files in the app's media dir (`/sdcard/Android/media/<package>/`,
+/// browsable and editable in any file manager — that is the whole point: the player retargets
+/// the client without a PC or adb). Read before anything consumes the values they configure;
+/// a missing or blank file just leaves the default in place.
+const ROOT_FILE: &str = "wow-root.txt";
+const HOST_FILE: &str = "wow-host.txt";
+
+/// The first non-blank line of `<dir>/<name>`, trimmed; `None` when absent or empty.
+fn read_line(dir: &std::path::Path, name: &str) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join(name)).ok()?;
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_string)
+}
+
 #[bevy::prelude::bevy_main]
 fn main() {
     // Desktop has a real shell environment; Android has none. `std::env::set_var` still works —
@@ -63,7 +79,18 @@ fn main() {
     let package = "com.benilla.wotlk"; // must match benilla-android/Cargo.toml's [package.metadata.android] package id
     let base = std::path::PathBuf::from(format!("/sdcard/Android/media/{package}"));
 
-    let wow_data = base.join(WOWDATA_DIRNAME);
+    let wow_data = read_line(&base, ROOT_FILE)
+        .filter(|root| std::path::Path::new(root).is_dir())
+        .map(|root| {
+            // The configured name is the client's *root*: its `Data` subdirectory is what
+            // `$WOW_DATA` must name when the layout is a real install, and the folder itself
+            // when the player copied only the loose MPQs (the layout the default WOWDATA dir
+            // documents). An install root without `Data` cannot be told apart from a bare
+            // MPQ folder, so `Data` existing decides.
+            let data = std::path::Path::new(&root).join("Data");
+            if data.is_dir() { data } else { root.into() }
+        })
+        .unwrap_or_else(|| base.join(WOWDATA_DIRNAME));
     let benilla_home = base.join(CONFIG_DIRNAME);
 
     for dir in [&wow_data, &benilla_home] {
@@ -80,6 +107,14 @@ fn main() {
     // no resolver changes at all (docs/android-port.md).
     std::env::set_var("WOW_DATA", &wow_data);
     std::env::set_var("BENILLA_HOME", &benilla_home);
+
+    // The logon server, one `host[:port]` per line: `$WOW_HOST` owns the session's realmlist
+    // verbatim (`realmlist.rs`), never persisted anywhere. An IPv6 literal is written bare —
+    // `2001:db8::1:3724` splits on the *last* colon, so a bare literal with a port works — or
+    // without a port, where the protocol's `AUTH_PORT` applies.
+    if let Some(host) = read_line(&base, HOST_FILE) {
+        std::env::set_var("WOW_HOST", host);
+    }
 
     let _ = benilla_app::run(BuildId {
         version: env!("CARGO_PKG_VERSION"),
