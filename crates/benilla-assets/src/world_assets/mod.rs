@@ -190,9 +190,48 @@ pub fn read_chain_or_loose(
     std::fs::read(file).ok()
 }
 
+/// Per-directory name tables for the loose addon tree: lowercase entry name → real name, files
+/// and subdirectories alike, built on a directory's first visit and kept for the process (the
+/// addon tree does not change mid-session). [`loose_addon_file`] resolves every path component
+/// case-insensitively, and before the tables each probe walked `read_dir` per component on the
+/// calling thread — on Android that thread is the UI loop, and the addon list's scroll handler
+/// resolves dozens of new paths per frame, so a browsing session's probes piled into an
+/// input-dispatch ANR (the trace showed the main thread inside `readdir` from the scroll
+/// callback). With a table hit the resolution is hash lookups; only a directory's first visit
+/// costs the `read_dir`.
+fn loose_dir_table(
+    dir: &Path,
+) -> Option<std::sync::Arc<std::collections::HashMap<String, String>>> {
+    static TABLES: std::sync::OnceLock<
+        std::sync::RwLock<std::collections::HashMap<PathBuf, Option<std::sync::Arc<std::collections::HashMap<String, String>>>>>,
+    > = std::sync::OnceLock::new();
+    let tables = TABLES.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+    if let Ok(seen) = tables.read() {
+        if let Some(hit) = seen.get(dir) {
+            return hit.clone();
+        }
+    }
+    // Build outside the lock: the read_dir is the slow half, and a concurrent probe for the
+    // same directory would simply rebuild it and lose to the writer's insert.
+    let mut table: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                table.insert(name.to_lowercase(), name.to_string());
+            }
+        }
+    }
+    let entry = Some(std::sync::Arc::new(table));
+    if let Ok(mut seen) = tables.write() {
+        seen.insert(dir.to_path_buf(), entry.clone());
+    }
+    entry
+}
+
 /// Map a normalized `interface\addons\…` path onto a file under the addon root, matching each
 /// component case-insensitively as the Windows reference does; a dot-component is refused, so a
-/// path cannot escape the root.
+/// path cannot escape the root. Resolution walks [`loose_dir_table`]'s per-directory tables —
+/// see its doc for why the walk is not `read_dir` per component anymore.
 pub fn loose_addon_file(root: &Path, candidate: &str) -> Option<PathBuf> {
     let rel = candidate.strip_prefix("interface\\addons\\")?;
     let mut at = root.to_path_buf();
@@ -200,17 +239,9 @@ pub fn loose_addon_file(root: &Path, candidate: &str) -> Option<PathBuf> {
         if comp.is_empty() || comp.starts_with('.') {
             return None;
         }
-        let direct = at.join(comp);
-        if direct.exists() {
-            at = direct;
-            continue;
-        }
-        let found = std::fs::read_dir(&at).ok()?.flatten().find(|e| {
-            e.file_name()
-                .to_str()
-                .is_some_and(|n| n.eq_ignore_ascii_case(comp))
-        })?;
-        at = found.path();
+        let table = loose_dir_table(&at)?;
+        let real = table.get(&comp.to_lowercase())?;
+        at = at.join(real);
     }
     at.is_file().then_some(at)
 }

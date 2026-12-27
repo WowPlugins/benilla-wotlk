@@ -148,6 +148,13 @@ fn main() {
         std::env::set_var("WOW_HOST", host);
     }
 
+    // `$BENILLA_PIPELINE_CACHE` names the persistent driver pipeline cache bevy_render seeds at
+    // device creation and the warm pass re-exports once its queue drains: Android's Vulkan
+    // driver leaves shader-cache persistence to the application, and without it every launch
+    // cold-compiles the entry's thousands of pipelines over minutes. The desktop drivers keep
+    // their own caches, so the env var stays unset there and nothing changes.
+    std::env::set_var("BENILLA_PIPELINE_CACHE", base.join("pipeline-cache.bin"));
+
     let _ = benilla_app::run(BuildId {
         version: env!("CARGO_PKG_VERSION"),
         describe: env!("BENILLA_GIT_DESCRIBE"),

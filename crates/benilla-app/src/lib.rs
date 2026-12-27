@@ -39,7 +39,11 @@ pub mod addon_harness;
 /// real visibility, the display cutout). `pub`: `benilla-android`'s entry point sets the cutout
 /// mode before `run()`.
 pub mod android_jni;
+mod android_hud;
 mod android_keyboard;
+/// The touch layer's persisted user state: the floating controls' offsets, the HUD switch, the
+/// size step and the server history. Registered before the plugins whose geometry reads it.
+mod android_prefs;
 mod android_settings;
 mod area;
 mod area_poi;

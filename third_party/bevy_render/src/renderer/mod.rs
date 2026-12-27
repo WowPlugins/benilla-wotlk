@@ -482,6 +482,11 @@ pub async fn initialize_renderer(
     debug!("Configured wgpu adapter Limits: {:#?}", device.limits());
     debug!("Configured wgpu adapter Features: {:#?}", device.features());
 
+    // benilla: seed the persistent driver pipeline cache (a no-op unless the
+    // `BENILLA_PIPELINE_CACHE` env var is set — Android only; desktop drivers keep their own
+    // caches). See `pipeline_cache`'s module-level note on the export/import round trip.
+    crate::render_resource::init_driver_pipeline_cache(&device);
+
     RenderResources(
         RenderDevice::from(device),
         RenderQueue(Arc::new(WgpuWrapper::new(queue))),

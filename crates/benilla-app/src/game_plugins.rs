@@ -130,10 +130,19 @@ impl PluginGroup for GamePlugins {
             .add(crate::scene_keys::plugin)
             // Raises the Android soft keyboard while a text field has focus; a noop elsewhere.
             .add(crate::android_keyboard::AndroidKeyboardPlugin)
-            // The native settings screen (the logon server's address), opened from the touch
-            // layer's overlay button; its modal state gates the touch arbiter and this group's
-            // input pass. Registered before TouchPlugin, whose arbiter reads the state.
+            // The touch layer's persisted user state (control offsets, HUD switch, size step,
+            // server history): everything the touch layer, the HUD monitor and the settings
+            // screen's geometry read, loaded once at `Startup`. Before every reader.
+            .add(crate::android_prefs::UiPrefsPlugin)
+            // The native settings screen — on the device, the entry page the app boots into
+            // (the server address, the history, the HUD switch, the size step, Start Game);
+            // opened from the touch layer's overlay button in a session. Its modal state gates
+            // the touch arbiter and this group's input pass. Registered before TouchPlugin,
+            // whose arbiter reads the state.
             .add(crate::android_settings::AndroidSettingsPlugin)
+            // The HUD monitor pill (fps and battery draw), draggable through the touch arbiter
+            // like the overlay buttons.
+            .add(crate::android_hud::HudMonitorPlugin)
             // The touch arbiter (`crate::touch`): the resources the input pass, the mover and the
             // camera read. Ahead of the input pass by its own ordering.
             .add(crate::touch::TouchPlugin)

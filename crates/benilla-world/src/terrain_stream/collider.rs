@@ -10,7 +10,6 @@ use benilla_formats::CollisionMesh;
 use bevy::ecs::system::SystemState;
 use bevy::prelude::*;
 use bevy::tasks::futures_lite::future;
-use bevy::tasks::futures_lite::future;
 use bevy::tasks::{block_on, Task};
 
 /// Wall clock per frame for attaching finished colliders (one costs ~0.004 ms plus ~1.8e-5 ms per

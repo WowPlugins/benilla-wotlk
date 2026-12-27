@@ -9,7 +9,9 @@
 //! inside a button's circle is claimed as [`super::Role::Overlay`] — driving nothing while held
 //! — and, if it lifts as a tap (the arbiter's same age/travel test a world tap uses), publishes
 //! [`OverlayTap`]. Consumers flip their device state on the message; the keyboard's is
-//! [`crate::android_keyboard`].
+//! [`crate::android_keyboard`]. A finger that moves *past* the tap budget instead drags the
+//! button: the column is the player's to place, and the offsets and the size step live in
+//! [`crate::android_prefs::UiPrefs`].
 //!
 //! Drawing copies [`super::joystick`]'s two-disc ring, in the same append lane (`UiQuads::
 //! overlays`, rebuilt every frame) one z-step below the stick's — the stick only exists while a
@@ -19,6 +21,8 @@
 
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
+
+use crate::android_prefs::UiPrefs;
 
 /// Which overlay button a tap landed on. Grows with the buttons; the settings entry the native
 /// settings screen will hang off lands here as another variant.
@@ -48,27 +52,42 @@ const BUTTON_Z: u64 = u64::MAX - 7;
 
 /// The centre of button `n` (0 = topmost), logical px, y-down — the space `Touch::position()`
 /// reports. Top-right column, forced-landscape client: the corner a thumb doesn't reach while
-/// steering (the stick owns the bottom-left) and the login screen's fields don't cover.
-fn button_centre(n: usize, win: Vec2) -> Vec2 {
-    let x = win.x - MARGIN - BUTTON_R;
-    let y = MARGIN + BUTTON_R + n as f32 * (BUTTON_R * 2.0 + SPACING);
-    Vec2::new(x, y)
+/// steering (the stick owns the bottom-left) and the login screen's fields don't cover. The
+/// player's drag offset ([`UiPrefs`]) moves the whole column's members individually; the size
+/// step scales radius, inset and gap together.
+fn button_centre(n: usize, win: Vec2, prefs: &UiPrefs) -> Vec2 {
+    let r = BUTTON_R * prefs.scale;
+    let m = MARGIN * prefs.scale;
+    let sp = SPACING * prefs.scale;
+    let default = Vec2::new(
+        win.x - m - r,
+        m + r + n as f32 * (r * 2.0 + sp),
+    );
+    default + button_offset(n, prefs)
+}
+
+/// The player's drag offset for button `n`.
+fn button_offset(n: usize, prefs: &UiPrefs) -> Vec2 {
+    match n {
+        0 => prefs.keyboard,
+        _ => prefs.settings,
+    }
 }
 
 /// Does a touchdown at `pos` (y-down logical px) land on overlay button `n`? `win` is the
 /// window's logical size. A pure function so the arbiter's claim and the tests share one
 /// definition of "on the button".
-fn hits_button(n: usize, pos: Vec2, win: Vec2) -> bool {
-    (pos - button_centre(n, win)).length() <= BUTTON_R
+fn hits_button(n: usize, pos: Vec2, win: Vec2, prefs: &UiPrefs) -> bool {
+    (pos - button_centre(n, win, prefs)).length() <= BUTTON_R * prefs.scale
 }
 
 /// Which overlay button, if any, a touchdown at `pos` claims. The arbiter calls this before the
 /// FrameXML hit-test — a button must be clickable even when an addon parks a full-screen frame
 /// over the corner (the same full-screen-frame failure mode the joystick zone documents).
-pub(crate) fn hit(pos: Vec2, win: Vec2) -> Option<OverlayTap> {
-    if hits_button(0, pos, win) {
+pub(crate) fn hit(pos: Vec2, win: Vec2, prefs: &UiPrefs) -> Option<OverlayTap> {
+    if hits_button(0, pos, win, prefs) {
         Some(OverlayTap::Keyboard)
-    } else if hits_button(1, pos, win) {
+    } else if hits_button(1, pos, win, prefs) {
         Some(OverlayTap::Settings)
     } else {
         None
@@ -104,11 +123,16 @@ impl Plugin for OverlayButtonPlugin {
 /// dot — a dial's face, close enough at 34 px of translucent circle.
 fn drive_overlay_paint(
     cfg: Res<super::JoystickCfg>,
+    prefs: Res<UiPrefs>,
+    // An `Option` like the arbiter's: the settings plugin is not in every test app's build.
+    // While the settings panel is open the modal owns the screen — the buttons hide, or their
+    // corner column would float above the panel's wash.
+    settings: Option<Res<crate::android_settings::AndroidSettings>>,
     fingers: Res<super::Fingers>,
     window: Query<&Window, With<PrimaryWindow>>,
     mut quads: ResMut<crate::ui_pass::UiQuads>,
 ) {
-    if !cfg.enabled {
+    if !cfg.enabled || settings.as_deref().is_some_and(|s| s.open) {
         return;
     }
     let Ok(window) = window.single() else {
@@ -122,36 +146,44 @@ fn drive_overlay_paint(
         .active
         .iter()
         .filter(|f| f.role == super::Role::Overlay)
-        .find_map(|f| hit(f.pos, win));
+        .find_map(|f| hit(f.pos, win, &prefs));
 
-    button(0, held == Some(OverlayTap::Keyboard), win, &mut quads);
+    button(0, held == Some(OverlayTap::Keyboard), win, &prefs, &mut quads);
     // Three bars across the disc's middle: the keyboard's keycap rows.
-    let c = button_centre(0, win);
+    let c = button_centre(0, win, &prefs);
+    let r = BUTTON_R * prefs.scale;
     for (i, (w, dy)) in [(0.62, -0.30), (0.62, 0.0), (0.62, 0.30)].iter().enumerate() {
-        let w = BUTTON_R * w;
+        let w = r * w;
         quads.overlays.push(quad(
-            Rect::from_center_size(c + Vec2::new(0.0, BUTTON_R * dy), Vec2::new(w, 3.0)),
+            Rect::from_center_size(c + Vec2::new(0.0, r * dy), Vec2::new(w, 3.0)),
             BUTTON_Z + 2 + i as u64,
             [1.0, 1.0, 1.0, 0.55],
         ));
     }
 
-    button(1, held == Some(OverlayTap::Settings), win, &mut quads);
+    button(1, held == Some(OverlayTap::Settings), win, &prefs, &mut quads);
     // A ring and a centre dot: the dial face.
-    let c = button_centre(1, win);
-    quads.overlays.push(disc(c, BUTTON_R, [1.0, 1.0, 1.0, 0.55], BUTTON_Z + 2));
-    quads.overlays.push(disc(c, BUTTON_R * 0.55, [0.1, 0.1, 0.1, 0.30], BUTTON_Z + 3));
-    quads.overlays.push(disc(c, BUTTON_R * 0.30, [1.0, 1.0, 1.0, 0.60], BUTTON_Z + 4));
+    let c = button_centre(1, win, &prefs);
+    quads.overlays.push(disc(c, BUTTON_R * prefs.scale, [1.0, 1.0, 1.0, 0.55], BUTTON_Z + 2));
+    quads.overlays.push(disc(c, BUTTON_R * prefs.scale * 0.55, [0.1, 0.1, 0.1, 0.30], BUTTON_Z + 3));
+    quads.overlays.push(disc(c, BUTTON_R * prefs.scale * 0.30, [1.0, 1.0, 1.0, 0.60], BUTTON_Z + 4));
 }
 
 /// One button's two-disc ring at slot `n`, the inner disc's alpha raised while `pressed`.
-fn button(n: usize, pressed: bool, win: Vec2, quads: &mut crate::ui_pass::UiQuads) {
+fn button(
+    n: usize,
+    pressed: bool,
+    win: Vec2,
+    prefs: &UiPrefs,
+    quads: &mut crate::ui_pass::UiQuads,
+) {
     let disc_alpha = if pressed { 0.40 } else { 0.22 };
-    let centre = button_centre(n, win);
-    quads.overlays.push(disc(centre, BUTTON_R * 2.0, [1.0, 1.0, 1.0, 0.25], BUTTON_Z));
+    let centre = button_centre(n, win, prefs);
+    let r = BUTTON_R * prefs.scale;
+    quads.overlays.push(disc(centre, r * 2.0, [1.0, 1.0, 1.0, 0.25], BUTTON_Z));
     quads.overlays.push(disc(
         centre,
-        BUTTON_R * 2.0 - RING_PX * 2.0,
+        r * 2.0 - RING_PX * 2.0,
         [0.0, 0.0, 0.0, disc_alpha],
         BUTTON_Z + 1,
     ));
@@ -193,23 +225,48 @@ mod tests {
     #[test]
     fn the_keyboard_button_is_hit_at_its_centre_only() {
         let w = win();
-        let c = button_centre(0, w);
-        assert_eq!(hit(c, w), Some(OverlayTap::Keyboard));
-        assert_eq!(hit(c + Vec2::splat(BUTTON_R * 0.5), w), Some(OverlayTap::Keyboard));
-        assert_eq!(hit(Vec2::new(w.x * 0.5, w.y * 0.5), w), None);
-        assert_eq!(hit(Vec2::ZERO, w), None);
+        let p = UiPrefs::default();
+        let c = button_centre(0, w, &p);
+        assert_eq!(hit(c, w, &p), Some(OverlayTap::Keyboard));
+        assert_eq!(
+            hit(c + Vec2::splat(BUTTON_R * 0.5), w, &p),
+            Some(OverlayTap::Keyboard)
+        );
+        assert_eq!(hit(Vec2::new(w.x * 0.5, w.y * 0.5), w, &p), None);
+        assert_eq!(hit(Vec2::ZERO, w, &p), None);
     }
 
     /// The centre formula: first button top-right, `MARGIN` in from each edge, column going
-    /// down with a `SPACING` gap — the geometry the paint and the arbiter must agree on.
+    /// down with a `SPACING` gap — the geometry the paint and the arbiter must agree on. A drag
+    /// offset moves the button, and the scale step scales its reach.
     #[test]
     fn the_first_button_sits_margin_inset_from_the_top_right() {
         let w = win();
-        let c = button_centre(0, w);
+        let p = UiPrefs::default();
+        let c = button_centre(0, w, &p);
         assert!((c.x - (w.x - MARGIN - BUTTON_R)).abs() < f32::EPSILON);
         assert!((c.y - (MARGIN + BUTTON_R)).abs() < f32::EPSILON);
         // A second button, when one lands, must clear the first's circle.
-        let c1 = button_centre(1, w);
+        let c1 = button_centre(1, w, &p);
         assert!(c1.y - c.y >= BUTTON_R * 2.0 + SPACING - f32::EPSILON);
+
+        // The player's offset moves the button by exactly that much.
+        let mut moved = UiPrefs::default();
+        moved.keyboard = Vec2::new(-60.0, 40.0);
+        let c = button_centre(0, w, &moved);
+        assert!((c.x - (w.x - MARGIN - BUTTON_R + moved.keyboard.x)).abs() < f32::EPSILON);
+        assert!((c.y - (MARGIN + BUTTON_R + moved.keyboard.y)).abs() < f32::EPSILON);
+
+        // A smaller scale pulls the radius in with it.
+        let mut small = UiPrefs::default();
+        small.scale = 0.8;
+        let c_small = button_centre(0, w, &small);
+        let reach = BUTTON_R * small.scale;
+        assert!(
+            (c_small - Vec2::new(w.x - MARGIN * small.scale - BUTTON_R * small.scale, MARGIN * small.scale + BUTTON_R * small.scale)).length() < f32::EPSILON,
+            "the small step's default spot scales inset and radius together"
+        );
+        assert!(hits_button(0, c_small, w, &small));
+        assert!(!hits_button(0, c_small + Vec2::splat(reach + 1.0), w, &small));
     }
 }

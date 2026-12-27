@@ -587,6 +587,10 @@ impl PipelineCache {
                     zero_initialize_workgroup_memory: descriptor.zero_initialize_workgroup_memory,
                 };
 
+                // The persistent driver cache (present only when `BENILLA_PIPELINE_CACHE` is
+                // set): the driver reuses the machine code it produced for these builds in a
+                // previous process instead of recompiling them.
+                let driver_cache = driver_pipeline_cache();
                 let descriptor = RawRenderPipelineDescriptor {
                     multiview: None,
                     depth_stencil: descriptor.depth_stencil.clone(),
@@ -610,7 +614,7 @@ impl PipelineCache {
                             // TODO: Should this be the same as the vertex compilation options?
                             compilation_options,
                         }),
-                    cache: None,
+                    cache: driver_cache.as_ref(),
                 };
 
                 Ok(Pipeline::RenderPipeline(
@@ -666,6 +670,7 @@ impl PipelineCache {
 
                 drop((shader_cache, layout_cache));
 
+                let driver_cache = driver_pipeline_cache();
                 let descriptor = RawComputePipelineDescriptor {
                     label: descriptor.label.as_deref(),
                     layout: layout.as_ref().map(|layout| -> &PipelineLayout { layout }),
@@ -677,7 +682,7 @@ impl PipelineCache {
                         zero_initialize_workgroup_memory: descriptor
                             .zero_initialize_workgroup_memory,
                     },
-                    cache: None,
+                    cache: driver_cache.as_ref(),
                 };
 
                 Ok(Pipeline::ComputePipeline(
@@ -847,6 +852,59 @@ fn pipeline_error_context(cached_pipeline: &CachedPipeline) -> String {
     }
 }
 
+// ── The persistent driver pipeline cache ────────────────────────────────────────────────────────
+//
+// Android's Vulkan driver leaves shader-cache persistence to the application (see
+// `wgpu::PipelineCache`'s own doc), and a cold entry queues thousands of builds. A cache seeded
+// from disk at device creation — and re-exported once the queue drains — turns a subsequent
+// launch's minutes-long compile into driver cache hits. The desktop drivers manage their own
+// caches, so the whole surface is keyed off the `BENILLA_PIPELINE_CACHE` env var (set by
+// benilla's Android shell to `$BENILLA_HOME/pipeline-cache.bin`); unset, nothing is created and
+// every pipeline builds exactly as upstream does.
+static DRIVER_PIPELINE_CACHE: std::sync::OnceLock<Option<wgpu::PipelineCache>> =
+    std::sync::OnceLock::new();
+
+/// Seeds [`DRIVER_PIPELINE_CACHE`] from the `BENILLA_PIPELINE_CACHE` file, if any, on the
+/// freshly created device. Corrupt or foreign data falls back to an empty cache
+/// (`fallback: true`), so a bad file costs nothing but the read.
+pub(crate) fn init_driver_pipeline_cache(device: &wgpu::Device) {
+    let cache = std::env::var("BENILLA_PIPELINE_CACHE").ok().map(|path| {
+        let data = std::fs::read(&path).ok();
+        // SAFETY: the only bytes ever written to that file are ones this function chain read
+        // out of `PipelineCache::get_data` on this same device (the export side is
+        // `export_driver_pipeline_cache`, called only with the handle `init` created), which is
+        // the contract `create_pipeline_cache` puts on the data. Anything else in the file — a
+        // truncated or foreign write — falls back to an empty cache (`fallback: true`).
+        unsafe {
+            device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                label: Some("benilla-driver-pipeline-cache"),
+                data: data.as_deref(),
+                fallback: true,
+            })
+        }
+    });
+    let _ = DRIVER_PIPELINE_CACHE.set(cache);
+}
+
+/// The persistent driver pipeline cache, when this process runs with `BENILLA_PIPELINE_CACHE`
+/// set. Every pipeline build hands it to the driver, so the machine code produced in a previous
+/// process is reused instead of recompiled.
+pub fn driver_pipeline_cache() -> Option<wgpu::PipelineCache> {
+    DRIVER_PIPELINE_CACHE.get().cloned().flatten()
+}
+
+/// Exports the driver pipeline cache to `path` — atomically (temp file, then rename), as the
+/// cache doc recommends. Returns the byte count written, or `None` when there is no cache, or
+/// the driver has not produced data for it yet, or the volume rejected the write (a read-only
+/// mount; the session just keeps compiling without persistence).
+pub fn export_driver_pipeline_cache(path: &std::path::Path) -> Option<usize> {
+    let data = driver_pipeline_cache()?.get_data()?;
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, &data).ok()?;
+    std::fs::rename(&tmp, path).ok()?;
+    Some(data.len())
+}
+
 #[cfg(all(
     not(target_arch = "wasm32"),
     feature = "multi_threaded"
@@ -855,8 +913,19 @@ fn create_pipeline_task(
     task: impl Future<Output = Result<Pipeline, PipelineCacheError>> + Send + 'static,
     sync: bool,
 ) -> CachedPipelineState {
+    use std::sync::OnceLock;
+    static POOL: OnceLock<bevy_tasks::TaskPool> = OnceLock::new();
     if !sync {
-        return CachedPipelineState::Creating(bevy_tasks::AsyncComputeTaskPool::get().spawn(task));
+        // The builds run on their **own pool**, not `AsyncComputeTaskPool`: a cold entry queues
+        // thousands of builds (on-device: 5,662), each a blocking `vkCreateGraphicsPipelines` of
+        // seconds on a phone core, and everything else that parks a `block_on` on this pool
+        // starves behind them until the burst drains. benilla's physics (avian3d's collider-tree
+        // optimization, run inside the fixed schedule as a `block_on`) was killed exactly that
+        // way — the pool's four threads all showed `vkCreateGraphicsPipelines` while the main
+        // thread parked in `block_on_optimize_trees`, and the process died as an ANR. A dedicated
+        // pool gives the compiles full width at no cost elsewhere: its threads park when there is
+        // nothing to build.
+        return CachedPipelineState::Creating(POOL.get_or_init(bevy_tasks::TaskPool::new).spawn(task));
     }
 
     match bevy_tasks::block_on(task) {

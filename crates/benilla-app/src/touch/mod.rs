@@ -32,7 +32,7 @@
 //! | Role | Claimed when | Drives |
 //! |---|---|---|
 //! | [`Role::Joystick`] | touchdown inside the joystick zone (and no joystick finger yet) | [`TouchMove`] → WASD |
-//! | [`Role::Overlay`] | touchdown inside an overlay button's circle ([`overlay::hit`]) | nothing while held; a tap on lift publishes [`overlay::OverlayTap`] |
+//! | [`Role::Overlay`] | touchdown inside an overlay button's circle ([`overlay::hit`]) or on the HUD pill ([`crate::android_hud::hit`]) | nothing while held; a tap on lift publishes [`overlay::OverlayTap`], a past-tap-budget move drags the control |
 //! | [`Role::Ui`] | touchdown over a mouse-enabled UI frame | [`TouchPointer`] → the UI pointer |
 //! | [`Role::Look`] | anything else | [`TouchLook`] → camera yaw/pitch, and world taps. One finger turns the body (right-click's job); two or more orbit the camera only (left-click's — `TouchLook::finger_count` is how `player::camera` tells them apart) |
 //!
@@ -51,6 +51,8 @@
 use bevy::input::touch::Touches;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
+
+use crate::android_prefs::UiPrefs;
 
 mod joystick;
 pub(crate) mod overlay;
@@ -93,6 +95,23 @@ pub(crate) struct Finger {
     /// Total path length travelled (px). A tap is *short in both* time and distance; using
     /// straight-line displacement instead would let a fast circular scrub count as a tap.
     pub travel: f32,
+    /// The floating control this finger came down on, with the control's offset snapshot at
+    /// touchdown: the drag adds the finger's travel to that snapshot, so the control never
+    /// jumps under the thumb. `None` when the finger claimed nothing draggable.
+    pub drag: Option<(DragTarget, Vec2)>,
+}
+
+/// Which floating control an [`Role::Overlay`] finger came down on — the drag's write target.
+/// The tap verdict is re-derived from the stored position on release, but the drag needs its
+/// target for the whole gesture, so the claim carries it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum DragTarget {
+    /// The overlay keyboard button ([`overlay::OverlayTap::Keyboard`]).
+    Keyboard,
+    /// The overlay settings button ([`overlay::OverlayTap::Settings`]).
+    Settings,
+    /// The HUD monitor pill ([`crate::android_hud`]).
+    Hud,
 }
 
 /// Every finger currently down, with its role. Rebuilt incrementally each frame by
@@ -298,6 +317,8 @@ fn classify_touches(
     touches: Res<Touches>,
     time: Res<Time<Real>>,
     cfg: Res<JoystickCfg>,
+    // `ResMut`: the drag publishes into it (the offsets), while the claims read it.
+    mut prefs: ResMut<UiPrefs>,
     window: Query<&Window, With<PrimaryWindow>>,
     script: Option<NonSend<benilla_ui::script::UiScript>>,
     mut fingers: ResMut<Fingers>,
@@ -343,6 +364,10 @@ fn classify_touches(
         let pos = t.position();
         let in_zone = pos.x <= win_w * cfg.zone_w && pos.y >= win_h * (1.0 - cfg.zone_h);
 
+        // A finger on a floating control carries its drag target and the control's offset
+        // snapshot at touchdown; the drag adds the travel to that snapshot (the publish pass
+        // below), so the control never jumps under the thumb.
+        let mut drag = None;
         let role = if settings.as_deref().is_some_and(|s| s.open) {
             // The modal panel owns every finger: no stick, no UI, no look — see
             // [`crate::android_settings`]'s module doc. The claim is re-derived on release from
@@ -352,10 +377,19 @@ fn classify_touches(
             // The stick wins its zone outright — see the module doc on full-screen addon frames.
             anchor.centre = Some(pos);
             Role::Joystick
-        } else if overlay::hit(pos, Vec2::new(win_w, win_h)).is_some() {
+        } else if let Some(tap) = overlay::hit(pos, Vec2::new(win_w, win_h), &prefs) {
             // A button claims its finger before the FrameXML hit-test — see the module doc on
             // the mirror-image ordering. Which button the tap lands on is re-derived from the
-            // stored position on release, so the claim itself doesn't need to carry it.
+            // stored position on release; the drag target is the claim's.
+            drag = Some(match tap {
+                overlay::OverlayTap::Keyboard => (DragTarget::Keyboard, prefs.keyboard),
+                overlay::OverlayTap::Settings => (DragTarget::Settings, prefs.settings),
+            });
+            Role::Overlay
+        } else if crate::android_hud::hit(pos, Vec2::new(win_w, win_h), &prefs) {
+            // The HUD pill, after the buttons — it must never shadow a device control when the
+            // player drags it onto their corner.
+            drag = Some((DragTarget::Hud, prefs.hud));
             Role::Overlay
         } else if hits_ui(script.as_deref(), win_h, pos) {
             Role::Ui
@@ -371,6 +405,7 @@ fn classify_touches(
             pos,
             age: 0.0,
             travel: 0.0,
+            drag,
         });
     }
 
@@ -420,7 +455,20 @@ fn classify_touches(
                 look.finger_count += 1;
             }
             Role::Overlay => {
-                // Publishes nothing while held: the tap verdict is the release's ([`overlay`]).
+                // Past the tap budget the finger is dragging the control it claimed: the offset
+                // is the touchdown snapshot plus the finger's straight-line travel, so the
+                // control tracks the thumb from wherever it was grabbed. Within the budget the
+                // finger publishes nothing — the tap verdict is the release's ([`overlay`]).
+                if let Some((target, grab)) = f.drag {
+                    if f.travel > cfg.tap_max_px {
+                        let offset = grab + (f.pos - f.start);
+                        match target {
+                            DragTarget::Keyboard => prefs.keyboard = offset,
+                            DragTarget::Settings => prefs.settings = offset,
+                            DragTarget::Hud => prefs.hud = offset,
+                        }
+                    }
+                }
             }
             Role::Settings => {
                 // The modal panel's finger publishes nothing while held either; its lift is the
@@ -453,9 +501,13 @@ fn classify_touches(
                     // The same tap test a world tap uses, so a press that slides off (or a
                     // screen-edge system gesture that never settles) never toggles the control.
                     if f.age <= cfg.tap_max_secs && f.travel <= cfg.tap_max_px {
-                        if let Some(tap) = overlay::hit(f.pos, Vec2::new(win_w, win_h)) {
+                        if let Some(tap) = overlay::hit(f.pos, Vec2::new(win_w, win_h), &prefs) {
                             overlay_taps.write(tap);
                         }
+                    } else if f.travel > cfg.tap_max_px {
+                        // A drag repositioned a control: the new offsets persist. Saving on the
+                        // lift — not per frame — keeps the volume's writes at one per gesture.
+                        prefs.save();
                     }
                 }
                 Role::Settings => {

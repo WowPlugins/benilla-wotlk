@@ -35,34 +35,38 @@ mod imp {
         let app = bevy::android::ANDROID_APP.get()?;
         let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) }.ok()?;
         let activity = app.activity_as_ptr() as jni::sys::jobject;
-        let outcome = vm.attach_current_thread(|env| {
-            // The global reference is the crate's, not this wrapper's: see the module doc for why
-            // the wrapper's drop must never run.
-            let activity = std::mem::ManuallyDrop::new(unsafe { JObject::from_raw(activity) });
-            f(env, &activity)
-        });
-        // A pending Java exception poisons every later JNI call on the thread, so whichever way
-        // the call failed, clear it before the answer becomes `None`.
-        let inner = match outcome {
-            Ok(inner) => inner,
+        // jni 0.21's attach is closure-free: it hands back an `AttachGuard` whose deref is this
+        // thread's env, for as long as the guard lives.
+        let mut guard = match vm.attach_current_thread() {
+            Ok(guard) => guard,
             Err(attach_error) => {
                 eprintln!("android-jni: could not attach thread: {attach_error:?}");
-                let _ = vm.attach_current_thread(|env| env.exception_clear());
                 return None;
             }
         };
-        match inner {
+        let env: &mut JNIEnv = &mut guard;
+        // The global reference is the crate's, not this wrapper's: see the module doc for why
+        // the wrapper's drop must never run.
+        let activity = std::mem::ManuallyDrop::new(unsafe { JObject::from_raw(activity) });
+        match f(env, &activity) {
             Ok(value) => Some(value),
             Err(e) => {
                 eprintln!("android-jni: call failed: {e:?}");
-                let _ = vm.attach_current_thread(|env| env.exception_clear());
+                // A pending Java exception poisons every later JNI call on the thread, so the
+                // failure path clears it before the answer becomes `None`.
+                let _ = env.exception_clear();
                 None
             }
         }
     }
 
-    /// The window of the activity, as a local ref owned by the calling frame.
-    fn activity_window(env: &mut JNIEnv, activity: &JObject) -> jni::errors::Result<JObject<'_>> {
+    /// The window of the activity, as a local ref owned by the calling env's frame (`jni` 0.21
+    /// allocates the call's output in the env's local frame, so the returned ref outlives with
+    /// the env, not with the activity ref).
+    fn activity_window<'env_local>(
+        env: &mut JNIEnv<'env_local>,
+        activity: &JObject<'_>,
+    ) -> jni::errors::Result<JObject<'env_local>> {
         let window = env.call_method(
             activity,
             "getWindow",

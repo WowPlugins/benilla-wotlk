@@ -71,6 +71,9 @@ pub(crate) fn plugin(app: &mut App) {
         Last,
         (publish_cover, publish_compile_burst, record_warmed_views),
     );
+    // The driver-cache export reads the same counters the pass does; `Last` reads this frame's
+    // settled value whole (the pass's own drain work is already committed).
+    app.add_systems(Last, export_cache.after(record_warmed_views));
     // Pipeline warming, no 12340 counterpart, in the render; before Present, so the loading
     // screen reads this frame's gate.
     app.add_systems(
@@ -306,6 +309,10 @@ pub(crate) struct WarmPass {
     last_reveal: f32,
     reveal_frames: u32,
     showing: Vec<Entity>,
+    /// Driver-cache persistence: the settled count and wall clock at the last export, so the
+    /// queue-drained export fires only when new pipelines settled since ([`WARM_EXPORT_SECS`]).
+    exported_settled: usize,
+    last_export: Option<f32>,
 }
 
 impl WarmPass {
@@ -323,6 +330,9 @@ impl WarmPass {
 /// How long after the last reveal `pending == 0` means drained: the counters cross worlds a frame
 /// apart.
 const WARM_SETTLE_SECS: f32 = 0.25;
+/// The minimum gap between driver-cache exports ([`export_cache`]): re-exporting on every
+/// settled pipeline would rewrite a multi-megabyte file per frame's worth of compiles.
+const WARM_EXPORT_SECS: f32 = 30.0;
 /// Rigs revealed per frame, which bounds the first-sight extract and queue work each frame takes
 /// on; the compiles themselves run on the async-compute pool. Pacing at 200 rigs/frame spans the
 /// ~3,300 rigs across ~17 frames instead of stalling on VSync-paced tiny batches while still
@@ -571,6 +581,38 @@ fn run_warm_pass(
             );
         }
     }
+}
+
+/// Driver-cache persistence (`$BENILLA_PIPELINE_CACHE`, set by benilla-android; see
+/// [`bevy::render::render_resource::export_driver_pipeline_cache`]): whenever the pipeline queue
+/// has drained and new pipelines settled since the last export, re-export the cache so the next
+/// launch's driver hits include them — a mid-session entry keeps revealing novel variants long
+/// after the first cover lifted. Runs every frame and costs nothing until both conditions hold;
+/// with the env var unset (every desktop) the export itself is a no-op and the counters never
+/// matter.
+fn export_cache(mut warm: ResMut<WarmPass>, watch: Res<PipeWatch>, time: Res<Time<Real>>) {
+    let settled = watch.0.settled.load(Ordering::Relaxed);
+    if warm.exported_settled == settled
+        || !warm
+            .last_export
+            .is_none_or(|t| time.elapsed_secs() - t >= WARM_EXPORT_SECS)
+    {
+        return;
+    }
+    let created = watch.0.created.load(Ordering::Relaxed);
+    if created.saturating_sub(settled) != 0 {
+        return; // The queue is still draining; the next drain exports again.
+    }
+    if let Ok(path) = std::env::var("BENILLA_PIPELINE_CACHE") {
+        match bevy::render::render_resource::export_driver_pipeline_cache(std::path::Path::new(
+            &path,
+        )) {
+            Some(n) => info!("pipeline cache: exported {n} bytes to {path}"),
+            None => info!("pipeline cache: nothing to export yet"),
+        }
+    }
+    warm.exported_settled = settled;
+    warm.last_export = Some(time.elapsed_secs());
 }
 
 /// The view-class census: warn once per `Camera3d` view key that no rig rendered through, since

@@ -237,11 +237,14 @@ const CENSUS: &[(&str, &str)] = &[
     // The native settings screen's three inputs (the overlay's open tap, the modal field's keys,
     // the modal taps), in the same input frame their messages arrive.
     (
-        "benilla_app::android_settings::open_or_close",
+        "benilla_app::android_settings::open_from_overlay",
         "Input",
     ),
     ("benilla_app::android_settings::take_typed", "Input"),
     ("benilla_app::android_settings::take_taps", "Input"),
+    // The HUD monitor's half-second sample (frame count, battery read), gated on the switch —
+    // a timer's work in the timer slot.
+    ("benilla_app::android_hud::sample", "Timers"),
     ("benilla_app::sound::toggle_mute", "Input"),
     ("benilla_app::debug_panel::", "Input"),
     ("benilla_app::ui_chat::", "Input"),
@@ -693,6 +696,9 @@ const POST_CENSUS: &[(&str, &str)] = &[
         "Render/Layers",
     ),
     ("benilla_app::android_settings::paint", "Render/Layers"),
+    // The HUD monitor pill's paint (fps + battery draw), the same append lane below the
+    // overlay buttons' z-band.
+    ("benilla_app::android_hud::paint", "Render/Layers"),
     ("benilla_app::game_tip::", "Render/Layers"),
     ("benilla_app::screen_fade::", "Render/Layers"),
     ("benilla_app::cinematic::feed_ui", "Render/Layers"),

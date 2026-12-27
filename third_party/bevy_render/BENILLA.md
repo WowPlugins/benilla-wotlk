@@ -34,6 +34,29 @@ the pipeline warm pass and still timed out. Async, the warm drains and the login
 8.5–9.0 s instead of 11.1–12.5 s. Upstream's exclusion rests on an unmeasured recollection
 (bevyengine/bevy#10812); bevyengine/bevy#26151 proposes the same deletion.
 
+The async spawns also moved off `AsyncComputeTaskPool` onto a crate-private `TaskPool`
+(`create_pipeline_task`'s `POOL`). A cold entry queues thousands of builds — 5,662 on the Android
+device — each a blocking `vkCreateGraphicsPipelines` of seconds on a phone core, and the queue
+starved everything else that parks a `block_on` on the shared pool: avian3d's collider-tree
+optimization (`block_on_optimize_trees`, inside the fixed schedule) parked on the main thread
+behind the burst, the frame never returned, and the process died as an input-dispatch ANR (the
+ANR dump showed the pool's four threads all inside `vkCreateGraphicsPipelines` while the compute
+pool sat idle). The dedicated pool gives the compiles full width at no cost elsewhere; its
+threads park when there is nothing to build.
+
+## Patch — `renderer/mod.rs` + `render_resource/pipeline_cache.rs` (persistent driver cache)
+
+When the `BENILLA_PIPELINE_CACHE` env var is set, device creation seeds a `wgpu::PipelineCache`
+from that file (corrupt data falls back to an empty cache) and every render/compute pipeline
+build hands it to the driver, so machine code compiled in a previous process is reused instead of
+recompiled. `export_driver_pipeline_cache` persists the cache atomically (temp file + rename) and
+`driver_pipeline_cache` exposes the handle; benilla's warm pass exports once the queue drains.
+Android's Vulkan driver leaves shader-cache persistence entirely to the application (wgpu's
+`PipelineCache` doc names the platform), and a cold entry's 5,662 builds took minutes on the
+device — with the cache seeded, the second launch skips the compile burst and enters as fast as
+an in-process re-entry does. Unset (every desktop), nothing changes: those drivers manage their
+own caches.
+
 ## Patch — `src/camera.rs`
 
 `camera_system` refreshes a camera targeting a window when the window's physical size or scale
