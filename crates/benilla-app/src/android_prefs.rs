@@ -20,6 +20,16 @@ use bevy::prelude::*;
 /// The size steps the settings screen's row picks between. Index 1 is the default.
 pub(crate) const SCALE_STEPS: [f32; 3] = [0.8, 1.0, 1.25];
 
+/// The UI scale steps the settings screen's own row picks between. Index 0 is `None` — the
+/// client's own rule (auto screen-size scale) stands; the rest pin the UI parent's scale
+/// ([`crate::ui_script::UiScaleSetting`]), a phone's answer to dialogs laid out for a monitor.
+pub(crate) const UI_SCALE_STEPS: [Option<f32>; 5] = [None, Some(0.8), Some(1.0), Some(1.25), Some(1.5)];
+
+/// The dialogue-text steps the settings screen's text row picks between: the multiplier on the
+/// reading text's font height — the gossip dialog, the quest descriptions and the chat frame,
+/// where a phone's small stock faces need a bigger run of words. Index 0 is the client's own size.
+pub(crate) const DIALOG_STEPS: [f32; 3] = [1.0, 1.25, 1.5];
+
 /// How many addresses the history keeps, most recent first.
 pub(crate) const HISTORY_MAX: usize = 8;
 
@@ -31,6 +41,19 @@ pub(crate) struct UiPrefsPlugin;
 impl Plugin for UiPrefsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<UiPrefs>().add_systems(Startup, load);
+        // The scale override rides the prefs file; the UI reads it through the cvar resource
+        // every frame, so the row's pick lands the moment the panel closes. In the input slot,
+        // the same band the panel's taps ran in ([`crate::game_loop::GameLoop::Input`]).
+        app.add_systems(
+            Update,
+            apply_ui_scale
+                .in_set(crate::game_loop::GameLoop::Input)
+                // The input band's UiPress members are the prefs' writers and the scale cvar's
+                // other hands: the arbiter's drag and the panel's taps write the prefs, the pass
+                // and the tradeskill drain run the frame's Lua. The pin reads whatever the frame
+                // settled on, so one declared edge after the whole set, not one per member.
+                .after(crate::ui_script::UiPress),
+        );
     }
 }
 
@@ -48,6 +71,11 @@ pub(crate) struct UiPrefs {
     pub(crate) hud_enabled: bool,
     /// The floating layer's size, one of [`SCALE_STEPS`].
     pub(crate) scale: f32,
+    /// The UI parent's scale the player pinned, one of [`UI_SCALE_STEPS`]' `Some` values; `None`
+    /// (the default) leaves the client's own scale rule standing.
+    pub(crate) ui_scale: Option<f32>,
+    /// The reading text's size multiplier, one of [`DIALOG_STEPS`]; `1.0` is the client's own size.
+    pub(crate) dialog_font: f32,
     /// Saved logon addresses, most recent first, deduplicated on write.
     pub(crate) history: Vec<String>,
 }
@@ -60,6 +88,8 @@ impl Default for UiPrefs {
             hud: Vec2::ZERO,
             hud_enabled: true,
             scale: SCALE_STEPS[1],
+            ui_scale: None,
+            dialog_font: DIALOG_STEPS[0],
             history: Vec::new(),
         }
     }
@@ -77,6 +107,15 @@ impl UiPrefs {
         kv(&mut out, "hud", format!("{} {}", self.hud.x, self.hud.y));
         kv(&mut out, "hud_on", if self.hud_enabled { "1" } else { "0" }.into());
         kv(&mut out, "scale", format!("{}", self.scale));
+        kv(
+            &mut out,
+            "uiscale",
+            match self.ui_scale {
+                Some(v) => format!("{v}"),
+                None => "auto".into(),
+            },
+        );
+        kv(&mut out, "dlgfont", format!("{}", self.dialog_font));
         for addr in &self.history {
             kv(&mut out, "hist", addr.clone());
         }
@@ -117,6 +156,17 @@ impl UiPrefs {
                     self.scale = s;
                 }
             }
+            "uiscale" => {
+                self.ui_scale = match rest.trim() {
+                    "auto" => None,
+                    v => v.parse().ok().map(|v: f32| v.clamp(0.5, 1.5)),
+                };
+            }
+            "dlgfont" => {
+                if let Ok(v) = rest.trim().parse::<f32>() {
+                    self.dialog_font = v.clamp(1.0, 2.0);
+                }
+            }
             "hist" => {
                 let addr = rest.trim().to_string();
                 if !addr.is_empty() && !self.history.contains(&addr) {
@@ -149,6 +199,23 @@ impl UiPrefs {
     }
 }
 
+/// Writes the pinned UI scale into the cvar resource ([`crate::ui_script::UiScaleSetting`]):
+/// `useUiScale` on and the row's value in, the client's own scale rule otherwise. A frame's
+/// `Option`-guarded compare-and-set — the row lands the moment the panel closes, and the env
+/// pin (`$WOW_UI_SCALE`) keeps outranking everything by never being touched.
+fn apply_ui_scale(prefs: Res<UiPrefs>, mut setting: Option<ResMut<crate::ui_script::UiScaleSetting>>) {
+    let Some(v) = prefs.ui_scale else {
+        return;
+    };
+    let Some(setting) = setting.as_deref_mut() else {
+        return;
+    };
+    if !setting.use_ui_scale || (setting.ui_scale - v).abs() > 0.01 {
+        setting.ui_scale = v;
+        setting.use_ui_scale = true;
+    }
+}
+
 /// Reads the file once at boot. A missing file, a missing mount or a torn line all degrade to
 /// defaults per line — the player's first run simply has nothing to read.
 fn load(mut prefs: ResMut<UiPrefs>) {
@@ -178,6 +245,8 @@ mod tests {
             hud: Vec2::new(30.0, 60.0),
             hud_enabled: false,
             scale: SCALE_STEPS[2],
+            ui_scale: UI_SCALE_STEPS[3],
+            dialog_font: DIALOG_STEPS[2],
             history: vec!["logon.example.org:3724".into(), "127.0.0.1".into()],
         };
         prefs.push_history("first.example.org"); // newest first, at the head
@@ -192,8 +261,18 @@ mod tests {
         assert_eq!(back.hud, prefs.hud);
         assert!(!back.hud_enabled);
         assert!((back.scale - SCALE_STEPS[2]).abs() < f32::EPSILON);
+        assert_eq!(back.ui_scale, prefs.ui_scale);
+        assert!((back.dialog_font - DIALOG_STEPS[2]).abs() < f32::EPSILON);
         assert_eq!(back.history, prefs.history);
         assert_eq!(back.history[0], "first.example.org");
+
+        // And the auto form: `auto` reads back as `None`.
+        prefs.ui_scale = None;
+        let mut auto = UiPrefs::default();
+        for line in prefs.to_text().lines() {
+            auto.apply_line(line);
+        }
+        assert_eq!(auto.ui_scale, None);
     }
 
     /// A line the parser does not know — an older file's, or a hand edit's — is skipped, not an

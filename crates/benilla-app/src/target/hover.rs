@@ -857,15 +857,63 @@ impl HitUnits<'_, '_> {
     }
 }
 
+/// The GameObject parts the world pick may hit, grouped by their net entity, which
+/// [`track_go_pick_groups`] keeps and every pick reads: the hover's, a press's fresh pick, an
+/// arm's.
+#[derive(Resource, Default)]
+pub(crate) struct GoPickGroups(pub(crate) Vec<(Entity, Vec<Entity>)>);
+
+/// Keep [`GoPickGroups`], rebuilt only on GameObject-part stream edges (a type id never changes
+/// after create), once a frame ahead of the frame's input pass, so every pick that frame — the
+/// hover's and a press's fresh pick's — reads the same set. A part despawned between edges
+/// misses at the caster.
+///
+/// Transports (TRANSPORT 11, MAP_OBJECT 14, MO_TRANSPORT 15) never join: the reference's model
+/// resolver gives them no pick geometry and their interaction predicates are constant false, so
+/// a ship's hull never swallows the pick of an NPC on deck.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn track_go_pick_groups(
+    added: Query<(), Added<GoPickPart>>,
+    mut removed: RemovedComponents<GoPickPart>,
+    go_parts: Query<Entity, With<GoPickPart>>,
+    cards: Query<&BillboardCard>,
+    guids: Query<&Guid>,
+    child_of: Query<&ChildOf>,
+    stores: Query<&ObjectStore>,
+    mut groups: ResMut<GoPickGroups>,
+) {
+    if removed.read().next().is_none() && added.is_empty() {
+        return;
+    }
+    let resolve_net = |e: Entity| net_entity_of(e, &cards, &guids, &child_of);
+    groups.0.clear();
+    let mut by_net: bevy::platform::collections::HashMap<Entity, usize> = default();
+    for part in &go_parts {
+        let net = resolve_net(part);
+        if stores
+            .get(net)
+            .is_ok_and(|s| matches!(s.0.gameobject_type_id(), 11 | 14 | 15))
+        {
+            continue;
+        }
+        match by_net.get(&net) {
+            Some(&idx) => groups.0[idx].1.push(part),
+            None => {
+                by_net.insert(net, groups.0.len());
+                groups.0.push((net, vec![part]));
+            }
+        }
+    }
+}
+
 /// The picker's state as one [`SystemParam`] (the picker is at Bevy's 16-param limit): the
-/// GameObject pick-set cache grouped by net entity and the stream edges that rebuild it, the
-/// per-frame reusable pass buffers, the held pick and the probe's report.
+/// reusable per-frame pass buffers, the held pick and the probe's report. The pick groups are a
+/// resource ([`GoPickGroups`]), so a pick can also run inside a call — a press's fresh pick —
+/// without owning the stream edges.
 #[derive(bevy::ecs::system::SystemParam)]
 pub(super) struct GoPickSet<'w, 's> {
-    added: Query<'w, 's, (), Added<GoPickPart>>,
-    removed: RemovedComponents<'w, 's, GoPickPart>,
-    /// Non-transport GameObject pick parts grouped by net entity, rebuilt only on stream edges.
-    groups: Local<'s, Vec<(Entity, Vec<Entity>)>>,
+    /// Non-transport GameObject pick parts grouped by net entity, kept by [`track_go_pick_groups`].
+    groups: Res<'w, GoPickGroups>,
     /// Reusable per-frame part set for GameObjects that passed type, highlight and sphere gates.
     pass_set: Local<'s, bevy::platform::collections::HashSet<Entity>>,
     /// Reusable per-frame set of GameObject net entities whose authored sphere touched the segment.
@@ -1046,43 +1094,21 @@ pub(super) fn update_hover(
     mut cache: GoPickSet,
 ) {
     *cache.frame = cache.frame.wrapping_add(1);
-    let added_parts = &cache.added;
-    let removed_parts = &mut cache.removed;
-    let go_groups = &mut *cache.groups;
+    let go_groups = &cache.groups.0;
     let go_pass_set = &mut *cache.pass_set;
     let go_sphered = &mut *cache.sphered;
     let last_pick = &mut *cache.last_pick;
     let cards = &cache.cards;
     let resolve_net = |e: Entity| net_entity_of(e, cards, &objects.guids, &objects.child_of);
-    // The GameObject pick groups, rebuilt only on GameObject-part stream edges (a type id never
-    // changes after create). Maintained before any early return: an `Added` edge shows only on its
-    // own frame, so a rebuild behind the cursor gates would drop parts streamed in while the
-    // pointer sat on UI. A part despawned between edges misses at the caster.
-    //
-    // Transports (TRANSPORT 11, MAP_OBJECT 14, MO_TRANSPORT 15) never join: the reference's model
-    // resolver gives them no pick geometry and their interaction predicates are constant false, so
-    // a ship's hull never swallows the pick of an NPC on deck.
-    if removed_parts.read().next().is_some() || !added_parts.is_empty() {
-        go_groups.clear();
-        let mut by_net: bevy::platform::collections::HashMap<Entity, usize> = default();
-        for part in &objects.go_parts {
-            let net = resolve_net(part);
-            if objects
-                .stores
-                .get(net)
-                .is_ok_and(|s| matches!(s.0.gameobject_type_id(), 11 | 14 | 15))
-            {
-                continue;
-            }
-            match by_net.get(&net) {
-                Some(&idx) => go_groups[idx].1.push(part),
-                None => {
-                    by_net.insert(net, go_groups.len());
-                    go_groups.push((net, vec![part]));
-                }
-            }
-        }
-    }
+    // The aim: the OS pointer, else the probe's for a cursorless window, as the world trace
+    // published it this frame, so the segment's end and the pick share one ray.
+    let view = camera.single().ok().zip(window.single().ok());
+    let Some(view) = view else {
+        // No world camera — no world to pick over (char select, a headless session). The last
+        // pick stands: clearing it here would erase a press's fresh pick taken ahead of a frame
+        // that has not aimed yet.
+        return;
+    };
     hovered.target = None;
     hovered.guid = None;
     hovered.corpse = None;
@@ -1092,9 +1118,6 @@ pub(super) fn update_hover(
     hovered_object.guid = None;
     hovered_object.distance = f32::MAX;
 
-    // The aim: the OS pointer, else the probe's for a cursorless window, as the world trace
-    // published it this frame, so the segment's end and the pick share one ray.
-    let view = camera.single().ok().zip(window.single().ok());
     let probing = super::hover_probe::armed();
     let probe_aim = probing.then(super::hover_probe::now).flatten();
 
@@ -1137,9 +1160,8 @@ pub(super) fn update_hover(
         *last_pick = None;
         return;
     }
-    let Some(((camera, cam_tf), window)) = view else {
-        return;
-    };
+    let ((camera, cam_tf), window) = view;
+    // Cursorless (and unprobed) is no pick at all: the last one dies with the aim.
     let Some(cursor) = window.cursor_position().or(probe_aim) else {
         return;
     };
@@ -1767,6 +1789,7 @@ mod tests {
         use bevy::window::WindowResolution;
 
         world.init_resource::<CameraControl>();
+        world.init_resource::<GoPickGroups>();
         world.init_resource::<crate::target::WorldFrameRelative>();
         world.init_resource::<PointerOverUi>();
         world.insert_resource(PickOcclusion {
@@ -2552,6 +2575,9 @@ mod tests {
         world
             .run_system_cached(crate::spell::targeting::publish_picks_self)
             .expect("the self bit publishes");
+        world
+            .run_system_cached(track_go_pick_groups)
+            .expect("the go groups track");
         world
             .run_system_cached(update_hover)
             .expect("the pick runs");
@@ -3690,6 +3716,9 @@ mod tests {
         world
             .run_system_cached(crate::spell::targeting::publish_picks_self)
             .expect("publish");
+        world
+            .run_system_cached(track_go_pick_groups)
+            .expect("the go groups track");
         world.run_system_cached(update_hover).expect("hover runs");
         assert_eq!(
             world.resource::<HoveredObject>().target,
@@ -3701,6 +3730,7 @@ mod tests {
         world
             .entity_mut(chest)
             .insert(crate::go_anim::GoAnim::seen_in(0));
+        world.run_system_cached(track_go_pick_groups).ok();
         world.run_system_cached(update_hover).expect("hover runs");
         assert_eq!(
             world.resource::<HoveredObject>().target,

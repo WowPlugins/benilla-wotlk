@@ -1458,12 +1458,17 @@ fn regenerate_backdrops(
 /// ([`super::measure::ensure_measured`]), as both must build the same cache key.
 pub(super) fn measure_request_for(model: &mut Model, rh: RegionHandle) -> Option<MeasureRequest> {
     let (key, scale) = stale_measure_key(model, rh)?;
+    let owner = model.arena.region(rh).map(|r| r.owner);
     let d = model.region_data.get(&rh)?;
     let text = d.text.clone().filter(|t| !t.is_empty())?;
     let wrap_width = d.size.map(|s| s.0).filter(|w| *w > 0.0);
     let wrap = model.text_wrap(d);
     let font = d.font_path.clone();
-    let height = d.font_height;
+    // The dialogue-text step rides the measured height too: the wrapped block's row count comes
+    // back for the size it draws at, or the block re-wraps to the client's own rows.
+    let height = d
+        .font_height
+        .map(|h| h * super::dialog_font::dialogue_scale(model, owner));
     let text_height = d.text_height;
     let outline = d.outline;
     let spacing = d.font_spacing;

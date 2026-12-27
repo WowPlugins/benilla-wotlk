@@ -356,6 +356,19 @@ pub(crate) fn latch_press_pick(
     };
 }
 
+/// The press's pick, taken fresh at the press's cursor (`0x4fa570` → `0x481f00` → `0x481190`):
+/// a touch tap's press reaches the arm with the cursor just aimed, and a cached hover can be a
+/// frame behind — the reference arms with a pick made at the press itself, and so do we. The
+/// focus legs, the world leg and the cursor's verdict re-run here at the press cursor, ahead of
+/// this frame's world pick, idempotently; the pick groups a resource keeps both reads one.
+pub(crate) fn latch_press_pick_now(world: &mut World) {
+    let _ = world.run_system_cached(hover::pick_focus_frame_unit);
+    let _ = world.run_system_cached(hover::update_pick_occlusion);
+    let _ = world.run_system_cached(hover::update_hover);
+    let _ = world.run_system_cached(cursor_mode::classify_cursor);
+    let _ = world.run_system_cached(latch_press_pick);
+}
+
 /// Whether the pick is a GameObject, so a click acts on it. The reference makes one pick over all
 /// objects and so does [`hover::update_hover`], which fills one of the two readings; given both, as
 /// a caller's own pair can be, the GameObject acts only when strictly nearer, and a corpse holds
@@ -478,6 +491,7 @@ impl Plugin for TargetPlugin {
             .init_resource::<MouseoverGuid>()
             .init_resource::<HoveredObject>()
             .init_resource::<PickOcclusion>()
+            .init_resource::<hover::GoPickGroups>()
             .init_resource::<PressPick>()
             .init_resource::<WorldCursor>()
             .init_resource::<cursor_mode::AttackFork>()
@@ -529,6 +543,12 @@ impl Plugin for TargetPlugin {
                 )
                     .chain()
                     .in_set(WorldPick),
+            )
+            // The GameObject pick groups ahead of the frame's input pass, so the hover's and a
+            // press's fresh pick read the same set ([`hover::track_go_pick_groups`]).
+            .add_systems(
+                PreUpdate,
+                hover::track_go_pick_groups.before(bevy::input::InputSystems),
             )
             // After the frame's calls: the clicks, the non-mouse selection writers, then the flash
             // and the ring off the frame's final selection, all reading this frame's pick.

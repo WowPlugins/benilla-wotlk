@@ -690,6 +690,9 @@ pub(crate) struct DispatchLocals {
     /// Whether the touch layers held a look session last frame: the swipe's engage reads as the
     /// rising edge of this.
     touch_look_held: bool,
+    /// Last frame's stick move bits (`TouchAxes::word`'s movement half): the stick rides no key
+    /// edge, so this is the edge the mover's sync waits on.
+    touch_move_word: u32,
 }
 
 /// The input pass (`0x480410` at `0x47f12d`): it takes the frame's input messages one at a time in
@@ -740,14 +743,13 @@ pub(crate) fn run_input_pass(
         .get_resource::<crate::touch::TouchLook>()
         .copied()
         .unwrap_or_default();
-    let pointer = world
-        .get_resource::<crate::touch::TouchPointer>()
-        .copied()
-        .unwrap_or_default();
     let mv = world
         .get_resource::<crate::touch::TouchMove>()
         .copied()
         .unwrap_or_default();
+    let in_world = world
+        .get_resource::<State<crate::char_select::ClientState>>()
+        .is_some_and(|s| *s.get() == crate::char_select::ClientState::InWorld);
     {
         let look_turn = look.active && look.finger_count == 1;
         let look_orbit = look.active && look.finger_count >= 2;
@@ -761,6 +763,22 @@ pub(crate) fn run_input_pass(
                 look_orbit,
             });
         }
+        // The stick's bits arrive as a per-frame resource write, never a key edge — no Start or
+        // Stop body runs for them, and so the event-driven sync every key's edge makes would
+        // never see them: the mover's plan would keep the last key edge's verdict and the thumb
+        // would push a stick that moved nothing. This is the edge instead: the movement half of
+        // the word, diffed against last frame's, syncing the mover once per change — the same
+        // call a key's edge makes — with the frames between riding the plan it produced.
+        let move_word = u32::from(mv.forward) << 4
+            | u32::from(mv.backward) << 5
+            | u32::from(mv.strafe_left) << 6
+            | u32::from(mv.strafe_right) << 7;
+        if move_word != locals.touch_move_word {
+            locals.touch_move_word = move_word;
+            if in_world {
+                crate::script_calls::in_call_step(world, crate::player::mover_sync::resync_mover);
+            }
+        }
         // The session's engage is the rising edge, the reference's own engage inside the Start
         // call (`0x6047e0` at `0x5fa264`); the falling edge rides the word through the frame's
         // look session, which disengages a held button the word no longer holds.
@@ -769,24 +787,15 @@ pub(crate) fn run_input_pass(
             crate::player::camera::engage_look_in_call(world, look_turn);
         }
         locals.touch_look_held = held;
-        // The swipe as one relative move, ahead of the tap's edges: the same order the window's
-        // own motion and buttons arrive in.
+        // The swipe as one relative move: the same order the window's own motion arrives in.
+        // The interface finger's click and drag are the virtual mouse's synthetic mouse
+        // ([`crate::touch`]'s gestures, [`vmouse`]), so no button event is queued here — the
+        // world's and the interface's clicks ride the same mouse path the desktop's do.
         if look.active && look.delta != Vec2::ZERO {
             events.push(Taken::Look(look.delta));
         }
-        for (edge, state) in [
-            (pointer.just_pressed, ButtonState::Pressed),
-            (pointer.just_released, ButtonState::Released),
-        ] {
-            if edge {
-                events.push(Taken::Button(MouseButton::Left, state));
-            }
-        }
     }
     let mut ui = UiWalk::begin(world, ui_inputs, &mut ui_locals, mods, &events);
-    let in_world = world
-        .get_resource::<State<crate::char_select::ClientState>>()
-        .is_some_and(|s| *s.get() == crate::char_select::ClientState::InWorld);
     let mut script = world
         .get_non_send_resource::<UiScript>()
         .map(UiScript::share);

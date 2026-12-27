@@ -321,6 +321,17 @@ impl UiScript {
         self.model_ref().frame_to_id.get(&hit).copied()
     }
 
+    /// [`Self::hit_test`] with the hit frame's resolved rect, for a caller that *sizes* the hit
+    /// (the touch arbiter ranks a small button over the movement stick; a full-screen container
+    /// must not). One traversal, both answers. Rect in the engine's 768-virtual units.
+    pub fn hit_test_rect(&self, x: f32, y: f32) -> Option<(u32, Rect)> {
+        let hit = self.hit_test_frame(x, y)?;
+        let model = self.model_ref();
+        let id = model.frame_to_id.get(&hit).copied()?;
+        let rect = model.resolved.get(&hit).copied()?;
+        Some((id, rect))
+    }
+
     /// The name of the frame [`Self::hit_test`] captures at `(x, y)`, for tests and probes.
     pub fn hit_test_name(&self, x: f32, y: f32) -> Option<String> {
         let id = self.hit_test(x, y)?;

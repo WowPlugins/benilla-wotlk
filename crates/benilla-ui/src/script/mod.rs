@@ -89,6 +89,7 @@ mod binder;
 pub(crate) mod binding_abi;
 mod binding_commands;
 mod dialog_verbs;
+pub(crate) mod dialog_font;
 pub mod focus;
 mod secure_call;
 pub(crate) mod taint;
@@ -1506,6 +1507,19 @@ impl UiScript {
         self.invalidate_text_measures();
         self.fire_event("UPDATE_FLOATING_CHAT_WINDOWS", vec![]);
         true
+    }
+
+    /// Push the dialogue-text size multiplier ([`super::dialog_font`]): the gossip dialog, the
+    /// quest frames and the chat frame's text re-measures at the new size, everything else stands.
+    /// Setting the client's own `1.0` again is a no-op, as is a repeat push of the same value.
+    pub fn set_dialog_font(&mut self, scale: f32) {
+        if (self.model_ref().dialog_font - scale).abs() < 0.001 {
+            return;
+        }
+        self.model_mut().dialog_font = scale;
+        // The scaled frames' wrapped blocks re-measure at the new height (the rows, the region
+        // sizes, the editbox line heights); the next extract reads the multiplier off the model.
+        self.invalidate_text_measures();
     }
 
     /// Push the modifier state behind `IsShiftKeyDown`/`IsControlKeyDown`/`IsAltKeyDown`; the app

@@ -33,8 +33,19 @@
 //! |---|---|---|
 //! | [`Role::Joystick`] | touchdown inside the joystick zone (and no joystick finger yet) | [`TouchMove`] → WASD |
 //! | [`Role::Overlay`] | touchdown inside an overlay button's circle ([`overlay::hit`]) or on the HUD pill ([`crate::android_hud::hit`]) | nothing while held; a tap on lift publishes [`overlay::OverlayTap`], a past-tap-budget move drags the control |
-//! | [`Role::Ui`] | touchdown over a mouse-enabled UI frame | [`TouchPointer`] → the UI pointer |
-//! | [`Role::Look`] | anything else | [`TouchLook`] → camera yaw/pitch, and world taps. One finger turns the body (right-click's job); two or more orbit the camera only (left-click's — `TouchLook::finger_count` is how `player::camera` tells them apart) |
+//! | [`Role::Ui`] | touchdown over a mouse-enabled UI frame | the virtual mouse's click and drag ([`vmouse`]); [`TouchPointer`] → the UI pointer (the hover feed) |
+//! | [`Role::Look`] | anything else | [`TouchLook`] → camera yaw/pitch, and the world's taps, double taps and holds (the virtual mouse's). One finger turns the body (right-click's job); two or more orbit the camera only (left-click's — `TouchLook::finger_count` is how `player::camera` tells them apart) |
+//!
+//! # The gestures, as the reference touch port has them
+//!
+//! A click is the *lift's* — the finger's touchdown only aims the cursor (the hover, the
+//! tooltip), and the tap's press and release run when it lifts, so a held finger is never a
+//! click waiting to happen. A finger that has rested past the tap budget without dragging is a
+//! *long press*, and its right click fires while the thumb still holds — the bag item's menu,
+//! the loot window. A second tap inside [`DOUBLE_TAP_SECS`] of the last is a *double tap*, the
+//! world's interact/attack. A finger that drags over the interface presses the left button
+//! where it landed and releases where it lifted (the item pickup, the sliders); one that drags
+//! over the world is the look swipe.
 //!
 //! The order matters: the joystick is tested first so it keeps working even if an addon parks a
 //! transparent full-screen frame over the world (a real failure mode — a frame that takes the
@@ -46,9 +57,7 @@
 //!
 //! Nothing here reads or writes [`bevy::input::ButtonInput<MouseButton>`], and [`TouchPointer`] is
 //! only consulted by the UI pass when the window reports no cursor of its own. A real mouse takes
-//! the same path it always did.
-
-use bevy::input::touch::Touches;
+//! the same path it always did.use bevy::input::touch::Touches;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
@@ -56,6 +65,7 @@ use crate::android_prefs::UiPrefs;
 
 mod joystick;
 pub(crate) mod overlay;
+pub(crate) mod vmouse;
 
 /// What a finger was claimed for on touchdown. Assigned once; never reassigned.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -95,6 +105,13 @@ pub(crate) struct Finger {
     /// Total path length travelled (px). A tap is *short in both* time and distance; using
     /// straight-line displacement instead would let a fast circular scrub count as a tap.
     pub travel: f32,
+    /// The interface finger's drag has begun: the left press landed where the finger landed
+    /// ([`vmouse::VirtualMouse::press`]), the moves between ride the aim, the lift releases.
+    /// Set once, on the frame the finger's travel first passes the tap budget.
+    pub dragging: bool,
+    /// The hold's right click has fired (the world's or the interface's): the tap the lift
+    /// would have made must not fire behind it — the hold *is* the gesture.
+    pub long_fired: bool,
     /// The floating control this finger came down on, with the control's offset snapshot at
     /// touchdown: the drag adds the finger's travel to that snapshot, so the control never
     /// jumps under the thumb. `None` when the finger claimed nothing draggable.
@@ -174,25 +191,10 @@ pub(crate) struct TouchLook {
 /// [`Touches`], and — critically — `pos` stays valid on the release frame.
 #[derive(Resource, Default, Clone, Copy)]
 pub(crate) struct TouchPointer {
-    /// Logical px, y-down. `None` when no UI finger is down *and* none released this frame.
+    /// Logical px, y-down. `None` when no UI finger is down. The UI pass reads it as the
+    /// touch stand-in for a missing cursor; the click itself is the virtual mouse's synthetic
+    /// pair — the same path a desktop mouse's press and release take.
     pub pos: Option<Vec2>,
-    /// The UI finger came down this frame.
-    pub just_pressed: bool,
-    /// The UI finger lifted this frame. Reported on the same frame `pos` still resolves, so the
-    /// press/release pair always completes.
-    pub just_released: bool,
-}
-
-/// A world tap: a [`Role::Look`] finger that lifted without really moving. This is how you select
-/// a mob without a mouse, and it is why look-drag and world-click can share one finger — the same
-/// arbitration the desktop client does between "right-drag to turn" and "right-click to interact".
-#[derive(Message, Clone, Copy, Debug)]
-pub(crate) struct TouchWorldTap {
-    /// Logical px, y-down.
-    // Published for the world-click reader, which the touch layer does not have yet; unread in
-    // the dev build only, so an `allow` and not an `expect`.
-    #[allow(dead_code)]
-    pub pos: Vec2,
 }
 
 /// Tunables. Every one is an env var so a device can be dialled in without a rebuild — the same
@@ -245,7 +247,11 @@ impl Default for JoystickCfg {
             // touchzone's screen footprint, not the stick's own feel.
             zone_w: env_f("WOW_TOUCH_ZONE_W", 0.38).clamp(0.05, 1.0),
             zone_h: env_f("WOW_TOUCH_ZONE_H", 0.51).clamp(0.05, 1.0),
-            radius: env_f("WOW_TOUCH_RADIUS", 110.0).max(20.0),
+            // The reference touch port's stick (`inilla-core`'s `stick_radius: 56`): full
+            // deflection a thumb's length from the touchdown, and a base ring the phone's
+            // ~400-logical-px width can hold at a third. `110` read as two-thirds of the width
+            // — a circle the thumb crossed before the stick answered.
+            radius: env_f("WOW_TOUCH_RADIUS", 56.0).max(20.0),
             dead_zone: env_f("WOW_TOUCH_DEADZONE", 0.18).clamp(0.0, 0.9),
             look_scale: env_f("WOW_TOUCH_LOOK", 1.0).max(0.01),
             tap_max_secs: env_f("WOW_TOUCH_TAP_SECS", 0.35).max(0.05),
@@ -278,7 +284,16 @@ impl Plugin for TouchPlugin {
             .init_resource::<TouchPointer>()
             .init_resource::<JoystickAnchor>()
             .init_resource::<JoystickCfg>()
-            .add_message::<TouchWorldTap>()
+            .init_resource::<vmouse::VirtualMouse>()
+            // The virtual mouse drains one op per frame ahead of Bevy's own input pass, so the
+            // gestures' synthetic `CursorMoved`/`MouseButtonInput` reach the engine's input
+            // systems the same frame — the interface's click, the world's click-to-target, the
+            // right button's interact and the hover pick all read them as an ordinary mouse
+            // ([`vmouse`]).
+            .add_systems(
+                PreUpdate,
+                vmouse::run.before(bevy::input::InputSystems),
+            )
             // `Update` and not `PreUpdate`: `Touches` is refreshed by Bevy's own input pass in
             // `PreUpdate`, so running here needs no explicit `.after(InputSystems)` — every
             // `PreUpdate` system has already finished. That avoids naming an engine set whose
@@ -326,12 +341,17 @@ fn classify_touches(
     mut look: ResMut<TouchLook>,
     mut pointer: ResMut<TouchPointer>,
     mut anchor: ResMut<JoystickAnchor>,
-    mut taps: MessageWriter<TouchWorldTap>,
     mut overlay_taps: MessageWriter<overlay::OverlayTap>,
     mut settings_taps: MessageWriter<crate::android_settings::SettingsTap>,
+    // The virtual mouse the gestures ride: a tap's `move · press · release` sequence, a drag's
+    // held button, drained one op per frame by [`vmouse::run`] ([`vmouse`]'s module doc).
+    mut vm: ResMut<vmouse::VirtualMouse>,
+    // The last world tap, its point and time: a second tap inside [`DOUBLE_TAP_SECS`] and within
+    // reach of the first is the world's right click — the double tap's interact/attack.
+    mut last_tap: Local<Option<(Vec2, f64)>>,
     // An `Option` because the settings plugin is not in every test app's build, the same shape
-    // the input pass's loading-cover read takes.
-    settings: Option<Res<crate::android_settings::AndroidSettings>>,
+    // the input pass's loading-cover read takes. `ResMut`: the panel's drag scroll writes it.
+    mut settings: Option<ResMut<crate::android_settings::AndroidSettings>>,
 ) {
     // Reset the per-frame outputs. The *fingers* persist; their published effects do not.
     *mv = TouchMove::default();
@@ -363,6 +383,11 @@ fn classify_touches(
         }
         let pos = t.position();
         let in_zone = pos.x <= win_w * cfg.zone_w && pos.y >= win_h * (1.0 - cfg.zone_h);
+        // The UI hit's footprint: the share of the window the mouse-enabled frame under the
+        // point covers. A small button outranks the stick ([`BUTTON_SHARE_MAX`]); a full-screen
+        // container must not — the stick's zone-first claim is what keeps the left thumb alive
+        // under an addon's transparent backdrop.
+        let ui_share = ui_hit_share(script.as_deref(), win_w, win_h, pos);
 
         // A finger on a floating control carries its drag target and the control's offset
         // snapshot at touchdown; the drag adds the travel to that snapshot (the publish pass
@@ -373,10 +398,6 @@ fn classify_touches(
             // [`crate::android_settings`]'s module doc. The claim is re-derived on release from
             // the stored position, so the panel's buttons may move under a held finger freely.
             Role::Settings
-        } else if in_zone && !fingers.has_role(Role::Joystick) {
-            // The stick wins its zone outright — see the module doc on full-screen addon frames.
-            anchor.centre = Some(pos);
-            Role::Joystick
         } else if let Some(tap) = overlay::hit(pos, Vec2::new(win_w, win_h), &prefs) {
             // A button claims its finger before the FrameXML hit-test — see the module doc on
             // the mirror-image ordering. Which button the tap lands on is re-derived from the
@@ -391,7 +412,18 @@ fn classify_touches(
             // player drags it onto their corner.
             drag = Some((DragTarget::Hud, prefs.hud));
             Role::Overlay
-        } else if hits_ui(script.as_deref(), win_h, pos) {
+        } else if ui_share.is_some_and(|share| share <= BUTTON_SHARE_MAX) {
+            // A small mouse-enabled frame — an action button, a bag slot, a quest accept —
+            // outranks the stick: a control under the thumb must click, and a real button is
+            // far smaller than the zone, so the stick still has the rest of its corner.
+            Role::Ui
+        } else if in_zone && !fingers.has_role(Role::Joystick) {
+            // The stick wins its zone outright — see the module doc on full-screen addon frames.
+            anchor.centre = Some(pos);
+            Role::Joystick
+        } else if ui_share.is_some() {
+            // A large mouse-enabled frame (a chat pane, a window's body) takes the finger where
+            // the stick's zone does not reach.
             Role::Ui
         } else {
             Role::Look
@@ -405,6 +437,8 @@ fn classify_touches(
             pos,
             age: 0.0,
             travel: 0.0,
+            dragging: false,
+            long_fired: false,
             drag,
         });
     }
@@ -420,8 +454,18 @@ fn classify_touches(
         }
     }
 
+    // The tap's time budget tracks the frame the device can afford: 0.35 s reads right at 60 Hz,
+    // but a heavily-loaded device runs ~8 Hz — the audio log measures it — where a real tap spans
+    // three frames, 0.36 s, and a fixed budget classifies every tap a long-press (which is
+    // exactly what the device reported: every tap came back the right button). Six frames at the
+    // current frame time, floored at the 60 Hz reading, is the same gesture at any frame rate;
+    // the long-press's own ceiling rides the same rule at its 1 s reading. The hold's right
+    // click fires the instant a finger has rested past this budget, so the budget gates the
+    // hold, not only the tap.
+    let tap_secs = secs_budget(cfg.tap_max_secs, 6.0, dt);
+
     // ── 3. Publish this frame's outputs ─────────────────────────────────────────────────────
-    for f in &fingers.active {
+    for f in &mut fingers.active {
         match f.role {
             Role::Joystick => {
                 let centre = anchor.centre.unwrap_or(f.start);
@@ -450,9 +494,32 @@ fn classify_touches(
                 }
             }
             Role::Look => {
-                look.delta += (f.pos - f.last) * cfg.look_scale;
-                look.active = true;
-                look.finger_count += 1;
+                // The hold's right click fires the instant the finger has rested past the tap
+                // budget: the interact (the loot window, the NPC's greet) runs while the thumb
+                // still holds — the reference touch port's long press — and the lift then owes
+                // no tap (`long_fired`), nor a look: the hold is the gesture.
+                if !f.long_fired && f.age >= tap_secs && f.travel <= cfg.tap_max_px * 3.0 {
+                    f.long_fired = true;
+                    vm.tap(f.pos, MouseButton::Right);
+                }
+                if !f.long_fired {
+                    look.delta += (f.pos - f.last) * cfg.look_scale;
+                    look.active = true;
+                    look.finger_count += 1;
+                }
+            }
+            Role::Settings => {
+                // The panel's column scrolls with the drag: the finger's y delta moves the
+                // content, clamped to the panel's surplus ([`crate::android_settings::max_scroll`]
+                // — zero on a tall screen, where the whole column fits). A drag past the tap
+                // budget never reads as a tap on lift ([`Role::Overlay`]'s test), so scroll and
+                // tap stay distinct gestures. Beyond the scroll the finger publishes nothing
+                // while held; its lift is the [`crate::android_settings::SettingsTap`], in the
+                // release pass below.
+                if let Some(settings) = settings.as_mut() {
+                    let bounds = crate::android_settings::max_scroll(Vec2::new(win_w, win_h));
+                    settings.scroll = (settings.scroll - (f.pos.y - f.last.y)).clamp(0.0, bounds);
+                }
             }
             Role::Overlay => {
                 // Past the tap budget the finger is dragging the control it claimed: the offset
@@ -470,13 +537,33 @@ fn classify_touches(
                     }
                 }
             }
-            Role::Settings => {
-                // The modal panel's finger publishes nothing while held either; its lift is the
-                // [`crate::android_settings::SettingsTap`], in the release pass below.
-            }
             Role::Ui => {
                 pointer.pos = Some(f.pos);
-                pointer.just_pressed |= touches.just_pressed(f.id);
+                // The cursor follows the UI finger while it lives over the interface: the feed
+                // prefers the system cursor to the finger, and a world tap's stale point would
+                // otherwise read as where the finger is not.
+                if touches.just_pressed(f.id) || f.pos != f.last {
+                    vm.aim(f.pos);
+                }
+                // The drag: the left press lands where the finger landed the moment the finger's
+                // travel passes the tap budget (the reference touch port presses on the first
+                // slop — item pickup and sliders ride the held button), the moves between ride
+                // the aim above, the lift releases ([`Role::Ui`]'s retire).
+                if !f.dragging && !f.long_fired && f.travel > cfg.tap_max_px {
+                    f.dragging = true;
+                    vm.press(f.start, MouseButton::Left, true);
+                }
+                // The hold's right click, past the tap budget on a finger that has not dragged:
+                // the bag item's menu, the action button's auto-cast — while the thumb still
+                // holds, and the lift then owes no click (`long_fired`).
+                else if !f.dragging
+                    && !f.long_fired
+                    && f.age >= tap_secs
+                    && f.travel <= cfg.tap_max_px * 3.0
+                {
+                    f.long_fired = true;
+                    vm.tap(f.start, MouseButton::Right);
+                }
             }
         }
     }
@@ -486,6 +573,10 @@ fn classify_touches(
     // This is the fix for the dropped-release bug. A finger that lifted this frame is still in
     // `fingers.active` at this point, so its last known position is still available to hand to the
     // UI, and the release is reported alongside it. Only then is it dropped.
+    //
+    // A tap is the lift's own click (the reference touch port's release-time click): the hold's
+    // right click has already fired mid-hold (`long_fired`), the drag's press is already riding
+    // the held button, so what a lift contributes is the gesture the thumb meant all along.
     let mut retire: Vec<u64> = Vec::new();
     for f in &fingers.active {
         if touches.just_released(f.id) || touches.get_pressed(f.id).is_none() {
@@ -495,12 +586,19 @@ fn classify_touches(
             match f.role {
                 Role::Ui => {
                     pointer.pos = Some(f.pos);
-                    pointer.just_released = true;
+                    // The drag's release lands where the finger lifted (the item drops there);
+                    // a tap — a finger that neither dragged nor held — clicks at the touchdown
+                    // point, the left button's own press and release.
+                    if f.dragging {
+                        vm.press(f.pos, MouseButton::Left, false);
+                    } else if !f.long_fired {
+                        vm.tap(f.start, MouseButton::Left);
+                    }
                 }
                 Role::Overlay => {
                     // The same tap test a world tap uses, so a press that slides off (or a
                     // screen-edge system gesture that never settles) never toggles the control.
-                    if f.age <= cfg.tap_max_secs && f.travel <= cfg.tap_max_px {
+                    if f.age <= tap_secs && f.travel <= cfg.tap_max_px {
                         if let Some(tap) = overlay::hit(f.pos, Vec2::new(win_w, win_h), &prefs) {
                             overlay_taps.write(tap);
                         }
@@ -514,13 +612,29 @@ fn classify_touches(
                     // The modal panel's tap, resolved by the panel's own hit tests
                     // ([`crate::android_settings::take_taps`]) — the same tap test keeps a
                     // slide across the panel from landing on a button.
-                    if f.age <= cfg.tap_max_secs && f.travel <= cfg.tap_max_px {
+                    if f.age <= tap_secs && f.travel <= cfg.tap_max_px {
                         settings_taps.write(crate::android_settings::SettingsTap { pos: f.pos });
                     }
                 }
                 Role::Look => {
-                    if f.age <= cfg.tap_max_secs && f.travel <= cfg.tap_max_px {
-                        taps.write(TouchWorldTap { pos: f.pos });
+                    // The tap, the lift's: a left click selects — unless it lands inside the
+                    // double-tap window of the last tap, which is the right button's
+                    // interact/attack (the reference touch port's double tap). A hold's right
+                    // click has already fired mid-hold (`long_fired`) and owes nothing; a
+                    // dragged finger was the look swipe, and the lift contributes no click.
+                    if !f.long_fired && f.age <= tap_secs && f.travel <= cfg.tap_max_px {
+                        let now = time.elapsed_secs_f64();
+                        let double = last_tap.is_some_and(|(p, at)| {
+                            now - at <= DOUBLE_TAP_SECS
+                                && (p - f.pos).length() < DOUBLE_TAP_PX
+                        });
+                        if double {
+                            *last_tap = None;
+                            vm.tap(f.pos, MouseButton::Right);
+                        } else {
+                            *last_tap = Some((f.pos, now));
+                            vm.tap(f.pos, MouseButton::Left);
+                        }
                     }
                 }
                 Role::Joystick => {
@@ -533,27 +647,65 @@ fn classify_touches(
     fingers.active.retain(|f| !retire.contains(&f.id));
 }
 
-/// Does a touchdown at `pos` (logical px, y-down) land on a mouse-enabled UI frame?
+/// A second tap inside this window on the world is the right button's interact/attack — the
+/// reference touch port's `double_tap_ms` (300 ms).
+const DOUBLE_TAP_SECS: f64 = 0.3;
+/// And within this distance of the first tap's point (`inilla-core`'s 40 pt reach).
+const DOUBLE_TAP_PX: f32 = 40.0;
+
+/// A small mouse-enabled frame's ceiling, as its share of the window's area: at or under it the
+/// touch arbiter ranks the hit over the movement stick. An action button lands far under
+/// (~0.5% of a phone's window); a chat pane or a window's body lands over (~17%) and keeps
+/// losing to the stick in its corner — and an addon's full-screen transparent backdrop always
+/// does, which is the whole point of the stick's zone-first claim.
+const BUTTON_SHARE_MAX: f32 = 0.12;
+
+/// Does a touchdown at `pos` (logical px, y-down) land on a mouse-enabled UI frame, and how
+/// much of the window does that frame cover?
 ///
 /// Mirrors the coordinate conversion the UI pass already does: flip through the window height into
-/// the engine's y-up space, then divide by the seam scale into its 768-virtual units.
-fn hits_ui(script: Option<&benilla_ui::script::UiScript>, win_h: f32, pos: Vec2) -> bool {
-    let Some(script) = script else {
-        return false;
-    };
+/// the engine's y-up space, then divide by the seam scale into its 768-virtual units. The share
+/// converts the hit frame's rect back to window units for the comparison — [`BUTTON_SHARE_MAX`]
+/// ranks it. The world frame is mouse-enabled by construction but its hit belongs to the WORLD
+/// (decision 1983) — otherwise every swipe over open terrain would classify as `Role::Ui` and
+/// the camera would never move.
+fn ui_hit_share(
+    script: Option<&benilla_ui::script::UiScript>,
+    win_w: f32,
+    win_h: f32,
+    pos: Vec2,
+) -> Option<f32> {
+    let script = script?;
     let s = crate::ui_script::seam_scale(win_h);
     let (x, y) = (pos.x / s, (win_h - pos.y) / s);
-    // The world frame is mouse-enabled by construction but its hit belongs to the WORLD
-    // (decision 1983) — otherwise every swipe over open terrain would classify as `Role::Ui` and
-    // the camera would never move.
-    script
-        .hit_test(x, y)
-        .is_some_and(|id| !script.is_world_frame(id))
+    let (id, rect) = script.hit_test_rect(x, y)?;
+    if script.is_world_frame(id) {
+        return None;
+    }
+    let covered = (rect.width() * s) * (rect.height() * s);
+    Some(covered / (win_w * win_h))
+}
+
+/// A gesture's time budget at this frame's rate: the env's reading at 60 Hz, floored at `frames`
+/// frames of the current frame time — the same gesture at any frame rate.
+fn secs_budget(env_secs: f32, frames: f32, dt: f32) -> f32 {
+    env_secs.max(frames * dt)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tap budget rides the frame rate: at 60 Hz the env's 0.35 s reading stands, at the
+    /// device's measured ~8 Hz a three-frame tap (0.36 s) stays a tap, and the long-press's
+    /// ceiling opens with it.
+    #[test]
+    fn the_tap_budget_tracks_the_frame_rate() {
+        assert!((secs_budget(0.35, 6.0, 1.0 / 60.0) - 0.35).abs() < 1e-6);
+        assert!(secs_budget(0.35, 6.0, 0.12) > 0.6, "a 0.36 s tap must fit");
+        assert!(secs_budget(1.0, 12.0, 0.12) > 1.2, "the long-press ceiling opens too");
+        assert!((secs_budget(0.35, 6.0, 0.0) - 0.35).abs() < 1e-6);
+    }
 
     fn cfg() -> JoystickCfg {
         JoystickCfg {

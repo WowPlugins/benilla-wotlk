@@ -128,10 +128,17 @@ fn sample(mut hud: ResMut<HudMonitor>, time: Res<Time>, prefs: Res<UiPrefs>) {
     }
 }
 
-/// The battery driver's `current_now × voltage_now`, µA × µV → W. A discharge current comes
-/// back negative on some drivers: the draw is its magnitude. Anything unreadable — no driver
-/// node (a desktop box), a non-numeric value — is `None`.
+/// The battery draw, µA × µV → W from whichever surface the device offers. Android first asks
+/// the platform API ([`crate::android_jni::battery_watts`]) — the sysfs nodes are root-only on
+/// modern devices (MIUI denies them even to `adb shell`) — and falls back to the sysfs nodes for
+/// the devices that still expose them; a desktop box keeps the sysfs path alone. A discharge
+/// current comes back negative on some drivers: the draw is its magnitude. Anything unreadable
+/// is `None`, and the pill shows the FPS without a fake wattage.
 fn battery_watts() -> Option<f32> {
+    #[cfg(target_os = "android")]
+    if let Some(watts) = crate::android_jni::battery_watts() {
+        return Some(watts);
+    }
     let dir = "/sys/class/power_supply/battery";
     let cur = std::fs::read_to_string(format!("{dir}/current_now")).ok()?;
     let vol = std::fs::read_to_string(format!("{dir}/voltage_now")).ok()?;

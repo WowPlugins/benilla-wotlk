@@ -393,6 +393,9 @@ impl UiScript {
                 .frame(fh)
                 .map(|f| f.effective_scale)
                 .unwrap_or(1.0);
+            // The dialogue-text step: a chat frame's lines measure at the drawn height, or the
+            // row counts come back for a size nothing draws at.
+            let font_step = super::dialog_font::dialogue_scale(model, Some(fh));
             let font = Self::message_frame_font(model, fh);
             let frame_id = model.frame_id(fh);
             let Some(frame) = model.arena.frame(fh) else {
@@ -409,7 +412,9 @@ impl UiScript {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 font.path.hash(&mut h);
-                font.height.map(f32::to_bits).hash(&mut h);
+                font.height
+                    .map(|h| (h * font_step).to_bits())
+                    .hash(&mut h);
                 wrap_width.to_bits().hash(&mut h);
                 (font.outline as u8).hash(&mut h);
                 scale.to_bits().hash(&mut h);
@@ -425,7 +430,9 @@ impl UiScript {
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
                 line.text.hash(&mut hasher);
                 font.path.hash(&mut hasher);
-                font.height.map(f32::to_bits).hash(&mut hasher);
+                font.height
+                    .map(|h| (h * font_step).to_bits())
+                    .hash(&mut hasher);
                 wrap_width.to_bits().hash(&mut hasher);
                 (font.outline as u8).hash(&mut hasher);
                 scale.to_bits().hash(&mut hasher);
@@ -438,7 +445,7 @@ impl UiScript {
                     frame: frame_id,
                     index: index as u32,
                     font: font.path.clone(),
-                    height: font.height,
+                    height: font.height.map(|h| h * font_step),
                     wrap_width,
                     indented: font.indented,
                     outline: font.outline,
@@ -520,13 +527,15 @@ impl UiScript {
             return;
         }
         let font = Self::message_frame_font(model, fh);
+        // The dialogue-text step: the bands and the glyphs draw at the height the rows measured.
+        let font_step = super::dialog_font::dialogue_scale(model, Some(fh));
         let own_justify = match &frame.kind_state {
             KindState::ScrollingMessage(s) => s.justify,
             KindState::Message(s) => s.justify,
             _ => None,
         };
         // The resolved rect is scaled and the font height is frame-local, so the pitch scales.
-        let pitch = font.height.unwrap_or(14.0) * paint.scale;
+        let pitch = font.height.map_or(14.0, |h| h * font_step) * paint.scale;
         let gap = font.spacing * paint.scale;
         if pitch <= 0.0 || fr.top <= fr.bottom {
             return;
@@ -577,7 +586,7 @@ impl UiScript {
                     font: font.path.clone(),
                     // The font's own shadow, ChatFontNormal's black at `(1,-1)`.
                     shadow: font.shadow,
-                    font_height: font.height,
+                    font_height: font.height.map(|h| h * font_step),
                     text_height: None, // message lines have no SetTextHeight
                     spacing: font.spacing,
                     outline: font.outline,

@@ -28,8 +28,11 @@ const STICK_Z: u64 = u64::MAX - 4;
 /// Base diameter as a multiple of the deflection radius. The ring is drawn a little larger than
 /// the radius at which the stick reads full travel, so "pushed all the way" happens *inside* the
 /// ring rather than at its rim — hitting full deflection with thumb to spare feels correct;
-/// hitting it exactly at the edge feels like the stick ran out.
-const BASE_SCALE: f32 = 2.4;
+/// hitting it exactly at the edge feels like the stick ran out. Two, the reference touch port's
+/// own reading (`inilla-core`'s ring rides `stick_radius` itself): the rim stands where the
+/// deflection runs out, which at `56`'s radius holds the whole stick inside a ~120-logical-px
+/// circle, a third of the phone's width.
+const BASE_SCALE: f32 = 2.0;
 const KNOB_SCALE: f32 = 0.9;
 
 /// The white ring's width, logical px, the inner black disc stands 2× in from the base's rim.

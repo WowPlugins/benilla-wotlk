@@ -21,6 +21,13 @@
 //!   manifest XML), so the stock-client fullscreen look — content under the notch, no black
 //!   pillar at the camera cutout — is set on the window at startup instead.
 
+//! * [`battery_watts`] — the battery draw through the platform API: `BatteryManager
+//!   .getIntProperty(BATTERY_PROPERTY_CURRENT_NOW)` (µA) times the sticky
+//!   `ACTION_BATTERY_CHANGED` broadcast's `voltage` extra (mV). The sysfs nodes
+//!   (`/sys/class/power_supply/battery/`) the desktop path reads are **root-only on modern
+//!   devices** — MIUI denies them even to `adb shell` — so the pill would show only the FPS
+//!   without this. `None` on any failure; the caller hides the watts, never fakes them.
+
 #[cfg(target_os = "android")]
 mod imp {
     use jni::objects::{JObject, JValue};
@@ -148,6 +155,159 @@ mod imp {
             Ok(())
         });
     }
+
+    /// The battery draw in watts: µA × mV → 10⁻⁹ W, through `BatteryManager` and the sticky
+    /// battery broadcast — the surfaces an unprivileged app may read where the sysfs nodes are
+    /// root-only. Either half missing (an emulator without battery stats) is `None`.
+    pub fn battery_watts() -> Option<f32> {
+        let read = with_activity_env(|env, activity| {
+            let battery_service = env.new_string("battery")?;
+            const SERVICE_SIG: &str = "(Ljava/lang/String;)Ljava/lang/Object;";
+            // The service map answered null on the device (MIUI 14, Android 14) — the activity's
+            // context and the application's alike, with no exception behind it: the vendor hides
+            // the battery service from an untrusted app outright. The manager is then `None` and
+            // the watts come from the sticky broadcast alone ([`charge_diff_ua`]).
+            let manager = {
+                let m = env.call_method(
+                    activity,
+                    "getSystemService",
+                    SERVICE_SIG,
+                    &[JValue::Object(&battery_service)],
+                )?.l()?;
+                if !m.is_null() {
+                    Some(m)
+                } else {
+                    let ctx = env
+                        .call_method(
+                            activity,
+                            "getApplicationContext",
+                            "()Landroid/content/Context;",
+                            &[],
+                        )?
+                        .l()?;
+                    let m = env.call_method(
+                        &ctx,
+                        "getSystemService",
+                        SERVICE_SIG,
+                        &[JValue::Object(&battery_service)],
+                    )?.l()?;
+                    if m.is_null() {
+                        // A pending exception poisons every later call on the thread; report and
+                        // clear it, so the log says whether a refusal was thrown and not just
+                        // that the map answered null.
+                        let thrown = env
+                            .exception_occurred()
+                            .map(|e| !e.is_null())
+                            .unwrap_or(false);
+                        let _ = env.exception_clear();
+                        eprintln!(
+                            "android-jni: battery: no BatteryManager service from either context (exception thrown: {thrown}) — falling back to the broadcast's charge counter"
+                        );
+                        None
+                    } else {
+                        Some(m)
+                    }
+                }
+            };
+            // BatteryManager.BATTERY_PROPERTY_CURRENT_NOW == 1 (µA; charging is positive).
+            let current_ua = match &manager {
+                Some(m) => env
+                    .call_method(m, "getIntProperty", "(I)I", &[JValue::Int(1)])?
+                    .i()?,
+                None => 0,
+            };
+            // The sticky broadcast needs no receiver registration: `null` as the receiver
+            // returns the last `ACTION_BATTERY_CHANGED` intent, whose `voltage` extra is mV.
+            let action = env.new_string("android.intent.action.BATTERY_CHANGED")?;
+            let filter = env.new_object(
+                "android/content/IntentFilter",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&action)],
+            )?;
+            let intent = env
+                .call_method(
+                    activity,
+                    "registerReceiver",
+                    "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;)Landroid/content/Intent;",
+                    &[JValue::Object(&JObject::null()), JValue::Object(&filter)],
+                )?
+                .l()?;
+            if intent.is_null() {
+                eprintln!("android-jni: battery: no sticky battery intent");
+                return Ok(None);
+            }
+            let label = env.new_string("voltage")?;
+            let voltage_mv = env
+                .call_method(
+                    &intent,
+                    "getIntExtra",
+                    "(Ljava/lang/String;I)I",
+                    &[JValue::Object(&label), JValue::Int(-1)],
+                )?
+                .i()?;
+            let label = env.new_string("charge_counter")?;
+            let charge_uah = env
+                .call_method(
+                    &intent,
+                    "getIntExtra",
+                    "(Ljava/lang/String;I)I",
+                    &[JValue::Object(&label), JValue::Int(0)],
+                )?
+                .i()?;
+            eprintln!("android-jni: battery: {current_ua} µA, {voltage_mv} mV, counter {charge_uah} µAh");
+            if voltage_mv <= 0 {
+                return Ok(None);
+            }
+            // The service's own µA when the skin permits it; else the charge counter's two
+            // samples a half-second apart — its drain over the gap, priced against the voltage.
+            let current_ua = if current_ua != 0 {
+                current_ua
+            } else {
+                match charge_diff_ua(charge_uah as i64) {
+                    Some(a) => a as i32,
+                    // No two samples to price yet (or charging): the watts wait for the next.
+                    None => return Ok(None),
+                }
+            };
+            let watts = (current_ua.abs() as f64 * voltage_mv as f64) / 1e9;
+            Ok(Some(watts as f32))
+        });
+        match read {
+            Some(value) => Some(value).flatten(),
+            // `with_activity_env`'s own failure printed; the sysfs fallback runs next.
+            None => None,
+        }
+    }
+
+    /// The sticky broadcast's `charge_counter` (µAh remaining), sampled each `battery_watts`
+    /// call. The drain across two samples prices the draw where the service's own µA is
+    /// unavailable.
+    static LAST_CHARGE_UAH: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    static LAST_CHARGE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// The current the two last charge-counter samples imply, in µA, or `None` while the samples
+    /// span nothing (the first call, a counter that did not move, or a counter that went *up* —
+    /// charging, which is a full battery's problem, not a draw's).
+    fn charge_diff_ua(charge_uah: i64) -> Option<f64> {
+        use std::sync::atomic::Ordering;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_millis() as u64;
+        let last_uah = LAST_CHARGE_UAH.swap(charge_uah, Ordering::Relaxed);
+        let last_ms = LAST_CHARGE_MS.swap(now_ms, Ordering::Relaxed);
+        let dt_ms = now_ms.checked_sub(last_ms)?;
+        if dt_ms < 100 || last_uah == 0 {
+            return None;
+        }
+        // µAh over the gap → µA: 1 µAh spent in 1 s is 3.6 mA; charging (a rising counter) reads
+        // negative here and answers nothing — the draw is only priced on a drain.
+        let drain_uah = last_uah.checked_sub(charge_uah)?;
+        if drain_uah <= 0 {
+            return None;
+        }
+        Some(drain_uah as f64 * 3_600_000.0 / dt_ms as f64)
+    }
 }
 
 /// Off Android there is nothing to query and nothing to set: the split (the same one
@@ -162,6 +322,10 @@ mod imp {
     }
 
     pub fn set_cutout_short_edges() {}
+
+    pub fn battery_watts() -> Option<f32> {
+        None
+    }
 }
 
 pub use imp::*;

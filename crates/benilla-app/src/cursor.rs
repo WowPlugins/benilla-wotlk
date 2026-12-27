@@ -718,6 +718,14 @@ mod other {
         window: Option<Single<(&Window, &bevy::window::CursorOptions), With<PrimaryWindow>>>,
         mut quads: ResMut<crate::ui_pass::UiQuads>,
     ) {
+        // The touch device's synthetic mouse: the taps speak mouse and the aim parks the pointer
+        // where the finger tapped, but the device shows no pointer of its own — painting the
+        // cursor icon at every tap's spot is the synthesis showing through, a hand that flashes
+        // and dies with each tap. (`MouseOp::Clear` already returns the position to `None`; this
+        // keeps the three tap frames from flashing it either.)
+        if cfg!(target_os = "android") {
+            return;
+        }
         let Some(cursor) = cursor else {
             return;
         };

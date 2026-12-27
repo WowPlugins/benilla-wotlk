@@ -491,6 +491,8 @@ pub(crate) struct TickInputs<'w, 's> {
     ui_cost_wanted: Res<'w, super::UiCostWanted>,
     ui_scale: Option<ResMut<'w, super::UiScaleCvar>>,
     ui_scale_setting: Option<Res<'w, super::UiScaleSetting>>,
+    // The dialogue-text step the player's prefs hold; absent in a test app, `1.0` then.
+    dialog_prefs: Option<Res<'w, crate::android_prefs::UiPrefs>>,
 }
 
 /// [`tick_script`]'s memory across frames.
@@ -507,8 +509,8 @@ pub(crate) struct TickLocals {
 }
 
 /// One frame's window and clock reads: width, height, DPI, physical size, delta, anchor, cost
-/// wanted, UI scale.
-type TickRead = (f32, f32, f32, UVec2, f32, std::time::Instant, bool, f32);
+/// wanted, UI scale, dialogue-text step.
+type TickRead = (f32, f32, f32, UVec2, f32, std::time::Instant, bool, f32, f32);
 
 /// The UI pass's first half, the paint's layer update (`0x495320`): screen size, `tick` (whose walk
 /// runs the world frame's work in its slot, [`crate::game_loop::WorldFrameWork`]), the measure
@@ -553,6 +555,7 @@ pub(crate) fn tick_script(
                     i.time.last_update().unwrap_or_else(std::time::Instant::now),
                     i.ui_cost_wanted.0,
                     ui_scale,
+                    i.dialog_prefs.as_deref().map_or(1.0, |p| p.dialog_font),
                 );
                 // The tile renderer sizes its cells in device pixels off this.
                 i.booths.tiles.dpi = dpi;
@@ -613,7 +616,7 @@ fn tick_lent(
     mut font_atlas: Option<&mut UiFontAtlas>,
     ui_cost: &mut super::UiFrameCost,
     locals: &mut TickLocals,
-    (w, h, dpi, physical, delta, anchor, cost_wanted, ui_scale): TickRead,
+    (w, h, dpi, physical, delta, anchor, cost_wanted, ui_scale, dialog_font): TickRead,
 ) -> Option<(super::UiPassState, f64)> {
     let painted = ui_layer_painted(world, &mut locals.me);
     crate::ui_script::safe_world::lend(world, |script| {
@@ -663,6 +666,9 @@ fn tick_lent(
             // scale and re-runs what the interface computed from the old screen size.
             if script.vm_kind() == benilla_ui::script::VmKind::InGame {
                 let rescaled = script.set_ui_scale(ui_scale);
+                // The dialogue-text step rides every frame like the scale: the row's pick lands
+                // the moment the prefs move, and the VM no-ops a repeat push.
+                script.set_dialog_font(dialog_font);
                 if resized || rescaled {
                     super::manifest::on_screen_resized(script);
                 }

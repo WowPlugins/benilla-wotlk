@@ -278,6 +278,10 @@ pub(crate) struct Model {
     /// The UI scale last written to `UIParent` ([`crate::script::UiScript::set_ui_scale`]), so an
     /// addon's own `UIParent:SetScale` stands until the dial moves.
     pub(crate) ui_scale: Option<f32>,
+    /// The dialogue-text size multiplier the host pushed
+    /// ([`crate::script::UiScript::set_dialog_font`]): the reading text's font height rides it in
+    /// the gossip dialog, the quest frames and the chat frame, `1.0` everywhere else.
+    pub(crate) dialog_font: f32,
 
     /// Each unit token's state as pushed this frame, keyed by its ASCII fold as the resolver's compares fold (`0x60abf0`): read it only through `unit`, where the fold lives.
     pub(crate) units_by_lower: HashMap<String, UnitState>,
@@ -1406,6 +1410,7 @@ impl Model {
             // 1024x768 until the host calls `set_screen_size`; y-up `[bottom, left, top, right]`.
             screen: Rect::new(0.0, 0.0, 768.0, 1024.0),
             ui_scale: None,
+            dialog_font: 1.0,
             units_by_lower: HashMap::new(),
             #[cfg(any(test, feature = "fixtures"))]
             units_by_guid: HashMap::new(),

@@ -76,6 +76,23 @@ fn set_device_window_mode() {}
 
 #[bevy::prelude::bevy_main]
 fn main() {
+    // The OS keeps this process alive across icon taps. A tap while the first `run()` is still
+    // live in the background — the player left via Home, the process kept running, its audio
+    // loop still logs — rebuilds the activity in the *same* process, and the second
+    // `android_main` would ask bevy_winit for a second event loop: a `RecreationAttempt` panic
+    // the android-activity glue catches and answers with a silent `ANativeActivity_finish`
+    // (glue.rs: `catch_unwind(..).unwrap_or_else(log_panic)`, where `log_panic`'s `log::error!`
+    // reaches nothing with no subscriber installed). The result is the endless tap-and-blink:
+    // every tap flashes the activity and dies, the live run never dies, the loop never ends.
+    // The first run's loop cannot hand over, so the relaunch exits the process: this tap's
+    // activity dies with it (a clean exit, no crash dialog) and the next tap starts a fresh
+    // process — one blink, then the game.
+    static RUN_LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if RUN_LIVE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        eprintln!("android: relaunched over a live run — exiting the process for a fresh start");
+        std::process::exit(0);
+    }
+
     set_device_window_mode();
     // Desktop has a real shell environment; Android has none. `std::env::set_var` still works —
     // it's process-local state, not a shell feature — so setting it here, first thing, is
@@ -155,7 +172,7 @@ fn main() {
     // their own caches, so the env var stays unset there and nothing changes.
     std::env::set_var("BENILLA_PIPELINE_CACHE", base.join("pipeline-cache.bin"));
 
-    let _ = benilla_app::run(BuildId {
+    let exit = benilla_app::run(BuildId {
         version: env!("CARGO_PKG_VERSION"),
         describe: env!("BENILLA_GIT_DESCRIBE"),
         sha: env!("BENILLA_GIT_SHA"),
@@ -165,4 +182,14 @@ fn main() {
         project_dir: env!("BENILLA_PROJECT_DIR"),
         ..Default::default()
     });
+    // Android keeps the process alive after `run` returns — the OS reuses it on the next icon
+    // tap, `android_main` runs again, and `bevy_winit`'s event loop panics (`RecreationAttempt`:
+    // one loop per process), which reads as a crash. A quit is a quit: kill the process so the
+    // next launch starts fresh. (An in-game `Quit` that only logged out returns through here on
+    // a real exit too; the desktop `main` never reaches this `cfg`.)
+    let code = match exit {
+        benilla_app::AppExit::Success => 0,
+        _ => 1,
+    };
+    std::process::exit(code);
 }

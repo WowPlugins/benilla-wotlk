@@ -93,15 +93,71 @@ impl Plugin for AndroidSettingsPlugin {
 }
 
 /// The panel's state. `open` is what the touch arbiter, the input pass and the paint all
-/// read; `buffer` is the field's text, seeded from the current realmlist on open; `entry` is
-/// the startup posture (no Cancel row — the way out is Start Game); `dropdown_open` is the
-/// history dropdown.
+/// read; `buffer` is the address field's text, seeded from the current realmlist on open;
+/// `account`/`password` the credentials the player types, seeded from the saved ones — the
+/// password's only show is as dots, never back; `focus` is which field the keyboard is typing
+/// into; `entry` is the startup posture (no Cancel row — the way out is Start Game);
+/// `dropdown_open` is the history dropdown.
 #[derive(Resource, Default)]
 pub(crate) struct AndroidSettings {
     pub(crate) open: bool,
     buffer: String,
+    account: String,
+    password: String,
+    focus: Field,
     entry: bool,
     dropdown_open: bool,
+    /// The column's scroll, in content px from the top: the rows live in content coordinates and
+    /// the paint draws them `scroll` higher, so a short panel's viewport moves down the column.
+    /// Written by the arbiter's drag ([`crate::touch`]), clamped to [`max_scroll`].
+    pub(crate) scroll: f32,
+}
+
+/// Which of the panel's fields the soft keyboard is typing into. One keyboard, one focus: the
+/// field a tap raised is the field the key messages fill until the panel closes.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Field {
+    #[default]
+    Address,
+    Account,
+    Password,
+}
+
+/// The password field's bound. A truncated address just fails to dial; a truncated password
+/// fails to *authenticate* against a hash the player never typed, so it gets room to spare.
+const PASSWORD_MAX: usize = 64;
+
+/// The saved credentials, `(user, pass)`, from `$BENILLA_HOME/credentials.txt`: the first two
+/// lines, a missing file or a blank account reading as none.
+fn load_credentials() -> Option<(String, String)> {
+    let dir = std::env::var("BENILLA_HOME").ok()?;
+    let text = std::fs::read_to_string(std::path::Path::new(&dir).join("credentials.txt")).ok()?;
+    let mut lines = text.lines();
+    let user = lines.next()?.trim().to_string();
+    let pass = lines.next().unwrap_or("").trim().to_string();
+    (!user.is_empty()).then_some((user, pass))
+}
+
+/// Rewrites the credentials file whole. No `$BENILLA_HOME` (desktop) is a silent no-op, the
+/// same posture [`crate::android_prefs::UiPrefs::save`] takes; a failed write is the volume's
+/// problem.
+fn save_credentials(user: &str, pass: &str) {
+    let Ok(dir) = std::env::var("BENILLA_HOME") else {
+        return;
+    };
+    let path = std::path::Path::new(&dir).join("credentials.txt");
+    if let Err(e) = std::fs::write(&path, format!("{user}\n{pass}\n")) {
+        eprintln!("android: could not write {}: {e}", path.display());
+    }
+}
+
+/// The blank account's off switch: the saved file goes, and this session's auto-submit ask
+/// drops with it. A missing file is nothing to do.
+fn delete_credentials() {
+    let Ok(dir) = std::env::var("BENILLA_HOME") else {
+        return;
+    };
+    let _ = std::fs::remove_file(std::path::Path::new(&dir).join("credentials.txt"));
 }
 
 /// A tap the touch arbiter delivered to the open panel: where the finger lifted (logical px,
@@ -126,17 +182,24 @@ impl AndroidSettings {
     fn close(&mut self, requests: &mut MessageWriter<crate::android_keyboard::SoftKeyboardRequest>) {
         self.open = false;
         self.dropdown_open = false;
+        self.focus = Field::Address;
+        self.scroll = 0.0;
         requests.write(crate::android_keyboard::SoftKeyboardRequest(false));
     }
 }
 
 /// The device's boot posture: the panel opens on the login screen as the entry page, its field
-/// seeded from the staged realmlist (`$WOW_HOST`, itself the last save's `$WOW_HOST_FILE`).
+/// seeded from the staged realmlist (`$WOW_HOST`, itself the last save's `$WOW_HOST_FILE`) and
+/// the credentials from the saved ones.
 fn open_as_entry(
     mut settings: ResMut<AndroidSettings>,
     realmlist: Res<crate::realmlist::Realmlist>,
 ) {
     settings.buffer = realmlist.address().to_string();
+    if let Some((user, pass)) = load_credentials() {
+        settings.account = user;
+        settings.password = pass;
+    }
     settings.entry = true;
     settings.open = true;
 }
@@ -152,6 +215,10 @@ fn open_from_overlay(
     for tap in taps.read() {
         if matches!(tap, OverlayTap::Settings) && !settings.open {
             settings.buffer = realmlist.address().to_string();
+            if let Some((user, pass)) = load_credentials() {
+                settings.account = user;
+                settings.password = pass;
+            }
             settings.open_as_overlay();
         }
     }
@@ -176,14 +243,26 @@ fn take_typed(
         }
         match &ev.logical_key {
             Key::Character(s) => {
-                // `MAX_LETTERS` is the address bound the login screen's own fields use; a soft
-                // keyboard's repeat can outrun it fast, so the cut is a truncate and not an error.
-                let room = realmlist::MAX_LETTERS.saturating_sub(settings.buffer.chars().count());
+                // The focused field takes the characters, bounded — `MAX_LETTERS` is the address
+                // bound the login screen's own fields use; a soft keyboard's repeat can outrun
+                // a bound fast, so the cut is a truncate and not an error. The password's bound
+                // is its own ([`PASSWORD_MAX`]).
+                let (target, max) = match settings.focus {
+                    Field::Address => (&mut settings.buffer, realmlist::MAX_LETTERS),
+                    Field::Account => (&mut settings.account, realmlist::MAX_LETTERS),
+                    Field::Password => (&mut settings.password, PASSWORD_MAX),
+                };
+                let room = max.saturating_sub(target.chars().count());
                 let s: String = s.chars().take(room).collect();
-                settings.buffer.push_str(&s);
+                target.push_str(&s);
             }
             Key::Backspace => {
-                settings.buffer.pop();
+                let target = match settings.focus {
+                    Field::Address => &mut settings.buffer,
+                    Field::Account => &mut settings.account,
+                    Field::Password => &mut settings.password,
+                };
+                target.pop();
             }
             Key::Escape => settings.close(&mut requests),
             _ => {}
@@ -202,6 +281,11 @@ fn take_taps(
     mut taps: MessageReader<SettingsTap>,
     mut requests: MessageWriter<crate::android_keyboard::SoftKeyboardRequest>,
     window: Query<&Window, With<PrimaryWindow>>,
+    // An `Option`: the cvars plugin is not in every test app's build, the same shape the
+    // arbiter's settings read takes.
+    mut cvars: Option<ResMut<crate::cvars::Cvars>>,
+    // An `Option`, the same posture: the login plugin is not in every test app's build either.
+    mut auto: Option<ResMut<crate::login::AutoSubmit>>,
 ) {
     for tap in taps.read() {
         if !settings.open {
@@ -211,11 +295,15 @@ fn take_taps(
             continue;
         };
         let l = layout(Vec2::new(window.width(), window.height()));
+        // The arbiter's taps are screen points; the rows live in content coordinates, so the
+        // scroll puts the tap where the finger actually pointed. The whole hit-test below runs
+        // in content space.
+        let at = Vec2::new(tap.pos.x, tap.pos.y + settings.scroll);
 
         // The history dropdown sits over whatever is beneath it; while it is open it eats
         // every tap inside its area — an off-the-rows tap closes it and lands nowhere else.
-        if settings.dropdown_open && l.dropdown_area(prefs.history.len()).contains(tap.pos) {
-            if let Some(i) = l.dropdown_row_index(tap.pos, prefs.history.len()) {
+        if settings.dropdown_open && l.dropdown_area(prefs.history.len()).contains(at) {
+            if let Some(i) = l.dropdown_row_index(at, prefs.history.len()) {
                 settings.buffer = prefs.history[i].clone();
             }
             settings.dropdown_open = false;
@@ -223,22 +311,46 @@ fn take_taps(
             continue;
         }
 
-        if l.field.contains(tap.pos) {
-            // The keyboard is the field's: a tap on it raises the IME (already up stays up —
-            // the request's edge rule lives in the keyboard module).
+        if l.field.contains(at) {
+            // The keyboard is the tapped field's: a tap raises the IME (already up stays up —
+            // the request's edge rule lives in the keyboard module) and points it at the field.
+            settings.focus = Field::Address;
             requests.write(crate::android_keyboard::SoftKeyboardRequest(true));
-        } else if l.history.contains(tap.pos) {
+        } else if l.acct_pass[0].contains(at) {
+            settings.focus = Field::Account;
+            requests.write(crate::android_keyboard::SoftKeyboardRequest(true));
+        } else if l.acct_pass[1].contains(at) {
+            settings.focus = Field::Password;
+            requests.write(crate::android_keyboard::SoftKeyboardRequest(true));
+        } else if l.history.contains(at) {
             settings.dropdown_open = !settings.dropdown_open;
             requests.write(crate::android_keyboard::SoftKeyboardRequest(false));
-        } else if l.hud_row.contains(tap.pos) {
+        } else if l.hud_row.contains(at) {
             prefs.hud_enabled = !prefs.hud_enabled;
             prefs.save();
             requests.write(crate::android_keyboard::SoftKeyboardRequest(false));
-        } else if let Some(i) = l.size_index(tap.pos) {
+        } else if let Some(i) = l.size_index(at) {
             prefs.scale = SCALE_STEPS[i];
             prefs.save();
             requests.write(crate::android_keyboard::SoftKeyboardRequest(false));
-        } else if l.start.contains(tap.pos) {
+        } else if let Some(i) = l.ui_scale_index(at) {
+            prefs.ui_scale = crate::android_prefs::UI_SCALE_STEPS[i];
+            prefs.save();
+            requests.write(crate::android_keyboard::SoftKeyboardRequest(false));
+        } else if let Some(i) = l.render_index(at) {
+            // The world's render scale rides the `renderScale` CVar whole: the set persists into
+            // Config.wtf and the observer ([`crate::world_backdrop::on_cvar`]) retargets the
+            // world camera the same flush, so a pick is live before the panel closes.
+            if let Some(cvars) = cvars.as_mut() {
+                let outcome = cvars.set("renderScale", &format!("{:.2}", RENDER_STEPS[i]));
+                eprintln!("android-settings: renderScale -> {} ({outcome:?})", RENDER_STEPS[i]);
+            }
+            requests.write(crate::android_keyboard::SoftKeyboardRequest(false));
+        } else if let Some(i) = l.dialog_index(at) {
+            prefs.dialog_font = crate::android_prefs::DIALOG_STEPS[i];
+            prefs.save();
+            requests.write(crate::android_keyboard::SoftKeyboardRequest(false));
+        } else if l.start.contains(at) {
             if let Some(address) = realmlist::normalize(&settings.buffer) {
                 realmlist.retarget(&address);
                 if let Ok(path) = std::env::var("WOW_HOST_FILE") {
@@ -250,11 +362,24 @@ fn take_taps(
                 }
                 prefs.push_history(&address);
                 prefs.save();
+                // The credentials the panel holds, saved whole — a blank account clears the
+                // file, the player's off switch — and handed to the login's one announced
+                // submit ([`crate::login::AutoSubmit`]), so the stock screen runs its connecting
+                // dialog the way a typed login does.
+                if let Some(auto) = auto.as_mut() {
+                    if settings.account.is_empty() {
+                        delete_credentials();
+                        auto.0 = None;
+                    } else {
+                        save_credentials(&settings.account, &settings.password);
+                        auto.0 = Some((settings.account.clone(), settings.password.clone()));
+                    }
+                }
                 settings.entry = false;
                 settings.close(&mut requests);
             }
             // An unusable address keeps the panel open with the text as typed: fix it and start.
-        } else if !settings.entry && l.cancel.contains(tap.pos) {
+        } else if !settings.entry && l.cancel.contains(at) {
             settings.close(&mut requests);
         }
     }
@@ -265,12 +390,34 @@ fn take_taps(
 /// One row's height and the gap the dropdown rows leave between themselves.
 const ROW_H: f32 = 40.0;
 const ROW_GAP: f32 = 4.0;
+/// The two command buttons' height: Start Game and Cancel stand the same, as do their labels.
+const BUTTON_H: f32 = 48.0;
 
-/// The panel's rect (y-down logical px): centred, a little above middle, tall enough for the
-/// field, the history, the two switches and the big Start button in one column.
+/// The render-scale steps the panel offers: the world renders at window × step while the
+/// interface stays native ([`crate::world_backdrop::RenderScale`]'s range, the picks a thumb
+/// can hit). The `renderScale` CVar holds the value, whatever the step list knows.
+const RENDER_STEPS: [f32; 4] = [1.0, 0.8, 0.65, 0.5];
+
+/// The column's content height: the last row's bottom plus the bottom margin. The panel shows
+/// this much through its viewport; the rest scrolls ([`max_scroll`]).
+const CONTENT_H: f32 = 734.0;
+
+/// The panel's viewport: centred, its height at most 88% of the window and never past the
+/// window itself — the `430` floor is a phone-landscape reading, and a shorter window (a small
+/// floating window, a split screen) must shrink the panel below it instead of standing the
+/// column's head past the screen's top edge, where the title would clip. A short screen gets a
+/// shorter panel and the column scrolls ([`max_scroll`]); a tall one caps at the column's own
+/// height and never scrolls.
 fn panel_rect(win: Vec2) -> Rect {
-    let w = (win.x * 0.62).clamp(340.0, 760.0);
-    Rect::from_center_size(Vec2::new(win.x * 0.5, win.y * 0.42), Vec2::new(w, 470.0))
+    let w = (win.x * 0.55).clamp(320.0, 640.0);
+    let h = ((win.y * 0.88).clamp(430.0, CONTENT_H)).min(win.y * 0.92);
+    Rect::from_center_size(Vec2::new(win.x * 0.5, win.y * 0.5), Vec2::new(w, h))
+}
+
+/// How far the column can scroll for this window's panel: zero on a tall screen, the surplus on
+/// a short one. Shared with the arbiter, whose drag writes the scroll.
+pub(crate) fn max_scroll(win: Vec2) -> f32 {
+    (CONTENT_H - panel_rect(win).height()).max(0.0)
 }
 
 /// Every control's rect, laid out in the panel's one column. Pure, so the paint and the taps
@@ -278,9 +425,15 @@ fn panel_rect(win: Vec2) -> Rect {
 struct Layout {
     panel: Rect,
     field: Rect,
+    /// The account and the password, one row, two half-width fields.
+    acct_pass: [Rect; 2],
     history: Rect,
     hud_row: Rect,
     size: [Rect; 3],
+    ui_scale: [Rect; 5],
+    render: [Rect; 4],
+    /// The dialogue-text size row ([`crate::android_prefs::DIALOG_STEPS`]).
+    dialog: [Rect; 3],
     start: Rect,
     cancel: Rect,
 }
@@ -290,21 +443,46 @@ fn layout(win: Vec2) -> Layout {
     let w = panel.width() - 44.0;
     let x = panel.center().x;
     let row = |cy: f32, h: f32| Rect::from_center_size(Vec2::new(x, panel.min.y + cy), Vec2::new(w, h));
-    let size_w = (w - 2.0 * 12.0) / 3.0;
-    let size_y = panel.min.y + 262.0;
-    let mut size = [Rect::from_center_size(Vec2::ZERO, Vec2::ZERO); 3];
-    for (i, r) in size.iter_mut().enumerate() {
-        let cx = panel.min.x + 22.0 + size_w / 2.0 + i as f32 * (size_w + 12.0);
-        *r = Rect::from_center_size(Vec2::new(cx, size_y), Vec2::new(size_w, ROW_H));
-    }
+    let n_way = |n: usize, cy: f32, gap: f32| -> Vec<Rect> {
+        let bw = (w - (n - 1) as f32 * gap) / n as f32;
+        (0..n)
+            .map(|i| {
+                Rect::from_center_size(
+                    Vec2::new(panel.min.x + 22.0 + bw / 2.0 + i as f32 * (bw + gap), panel.min.y + cy),
+                    Vec2::new(bw, ROW_H),
+                )
+            })
+            .collect()
+    };
+    let size: [Rect; 3] = n_way(3, 334.0, 12.0).try_into().unwrap();
+    let ui_scale: [Rect; 5] = n_way(5, 410.0, 8.0).try_into().unwrap();
+    let render: [Rect; 4] = n_way(4, 486.0, 8.0).try_into().unwrap();
+    let dialog: [Rect; 3] = n_way(3, 562.0, 12.0).try_into().unwrap();
+    let acct_pass: [Rect; 2] = {
+        let bw = (w - 12.0) / 2.0;
+        [
+            Rect::from_center_size(
+                Vec2::new(panel.min.x + 22.0 + bw / 2.0, panel.min.y + 150.0),
+                Vec2::new(bw, ROW_H),
+            ),
+            Rect::from_center_size(
+                Vec2::new(panel.min.x + 22.0 + bw * 1.5 + 12.0, panel.min.y + 150.0),
+                Vec2::new(bw, ROW_H),
+            ),
+        ]
+    };
     Layout {
         panel,
-        field: row(84.0, 54.0),
-        history: row(150.0, ROW_H),
-        hud_row: row(206.0, ROW_H),
+        field: row(84.0, 44.0),
+        acct_pass,
+        history: row(214.0, ROW_H),
+        hud_row: row(266.0, ROW_H),
         size,
-        start: row(334.0, 60.0),
-        cancel: row(410.0, ROW_H),
+        ui_scale,
+        render,
+        dialog,
+        start: row(634.0, BUTTON_H),
+        cancel: row(694.0, BUTTON_H),
     }
 }
 
@@ -338,6 +516,22 @@ impl Layout {
     fn size_index(&self, pos: Vec2) -> Option<usize> {
         self.size.iter().position(|r| r.contains(pos))
     }
+
+    /// Which UI-scale step's button a tap landed on ([`crate::android_prefs::UI_SCALE_STEPS`]).
+    fn ui_scale_index(&self, pos: Vec2) -> Option<usize> {
+        self.ui_scale.iter().position(|r| r.contains(pos))
+    }
+
+    /// Which render-scale step's button a tap landed on ([`RENDER_STEPS`]).
+    fn render_index(&self, pos: Vec2) -> Option<usize> {
+        self.render.iter().position(|r| r.contains(pos))
+    }
+
+    /// Which dialogue-text step's button a tap landed on
+    /// ([`crate::android_prefs::DIALOG_STEPS`]).
+    fn dialog_index(&self, pos: Vec2) -> Option<usize> {
+        self.dialog.iter().position(|r| r.contains(pos))
+    }
 }
 
 // ── Paint ───────────────────────────────────────────────────────────────────────────────────────
@@ -356,6 +550,8 @@ fn paint(
     window: Query<&Window, With<PrimaryWindow>>,
     mut quads: ResMut<UiQuads>,
     time: Res<Time>,
+    // An `Option`: the cvars plugin is not in every test app's build.
+    cvars: Option<Res<crate::cvars::Cvars>>,
 ) {
     if !settings.open {
         return;
@@ -366,6 +562,20 @@ fn paint(
     let win = Vec2::new(window.width(), window.height());
     let l = layout(win);
     let panel = l.panel;
+    // The column scrolls: the rows live in content coordinates and the paint draws them
+    // `scroll` higher, clipped to the panel's viewport ([`UiQuad::clip`], the pass's CPU clip).
+    // The wash and the panel itself are the viewport, not the column — they stay put.
+    let scroll = settings.scroll;
+    let view = |q: UiQuad| UiQuad {
+        rect: Rect::new(
+            q.rect.min.x,
+            q.rect.min.y - scroll,
+            q.rect.max.x,
+            q.rect.max.y - scroll,
+        ),
+        clip: Some(panel),
+        ..q
+    };
 
     // The wash dims the screen behind the panel — the modal's "nothing else is live" read.
     quads.overlays.push(UiQuad {
@@ -380,51 +590,86 @@ fn paint(
         color: [0.12, 0.12, 0.13, 0.88],
         ..default()
     });
-    quads.overlays.push(UiQuad {
+    quads.overlays.push(view(UiQuad {
         rect: l.field,
         z_key: Z_PANEL + 2,
         color: [0.0, 0.0, 0.0, 0.60],
         ..default()
-    });
-    quads.overlays.push(UiQuad {
+    }));
+    for r in &l.acct_pass {
+        quads.overlays.push(view(UiQuad {
+            rect: *r,
+            z_key: Z_PANEL + 2,
+            color: [0.0, 0.0, 0.0, 0.60],
+            ..default()
+        }));
+    }
+    quads.overlays.push(view(UiQuad {
         rect: l.history,
         z_key: Z_PANEL + 2,
         color: [0.0, 0.0, 0.0, 0.45],
         ..default()
-    });
-    quads.overlays.push(UiQuad {
+    }));
+    quads.overlays.push(view(UiQuad {
         rect: l.hud_row,
         z_key: Z_PANEL + 2,
         color: [0.0, 0.0, 0.0, 0.45],
         ..default()
-    });
+    }));
     for r in &l.size {
-        quads.overlays.push(UiQuad {
+        quads.overlays.push(view(UiQuad {
             rect: *r,
             z_key: Z_PANEL + 2,
             color: [0.0, 0.0, 0.0, 0.45],
             ..default()
-        });
+        }));
     }
-    quads.overlays.push(UiQuad {
+    for r in &l.ui_scale {
+        quads.overlays.push(view(UiQuad {
+            rect: *r,
+            z_key: Z_PANEL + 2,
+            color: [0.0, 0.0, 0.0, 0.45],
+            ..default()
+        }));
+    }
+    for r in &l.render {
+        quads.overlays.push(view(UiQuad {
+            rect: *r,
+            z_key: Z_PANEL + 2,
+            color: [0.0, 0.0, 0.0, 0.45],
+            ..default()
+        }));
+    }
+    for r in &l.dialog {
+        quads.overlays.push(view(UiQuad {
+            rect: *r,
+            z_key: Z_PANEL + 2,
+            color: [0.0, 0.0, 0.0, 0.45],
+            ..default()
+        }));
+    }
+    quads.overlays.push(view(UiQuad {
         rect: l.start,
         z_key: Z_PANEL + 2,
         color: [0.22, 0.30, 0.20, 0.92],
         ..default()
-    });
+    }));
     if !settings.entry {
-        quads.overlays.push(UiQuad {
+        quads.overlays.push(view(UiQuad {
             rect: l.cancel,
             z_key: Z_PANEL + 2,
             color: [0.28, 0.28, 0.30, 0.92],
             ..default()
-        });
+        }));
     }
 
     let Some(atlas) = atlas else {
         return;
     };
     let text = |quads: &mut UiQuads, t: &str, rect: Rect, h: f32, color: [f32; 4], z: u64| {
+        // The rect stays in content coordinates: the glyphs ride the same [`view`] shift and
+        // clip as every quad, one shift — a shift here too would scroll the letters twice as
+        // fast as the buttons they label.
         let mut e = atlas.lock();
         let glyphs = layout_text_quads(
             &mut e,
@@ -447,7 +692,7 @@ fn paint(
             crate::ui_text::TextSeat::Exact,
         );
         drop(e);
-        quads.overlays.extend(glyphs);
+        quads.overlays.extend(glyphs.into_iter().map(view));
     };
     let inset = |r: Rect, d: f32| Rect::new(r.min.x + d, r.min.y + d, r.max.x - d, r.max.y - d);
     let dim = |enabled: bool| if enabled { 0.95 } else { 0.45 };
@@ -458,22 +703,53 @@ fn paint(
         Vec2::new(panel.width(), 32.0),
     );
     text(&mut quads, "Logon Server", title, 18.0, [0.92, 0.92, 0.92, 1.0], Z_PANEL + 3);
-    // The field's text, with a caret that blinks once a second — the field is always focused
-    // while the panel is up, and the caret is how that reads.
-    let caret = if (time.elapsed_secs() % 1.0) < 0.5 { "_" } else { " " };
-    let shown = format!("{}{caret}", settings.buffer);
+    // The fields draw their text bare — no caret glyph: on the panel's CPU-painted run a
+    // trailing `_` read as part of the value (the address's most of all), and the focused field
+    // is already the one the keyboard types into.
+    let addr_text = settings.buffer.clone();
+    let acct_text = settings.account.clone();
+    let dots = "\u{2022}".repeat(settings.password.chars().count());
+    let pass_text = dots;
     text(
         &mut quads,
-        &shown,
+        &addr_text,
         inset(l.field, 6.0),
-        24.0,
+        22.0,
         [0.95, 0.95, 0.95, 1.0],
         Z_PANEL + 3,
     );
-    // The history button, and — open — one row per saved address (or the empty note).
     text(
         &mut quads,
-        if settings.dropdown_open { "History \u{25B4}" } else { "History \u{25BE}" },
+        &acct_text,
+        inset(l.acct_pass[0], 6.0),
+        19.0,
+        [0.95, 0.95, 0.95, 1.0],
+        Z_PANEL + 3,
+    );
+    text(
+        &mut quads,
+        &pass_text,
+        inset(l.acct_pass[1], 6.0),
+        19.0,
+        [0.95, 0.95, 0.95, 1.0],
+        Z_PANEL + 3,
+    );
+    // The rows' captions: what each button run is for — a column of bare switches must name
+    // itself, or the player is guessing which scale scales what.
+    let caption = |quads: &mut UiQuads, t: &str, r: Rect| {
+        let c = Rect::new(r.min.x, r.min.y - 24.0, r.max.x, r.min.y - 2.0);
+        text(quads, t, c, 14.0, [0.70, 0.70, 0.70, 0.95], Z_PANEL + 3);
+    };
+    caption(&mut quads, "Account / Password", l.acct_pass[0].union(l.acct_pass[1]));
+    caption(&mut quads, "Button Size", l.size[0]);
+    caption(&mut quads, "UI Scale", l.ui_scale[0]);
+    caption(&mut quads, "World Render", l.render[0]);
+    caption(&mut quads, "Text Size", l.dialog[0]);
+    // The history button, and — open — one row per saved address (or the empty note). No arrow
+    // glyph: the face the atlas carries has no ▾/▴, and the missing glyph printed as a hollow box.
+    text(
+        &mut quads,
+        "History",
         inset(l.history, 8.0),
         20.0,
         [0.92, 0.92, 0.92, 1.0],
@@ -498,12 +774,12 @@ fn paint(
                 area.max.x,
                 area.min.y + i as f32 * (ROW_H + ROW_GAP) + ROW_H,
             );
-            quads.overlays.push(UiQuad {
+            quads.overlays.push(view(UiQuad {
                 rect: r,
                 z_key: Z_PANEL + 4,
                 color: [0.16, 0.16, 0.18, 0.95],
                 ..default()
-            });
+            }));
             text(&mut quads, addr, inset(r, 8.0), 19.0, [0.92, 0.92, 0.92, 1.0], Z_PANEL + 5);
         }
     }
@@ -536,16 +812,64 @@ fn paint(
             Z_PANEL + 3,
         );
     }
+    // The UI scale step: five buttons, "Auto" first — the client's own scale rule. The picked
+    // one bright; none bright when the player is on auto and none of the numeric steps is it.
+    let ui_labels = ["Auto", "0.8", "1.0", "1.25", "1.5"];
+    for (i, r) in l.ui_scale.iter().enumerate() {
+        let picked = prefs.ui_scale == crate::android_prefs::UI_SCALE_STEPS[i];
+        text(
+            &mut quads,
+            ui_labels[i],
+            inset(*r, 5.0),
+            18.0,
+            [0.92, 0.92, 0.92, dim(picked)],
+            Z_PANEL + 3,
+        );
+    }
+    // The render scale step: four buttons, the picked one bright. The value lives in the
+    // `renderScale` CVar, so the highlight reads it back — a step none of ours names (the CVar
+    // set by hand) lights nothing, as the UI scale's off-step posture does.
+    let render_now = cvars
+        .as_deref()
+        .and_then(|c| c.get("renderScale"))
+        .and_then(|v| v.parse::<f32>().ok());
+    let render_labels = ["100%", "80%", "65%", "50%"];
+    for (i, r) in l.render.iter().enumerate() {
+        let picked = render_now.map_or(RENDER_STEPS[i] == 1.0, |s| {
+            (s - RENDER_STEPS[i]).abs() < 0.01
+        });
+        text(
+            &mut quads,
+            render_labels[i],
+            inset(*r, 5.0),
+            18.0,
+            [0.92, 0.92, 0.92, dim(picked)],
+            Z_PANEL + 3,
+        );
+    }
+    // The dialogue-text step: three buttons, the picked one bright.
+    let dialog_labels = ["100%", "125%", "150%"];
+    for (i, r) in l.dialog.iter().enumerate() {
+        let picked = (prefs.dialog_font - crate::android_prefs::DIALOG_STEPS[i]).abs() < 0.01;
+        text(
+            &mut quads,
+            dialog_labels[i],
+            inset(*r, 6.0),
+            20.0,
+            [0.92, 0.92, 0.92, dim(picked)],
+            Z_PANEL + 3,
+        );
+    }
     text(
         &mut quads,
         "Start Game",
         inset(l.start, 8.0),
-        26.0,
+        22.0,
         [0.92, 0.95, 0.92, 1.0],
         Z_PANEL + 3,
     );
     if !settings.entry {
-        text(&mut quads, "Cancel", inset(l.cancel, 8.0), 20.0, [0.92, 0.92, 0.92, 1.0], Z_PANEL + 3);
+        text(&mut quads, "Cancel", inset(l.cancel, 8.0), 22.0, [0.92, 0.92, 0.92, 1.0], Z_PANEL + 3);
     }
 }
 
@@ -566,6 +890,12 @@ mod tests {
         assert!(l.panel.contains(l.field.center()));
         assert!(l.panel.contains(l.history.center()));
         assert!(l.panel.contains(l.hud_row.center()));
+        for r in &l.acct_pass {
+            assert!(l.panel.contains(r.center()));
+            assert!(l.field.intersect(*r).area() <= 0.0);
+            assert!(l.history.intersect(*r).area() <= 0.0);
+        }
+        assert!(l.acct_pass[0].intersect(l.acct_pass[1]).area() <= 0.0);
         for r in &l.size {
             assert!(l.panel.contains(r.center()));
             assert!(l.field.intersect(*r).area() <= 0.0);
@@ -575,6 +905,22 @@ mod tests {
         assert!(l.history.intersect(l.hud_row).area() <= 0.0);
         assert!(l.hud_row.intersect(l.start).area() <= 0.0);
         assert!(l.start.intersect(l.cancel).area() <= 0.0);
+        for r in &l.render {
+            assert!(l.panel.contains(r.center()));
+            assert!(l.ui_scale.iter().all(|u| u.intersect(*r).area() <= 0.0));
+            assert!(l.start.intersect(*r).area() <= 0.0);
+        }
+        for r in &l.dialog {
+            assert!(l.panel.contains(r.center()));
+            assert!(l.render.iter().all(|u| u.intersect(*r).area() <= 0.0));
+            assert!(l.start.intersect(*r).area() <= 0.0);
+        }
+        // The two command buttons stand the same height, and a caption's band clears the row
+        // above it (the caption sits `24..2` above its row's top).
+        assert_eq!(l.start.height(), l.cancel.height());
+        for (above, label_row) in [(&l.field, l.acct_pass[0]), (&l.hud_row, l.size[0])] {
+            assert!(above.max.y <= label_row.min.y - 24.0 + f32::EPSILON);
+        }
         // The dropdown rows start under the history button and clear it.
         let area = l.dropdown_area(3);
         assert!(area.min.y >= l.history.max.y);
@@ -605,6 +951,21 @@ mod tests {
         assert_eq!(l.dropdown_row_index(row(0), 0), None);
     }
 
+    /// The panel's viewport rides the window: a tall screen holds the whole column and cannot
+    /// scroll, a short one gets a surplus — and the scroll's clamp never leaves the content.
+    #[test]
+    fn the_scroll_follows_the_window_height() {
+        let tall = Vec2::new(2366.0, 1156.0);
+        assert_eq!(max_scroll(tall), 0.0, "the whole column fits");
+        let short = Vec2::new(2366.0, 640.0);
+        assert!(max_scroll(short) > 20.0, "a short screen has rows below the fold");
+        // The clamp's ceiling is the scroll's upper bound and the bottom row stays reachable:
+        // content top plus scroll reaches the column's full height within the clamp.
+        let bounds = max_scroll(short);
+        let panel = panel_rect(short);
+        assert!(panel.min.y + CONTENT_H - bounds <= panel.max.y + f32::EPSILON);
+    }
+
     /// The size buttons resolve their step; a tap between them resolves none.
     #[test]
     fn the_size_buttons_map_to_steps() {
@@ -613,7 +974,20 @@ mod tests {
         for i in 0..3 {
             assert_eq!(l.size_index(l.size[i].center()), Some(i));
         }
-        assert_eq!(l.size_index(Vec2::new(w.x * 0.5, w.y * 0.5)), None);
+        // Below the panel — the panel rides the window's centre now, so the screen's bottom
+        // edge is the guaranteed-outside point (the old centre probe now lands *in* the panel).
+        assert_eq!(l.size_index(Vec2::new(w.x * 0.5, w.y - 10.0)), None);
+    }
+
+    /// The render-scale buttons resolve their step; a tap outside the row resolves none.
+    #[test]
+    fn the_render_buttons_map_to_steps() {
+        let w = win();
+        let l = layout(w);
+        for i in 0..4 {
+            assert_eq!(l.render_index(l.render[i].center()), Some(i));
+        }
+        assert_eq!(l.render_index(Vec2::new(w.x * 0.5, w.y - 10.0)), None);
     }
 
     /// A save tap on Start Game and a cancel tap resolve; taps in the field, in the title or

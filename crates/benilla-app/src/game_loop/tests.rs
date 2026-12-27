@@ -234,6 +234,9 @@ const CENSUS: &[(&str, &str)] = &[
     // The Android soft keyboard's toggle: the overlay button's tap flips the IME in the same
     // input frame, everywhere it compiles (the desktop runs it too; it just never fires).
     ("benilla_app::android_keyboard::toggle_keyboard", "Input"),
+    // The settings screen's pinned UI scale, into the cvar resource: one compare-and-set, the
+    // same input frame the panel's pick saved it.
+    ("benilla_app::android_prefs::apply_ui_scale", "Input"),
     // The native settings screen's three inputs (the overlay's open tap, the modal field's keys,
     // the modal taps), in the same input frame their messages arrive.
     (

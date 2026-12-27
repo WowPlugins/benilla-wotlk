@@ -1201,7 +1201,7 @@ pub(crate) fn arm_click_in_call(world: &mut World, right: bool) {
     let now = world
         .get_resource::<crate::async_clock::InputEventTime>()
         .map_or(0, |t| t.0);
-    let _ = world.run_system_cached(crate::target::latch_press_pick);
+    crate::target::latch_press_pick_now(world);
     let Some(mut tests) = world.get_resource_mut::<WorldClickTests>() else {
         return;
     };

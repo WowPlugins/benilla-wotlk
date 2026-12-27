@@ -397,7 +397,11 @@ fn extract_one(
                     justify_h: data.justify.paint_h(),
                     justify_v: data.justify.paint_v(),
                     font: data.font_path,
-                    font_height: data.font_height,
+                    // The dialogue-text step rides the drawn height, the same multiplier the
+                    // measure round-trip built the block's rows at.
+                    font_height: data
+                        .font_height
+                        .map(|h| h * super::dialog_font::dialogue_scale(model, owner)),
                     text_height: data.text_height,
                     spacing: data.font_spacing,
                     shadow: data.font_shadow,

@@ -25,11 +25,20 @@ use crate::net::{
 /// The silent resubmit's pacing after a transport failure or a lost session.
 const RETRY_DELAY_SECS: f32 = 3.0;
 
+/// The settings screen's saved credentials, awaiting the login park: one **announced** submit
+/// spends them — the same ask the screen's own Login press makes ([`GlueLogin::Submit`]), so the
+/// stock screen shows its connecting dialog and a refusal is the screen's to show, with no
+/// unattended gate. Held until [`IoPark::AtLogin`] takes it; the panel's Start Game fills this,
+/// and only the settings screen writes it.
+#[derive(Resource, Default)]
+pub(crate) struct AutoSubmit(pub(crate) Option<(String, String)>);
+
 pub(crate) struct LoginPlugin;
 
 impl Plugin for LoginPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<LoginIntent>()
+            .init_resource::<AutoSubmit>()
             .add_message::<GlueLogin>()
             .add_systems(
                 PostUpdate,
@@ -219,8 +228,22 @@ fn drive_policy(
     mut failures: MessageReader<LoginFailedMessage>,
     mut disconnects: MessageReader<DisconnectedMessage>,
     mut exit: MessageWriter<AppExit>,
+    mut auto: ResMut<AutoSubmit>,
 ) {
     let now = time.elapsed_secs();
+
+    // The settings screen's saved credentials, once the park is back at the login: one announced
+    // submit, then the channel's own lifecycle takes over (a refusal the screen shows, a lost
+    // session the paced re-auth below — the creds ride the attempt). A park still busy puts the
+    // ask back; the next tick retries.
+    if let Some((user, pass)) = auto.0.take() {
+        if attempt.intent.park == IoPark::AtLogin && !attempt.intent.in_flight {
+            info!("login: auto-submitting the saved account as {user}");
+            attempt.send(&user, &pass, true);
+        } else {
+            auto.0 = Some((user, pass));
+        }
+    }
 
     // The env fast path, once: `WOW_USER` and `WOW_PASS` both set, or `WOW_PROBE_AS`, auto-submit.
     // There is no default account.
@@ -403,6 +426,7 @@ mod tests {
         let mut app = App::new();
         app.init_resource::<Time>()
             .init_resource::<LoginIntent>()
+            .init_resource::<AutoSubmit>()
             // Not `Realmlist::default()`, which reads `$WOW_HOST` from the shell.
             .insert_resource(crate::realmlist::Realmlist::unpinned(
                 crate::realmlist::DEFAULT_REALMLIST,
