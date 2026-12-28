@@ -45,7 +45,18 @@
 //! the loot window. A second tap inside [`DOUBLE_TAP_SECS`] of the last is a *double tap*, the
 //! world's interact/attack. A finger that drags over the interface presses the left button
 //! where it landed and releases where it lifted (the item pickup, the sliders); one that drags
-//! over the world is the look swipe.
+//! over the world is the look swipe — and, once it has moved, it is a swipe for the rest of its
+//! life ([`Finger::looking`]): a slow drag must never turn into a hold halfway through, which
+//! would stop the camera dead under the thumb.
+//!
+//! # When the pointer leaves
+//!
+//! An interface finger's lift also takes the pointer with it ([`vmouse::VirtualMouse::clear`]):
+//! the button it fired goes dark and its tooltip goes with it, because the hand that earned them
+//! is gone. Only a *world* tap parks the pointer on its target for a moment — the selection's
+//! tooltip is the one thing a touch player cannot hover for — and the next swipe clears it
+//! ([`Role::Look`]'s first travel) so the parked point never stands on the screen while the
+//! world turns under it.
 //!
 //! The order matters: the joystick is tested first so it keeps working even if an addon parks a
 //! transparent full-screen frame over the world (a real failure mode — a frame that takes the
@@ -109,6 +120,12 @@ pub(crate) struct Finger {
     /// ([`vmouse::VirtualMouse::press`]), the moves between ride the aim, the lift releases.
     /// Set once, on the frame the finger's travel first passes the tap budget.
     pub dragging: bool,
+    /// The world finger has started to swipe. Set once, on the frame its travel first passes the
+    /// tap budget, and never cleared: a finger that moved is a look for the rest of its life.
+    /// Without it a slow drag reached the hold's deadline while still under the tap distance and
+    /// turned into a long press — the camera stopped dead and a right click nobody asked for
+    /// went off. The reference touch port's `looking`, judged the same way.
+    pub looking: bool,
     /// The hold's right click has fired (the world's or the interface's): the tap the lift
     /// would have made must not fire behind it — the hold *is* the gesture.
     pub long_fired: bool,
@@ -438,6 +455,7 @@ fn classify_touches(
             age: 0.0,
             travel: 0.0,
             dragging: false,
+            looking: false,
             long_fired: false,
             drag,
         });
@@ -483,6 +501,12 @@ fn classify_touches(
                 };
                 mv.analog = v;
                 mv.engaged = true;
+                // Walking turns the world under the parked pointer as surely as a swipe does:
+                // the selection's tooltip has had its moment, and the point must not keep
+                // answering for whatever the body brings in front of it.
+                if v != Vec2::ZERO {
+                    vm.cancel_park();
+                }
                 // Digital thresholds. 0.35 on each axis gives clean 8-way output: pushing
                 // diagonally lights both axes, pushing straight lights one.
                 const ON: f32 = 0.35;
@@ -494,11 +518,27 @@ fn classify_touches(
                 }
             }
             Role::Look => {
+                // Moving takes the pointer with it, on the first travel: a tap parks the cursor on
+                // its target for the tooltip's sake ([`vmouse`]'s `LINGER`), and that parked point
+                // must not stand on the screen while the world turns under it — whatever slides
+                // onto it would read as a mouseover with no hand behind it. Any movement counts,
+                // not the swipe's slop: even a small camera nudge moves the world under the point.
+                if f.pos != f.last {
+                    vm.cancel_park();
+                }
+                // A finger that has travelled past the tap budget's distance is a swipe for good
+                // (the reference touch port's `looking`). Judged before the hold below: without
+                // it a slow drag hit the hold's deadline while still inside the tap distance,
+                // fired the right click, and the camera stopped dead under the thumb — the
+                // "swipe turns a little and freezes" the device reported.
+                if !f.looking && f.travel > cfg.tap_max_px {
+                    f.looking = true;
+                }
                 // The hold's right click fires the instant the finger has rested past the tap
                 // budget: the interact (the loot window, the NPC's greet) runs while the thumb
                 // still holds — the reference touch port's long press — and the lift then owes
                 // no tap (`long_fired`), nor a look: the hold is the gesture.
-                if !f.long_fired && f.age >= tap_secs && f.travel <= cfg.tap_max_px * 3.0 {
+                if !f.looking && !f.long_fired && f.age >= tap_secs {
                     f.long_fired = true;
                     vm.tap(f.pos, MouseButton::Right);
                 }
@@ -555,14 +595,16 @@ fn classify_touches(
                 }
                 // The hold's right click, past the tap budget on a finger that has not dragged:
                 // the bag item's menu, the action button's auto-cast — while the thumb still
-                // holds, and the lift then owes no click (`long_fired`).
+                // holds, and the lift then owes no click (`long_fired`). No parked exit: the
+                // finger is still down, and a pointer that left by itself would take the very
+                // tooltip the hold is asking for with it.
                 else if !f.dragging
                     && !f.long_fired
                     && f.age >= tap_secs
                     && f.travel <= cfg.tap_max_px * 3.0
                 {
                     f.long_fired = true;
-                    vm.tap(f.start, MouseButton::Right);
+                    vm.click(f.start, MouseButton::Right);
                 }
             }
         }
@@ -592,8 +634,13 @@ fn classify_touches(
                     if f.dragging {
                         vm.press(f.pos, MouseButton::Left, false);
                     } else if !f.long_fired {
-                        vm.tap(f.start, MouseButton::Left);
+                        vm.click(f.start, MouseButton::Left);
                     }
+                    // The hand is gone, so the pointer goes with it (the reference touch port's
+                    // `Leave`): the cursor leaves the frame it just clicked. Without this it stayed
+                    // parked on the button — lit, with its tooltip standing for seconds after a tap
+                    // that was only ever meant to fire it.
+                    vm.clear();
                 }
                 Role::Overlay => {
                     // The same tap test a world tap uses, so a press that slides off (or a

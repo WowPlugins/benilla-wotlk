@@ -65,11 +65,22 @@ pub(crate) struct VirtualMouse {
 
 impl VirtualMouse {
     /// Queue a click at `pos`: the aim, the button pair — and the exit, parked [`LINGER`] out
-    /// so the selection's tooltip survives to be read. The world's taps and long presses and
-    /// the interface's taps all come through here: a left click selects, the right one
-    /// interacts. The press's pick is taken at the press frame itself (the arm re-picks at the
-    /// cursor), so no idle frame is owed.
+    /// so the selection's tooltip survives to be read. The world's taps and long presses come
+    /// through here: a left click selects, the right one interacts. The press's pick is taken at
+    /// the press frame itself (the arm re-picks at the cursor), so no idle frame is owed.
+    ///
+    /// The interface has its own entry ([`Self::click`]): a button's tooltip is not worth a
+    /// parked pointer, and the finger's lift is what ends its hover.
     pub(crate) fn tap(&mut self, pos: Vec2, button: MouseButton) {
+        self.click(pos, button);
+        self.exit_at = Some(Instant::now() + LINGER);
+    }
+
+    /// The interface's click at `pos`: the same three ops as [`Self::tap`], with **no** parked
+    /// exit. The finger that made it owns the hover for as long as it is down (the arbiter's aim),
+    /// and its lift clears the pointer ([`Self::clear`]), so the button it fired is never left lit
+    /// with its tooltip standing behind a hand that is gone.
+    pub(crate) fn click(&mut self, pos: Vec2, button: MouseButton) {
         self.queue.push_back(MouseOp::Move(pos));
         self.queue.push_back(MouseOp::Button {
             button,
@@ -81,19 +92,16 @@ impl VirtualMouse {
             down: false,
             pos,
         });
-        self.exit_at = Some(Instant::now() + LINGER);
     }
 
     /// One button edge at `pos`, the cursor aimed there first: the drag's halves. A drag's
     /// press lands where the finger landed and its release where the finger lifted, the move
     /// between riding [`Self::aim`] frame by frame — the press's hover edge and the release's
-    /// OnClick each read their own point, as the finger's did. Only a release parks the exit: a
-    /// press's button is held, and a cursor cleared under a held drag leaves it dangling.
+    /// OnClick each read their own point, as the finger's did. Neither half parks an exit: a
+    /// held press must not have its pointer cleared under it, and the drag's release belongs to
+    /// an interface finger whose lift clears outright.
     pub(crate) fn press(&mut self, pos: Vec2, button: MouseButton, down: bool) {
         self.queue.push_back(MouseOp::Button { button, down, pos });
-        if !down {
-            self.exit_at = Some(Instant::now() + LINGER);
-        }
     }
 
     /// Queues the pointer's exit: the position cleared to `None` one op later. Without it the
@@ -104,6 +112,18 @@ impl VirtualMouse {
     pub(crate) fn clear(&mut self) {
         self.exit_at = None;
         self.queue.push_back(MouseOp::Clear);
+    }
+
+    /// Drops a parked world-tap exit, if one is standing: the pointer leaves its target now.
+    /// Called when the world starts moving under the parked point — a look swipe, the stick —
+    /// because the point no longer stands for anything the hand is on: an object that slides
+    /// onto it would read as a mouseover with nobody behind it (and raise its tooltip). A quiet
+    /// no-op when nothing is parked, so a swipe that spans a hundred frames still queues one
+    /// clear at most.
+    pub(crate) fn cancel_park(&mut self) {
+        if self.exit_at.take().is_some() {
+            self.queue.push_back(MouseOp::Clear);
+        }
     }
 
     /// Aims the cursor at `pos`: the UI finger's own sync, queued behind whatever is in flight
@@ -263,6 +283,33 @@ mod tests {
                 pos: Vec2::new(140.0, 60.0)
             }
         );
+    }
+
+    /// The interface's click is the same three ops with nothing parked: the finger owns the
+    /// hover while it is down, its lift clears, and a button is never left lit behind it.
+    #[test]
+    fn an_interface_click_parks_nothing() {
+        let mut vm = VirtualMouse::default();
+        vm.click(Vec2::new(100.0, 50.0), MouseButton::Left);
+        assert_eq!(vm.queue.len(), 3);
+        assert!(
+            vm.exit_at.is_none(),
+            "the interface's click leaves no parked pointer"
+        );
+    }
+
+    /// A parked world tap's exit is dropped the moment the world moves: one clear, and a second
+    /// call (a swipe's later frames) queues nothing.
+    #[test]
+    fn cancel_park_clears_a_parked_exit_once() {
+        let mut vm = VirtualMouse::default();
+        vm.tap(Vec2::new(100.0, 50.0), MouseButton::Left);
+        vm.queue.clear();
+        vm.cancel_park();
+        assert!(matches!(vm.queue.pop_front(), Some(MouseOp::Clear)));
+        assert!(vm.exit_at.is_none());
+        vm.cancel_park();
+        assert!(vm.queue.is_empty(), "a quiet no-op with nothing parked");
     }
 
     /// The UI finger's lift clears immediately, cancelling any parked exit: the latest intent

@@ -295,7 +295,19 @@ impl UiWalk {
             }
         } else {
             self.cursor = None;
-            if p.pointer.hover.0.take().is_some() {
+            // The pointer is gone, so whatever holds the mouse focus gives it up. An interface
+            // frame's hover is being cleared by the off-window walk below, which finds no frame
+            // and runs the world frame's exit as the focus changes. The world frame is the case
+            // that walk was skipped for: its hover cell is empty by construction (the world
+            // frame's hit belongs to the world, so the pass filters it out), so nothing ever left
+            // it — and the plate focus, the track's publish and the plate's fade all stood on a
+            // point no hand was on. That is the tip that outlives the finger: another target
+            // drifting onto that dead place reads as a mouseover and raises its tooltip. On a
+            // touch device this is the *only* pointer leave the world ever sees: the finger's
+            // lift clears the synthetic cursor ([`crate::touch::vmouse`]) rather than moving it
+            // off a window edge (`0x4f5c4d` is the reference's leave, and this is its trigger).
+            let on_world = lua!(|s| s.world_holds_mouse_focus());
+            if p.pointer.hover.0.take().is_some() || on_world {
                 lua!(|s| s.mouse_move(f32::MIN, f32::MIN));
             }
             lua!(|s| s.pointer_left_window());

@@ -361,12 +361,29 @@ pub(crate) fn latch_press_pick(
 /// frame behind — the reference arms with a pick made at the press itself, and so do we. The
 /// focus legs, the world leg and the cursor's verdict re-run here at the press cursor, ahead of
 /// this frame's world pick, idempotently; the pick groups a resource keeps both reads one.
+///
+/// The hover this frame is showing is put back afterwards. The press's pick is a **private**
+/// answer — what the click acts on — and it is taken a frame early by construction: the plate
+/// focus it re-reads has not been re-seated yet, so letting it land in [`hover::Hovered`] made
+/// the world tooltip swap subjects (and rebuild) between the press's frame and the frame's own
+/// pick, which is the selection tooltip's flicker on the device.
 pub(crate) fn latch_press_pick_now(world: &mut World) {
+    // A harness without the hover resources owes nothing here: the pick's legs model them away and
+    // the press is latched regardless.
+    let shown = world.get_resource::<Hovered>().copied();
+    let shown_object = world.get_resource::<HoveredObject>().copied();
     let _ = world.run_system_cached(hover::pick_focus_frame_unit);
     let _ = world.run_system_cached(hover::update_pick_occlusion);
     let _ = world.run_system_cached(hover::update_hover);
     let _ = world.run_system_cached(cursor_mode::classify_cursor);
     let _ = world.run_system_cached(latch_press_pick);
+    if let (Some(shown), Some(mut live)) = (shown, world.get_resource_mut::<Hovered>()) {
+        *live = shown;
+    }
+    if let (Some(shown), Some(mut live)) = (shown_object, world.get_resource_mut::<HoveredObject>())
+    {
+        *live = shown;
+    }
 }
 
 /// Whether the pick is a GameObject, so a click acts on it. The reference makes one pick over all
