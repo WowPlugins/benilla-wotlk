@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The manifest the Gradle build packages. It says the same things the cargo-apk metadata it
+  replaced said, plus the two facts only a Java-bearing APK can carry: the activity is
+  `MainActivity` (a GameActivity subclass, which is what lets a gamepad's events reach Java at
+  all) and the native library it loads is `libbenilla_android.so`.
+
+  Nothing here declares a `uses-sdk`: minSdk/targetSdk live in `app/build.gradle.kts`, where AGP
+  reads them.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- The client's login speaks the realmd/world protocol over plain TCP sockets, and Android
+         denies socket() with EACCES to any app without this. cargo-apk needed it spelled out
+         because it merges no dependency manifests; Gradle would merge nothing here either, since
+         the game libraries declare no permissions of their own. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <!-- `wow-root.txt` may point the client at any folder on shared storage (a TF card, another
+         /sdcard directory), which needs the all-files access the player grants once in system
+         settings — the same grant Winlator asks for. Sideload-friendly; a Play distribution would
+         refuse it, which is not this build's channel. -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+
+    <!-- A pad is what this build adds; touch stays the input every phone has, so the app installs
+         on a phone with none. -->
+    <uses-feature
+        android:name="android.hardware.gamepad"
+        android:required="false" />
+
+    <application
+        android:allowBackup="false"
+        android:label="Benilla"
+        android:theme="@style/Benilla">
+        <activity
+            android:name="com.benilla.wotlk.MainActivity"
+            android:exported="true"
+            android:label="Benilla"
+            android:theme="@style/Benilla"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|density|uiMode|navigation|touchscreen">
+
+            <!-- GameActivity.onCreate loads this library by name and calls its `android_main`
+                 through android-activity's own glue; the file is cargo's
+                 `libbenilla_android.so`. -->
+            <meta-data
+                android:name="android.app.lib_name"
+                android:value="benilla_android" />
+
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

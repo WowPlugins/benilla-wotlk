@@ -26,23 +26,25 @@ anyhow = "1.0.102"
 # plugin that takes bevy with its default features brings the audio stack back too.
 bevy = { version = "0.18.1", default-features = false, features = [
     "default_app",
-    # `default_platform` decomposed, MINUS `android-game-activity` — same technique as the
-    # `audio` subtraction above. Bevy 0.18.1's `default_platform` is `[std, android-game-activity,
-    # android_shared_stdcxx, bevy_gilrs, bevy_winit, default_font, multi_threaded, webgl2, x11,
-    # wayland, sysinfo_plugin]`; the ten features below are that list with `android-game-activity`
-    # left out, nothing added or renamed.
+    # `default_platform` decomposed, for the same reason as the `audio` subtraction above: the
+    # list is spelled out so every entry is a decision rather than an inherited bundle. Bevy
+    # 0.18.1's `default_platform` is `[std, android-game-activity, android_shared_stdcxx,
+    # bevy_gilrs, bevy_winit, default_font, multi_threaded, webgl2, x11, wayland,
+    # sysinfo_plugin]`; the ten features below are exactly that list.
     #
-    # Why: `crates/benilla-app/Cargo.toml` turns on `android-native-activity` under
-    # `cfg(target_os = "android")` — NativeActivity is the activity class `benilla-android`'s
-    # scaffold targets, and the one cargo-apk builds against with no extra Gradle/Java. Cargo
-    # unions feature sets across every place a workspace names the same dependency at the same
-    # version, so leaving `default_platform` intact here meant the aarch64 build got BOTH
-    # `game-activity` (from this collection) and `native-activity` (from benilla-app) — and
-    # `android-activity` 0.6.1 refuses that combination outright:
-    #   error: The "game-activity" and "native-activity" features cannot be enabled at the same
-    #   time
-    # Decomposing the collection and dropping the one entry is the same fix as the `audio` case:
+    # `android-game-activity` is in it because the phone build's pad needs it: Android hands a
+    # gamepad's keys and axes to *Java* (`Activity.dispatchKeyEvent`/
+    # `dispatchGenericMotionEvent`) only when the activity is a `GameActivity` subclass, and a
+    # `NativeActivity` drains its own native input queue so Java never sees those events at all.
+    # `crates/benilla-app/Cargo.toml` turns the same backend on under `cfg(target_os =
+    # "android")`, and `android/` is the Gradle shell that supplies the Java subclass
+    # (`docs/android-port.md`). Naming it here and there is a union of one feature, not a
+    # conflict: the two `android-activity` activity backends are mutually exclusive, so the
+    # `native-activity` feature must stay off — `android-activity` 0.6.1 refuses both at once
+    # ("The \"game-activity\" and \"native-activity\" features cannot be enabled at the same
+    # time").
     "std",
+    "android-game-activity",
     "android_shared_stdcxx",
     "bevy_gilrs",
     "bevy_winit",

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The activity's theme. It must descend from an AppCompat theme: `GameActivity` extends
+  `AppCompatActivity`, which throws at startup under a plain `@android:style` parent.
+
+  Fullscreen is the whole point of the window: the stock 3.3.5a client draws edge to edge, and a
+  system bar left on screen eats a strip of a landscape phone. The display cutout is not set here
+  — `benilla_app::android_jni::set_cutout_short_edges` sets it at startup, on the window it is
+  actually drawing into (API 28+, and a no-op below).
+-->
+<resources>
+    <style name="Benilla" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowFullscreen">true</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowBackground">@android:color/black</item>
+    </style>
+</resources>

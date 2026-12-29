@@ -78,13 +78,16 @@ pub fn tuned_default_plugins(primary_window: Window) -> PluginGroupBuilder {
         .disable::<bevy::gltf::GltfPlugin>()
         // No bevy AA: no Fxaa/TAA/SMAA/CAS component anywhere (MSAA is core render, unaffected).
         .disable::<bevy::anti_alias::AntiAliasPlugin>()
-        // No gamepad input; 3.3.5a's bindings are keyboard/mouse.
-        .disable::<bevy::gilrs::GilrsPlugin>()
         // M2 bones are posed directly by `rig_anim::pose::evaluate_rig_poses`; `WorldFoundation`
         // registers only the clock/transition systems (`advance_transitions`, `advance_animations`,
         // `expire_completed_transitions`) without `animate_targets`, `thread_animation_graphs` or
         // `trigger_untargeted_animation_events`.
         .disable::<bevy::animation::AnimationPlugin>();
+    // The pad arrives through `bevy_gilrs` on the desktop. Android has no evdev access for it, so
+    // there the plugin stays off and the pad will come over JNI instead; 3.3.5a itself has no
+    // gamepad support at all (a deviation, `crate::pad`).
+    #[cfg(target_os = "android")]
+    let plugins = plugins.disable::<bevy::gilrs::GilrsPlugin>();
     // Bevy's own picking serves the dev build's debug panel alone; the game picks through
     // `crate::interact`.
     #[cfg(not(feature = "dev"))]

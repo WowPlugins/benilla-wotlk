@@ -118,7 +118,7 @@ fn main() {
     // `Android/media/<package>` (no `/files` suffix — that's an `Android/data`-specific
     // convention, not shared by `Android/media`) is the standard, documented layout on the
     // primary external volume on the overwhelming majority of real devices.
-    let package = "com.benilla.wotlk"; // must match benilla-android/Cargo.toml's [package.metadata.android] package id
+    let package = "com.benilla.wotlk"; // must match applicationId in android/app/build.gradle.kts
     let base = std::path::PathBuf::from(format!("/sdcard/Android/media/{package}"));
 
     let wow_data = read_line(&base, ROOT_FILE)

@@ -199,12 +199,16 @@ pub fn read_chain_or_loose(
 /// input-dispatch ANR (the trace showed the main thread inside `readdir` from the scroll
 /// callback). With a table hit the resolution is hash lookups; only a directory's first visit
 /// costs the `read_dir`.
-fn loose_dir_table(
-    dir: &Path,
-) -> Option<std::sync::Arc<std::collections::HashMap<String, String>>> {
-    static TABLES: std::sync::OnceLock<
-        std::sync::RwLock<std::collections::HashMap<PathBuf, Option<std::sync::Arc<std::collections::HashMap<String, String>>>>>,
-    > = std::sync::OnceLock::new();
+/// One directory's name table: lowercase entry name → real name, files and subdirectories alike.
+type DirTable = std::sync::Arc<std::collections::HashMap<String, String>>;
+
+/// The process's tables, one per visited directory (`None` when it could not be read).
+type DirTables = std::sync::OnceLock<
+    std::sync::RwLock<std::collections::HashMap<PathBuf, Option<DirTable>>>,
+>;
+
+fn loose_dir_table(dir: &Path) -> Option<DirTable> {
+    static TABLES: DirTables = std::sync::OnceLock::new();
     let tables = TABLES.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
     if let Ok(seen) = tables.read() {
         if let Some(hit) = seen.get(dir) {

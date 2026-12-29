@@ -136,6 +136,7 @@ impl VirtualMouse {
 
     /// Drops everything queued: a world the session just left must not eat a stale tap
     /// ([`super::TouchPlugin`]'s reset path). The parked exit dies with the queue.
+    #[allow(dead_code, reason = "the world-exit clear lands with the session reset")]
     pub(crate) fn reset(&mut self) {
         self.queue.clear();
         self.exit_at = None;
@@ -168,7 +169,7 @@ pub(crate) fn run(
     let Some(op) = vm.queue.pop_front() else {
         if exit_due {
             if let Ok((_, mut window)) = windows.single_mut() {
-                let _ = window.set_cursor_position(None);
+                window.set_cursor_position(None);
             }
         }
         return;
@@ -199,7 +200,7 @@ pub(crate) fn run(
             // device is. The UI finger's clear also cancels a world tap's parked exit: the
             // latest intent wins.
             vm.exit_at = None;
-            let _ = window.set_cursor_position(None);
+            window.set_cursor_position(None);
         }
     }
 }
@@ -213,7 +214,7 @@ fn aim(
     pos: Vec2,
 ) {
     let delta = pos - window.cursor_position().unwrap_or(pos);
-    let _ = window.set_cursor_position(Some(pos));
+    window.set_cursor_position(Some(pos));
     cursor_events.write(CursorMoved {
         window: entity,
         delta: Some(delta),

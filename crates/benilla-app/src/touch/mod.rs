@@ -31,7 +31,7 @@
 //!
 //! | Role | Claimed when | Drives |
 //! |---|---|---|
-//! | [`Role::Joystick`] | touchdown inside the joystick zone (and no joystick finger yet) | [`TouchMove`] → WASD |
+//! | [`Role::Joystick`] | touchdown inside the joystick zone (and no joystick finger yet) | the deflection to [`crate::synth`], which writes [`TouchMove`] → WASD |
 //! | [`Role::Overlay`] | touchdown inside an overlay button's circle ([`overlay::hit`]) or on the HUD pill ([`crate::android_hud::hit`]) | nothing while held; a tap on lift publishes [`overlay::OverlayTap`], a past-tap-budget move drags the control |
 //! | [`Role::Ui`] | touchdown over a mouse-enabled UI frame | the virtual mouse's click and drag ([`vmouse`]); [`TouchPointer`] → the UI pointer (the hover feed) |
 //! | [`Role::Look`] | anything else | [`TouchLook`] → camera yaw/pitch, and the world's taps, double taps and holds (the virtual mouse's). One finger turns the body (right-click's job); two or more orbit the camera only (left-click's — `TouchLook::finger_count` is how `player::camera` tells them apart) |
@@ -187,6 +187,15 @@ pub(crate) struct TouchMove {
     pub analog: Vec2,
     /// Is a finger on the stick right now? (Drives the visuals' opacity and knob return.)
     pub engaged: bool,
+}
+
+/// The stick's two outputs in one parameter: the device's own knob state ([`TouchMove`]) and the
+/// command layer's frame ([`crate::synth::Synth`]), which resolves the deflection into the movement
+/// bits. One parameter because the arbiter already sits at Bevy's parameter ceiling.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct StickOut<'w> {
+    mv: ResMut<'w, TouchMove>,
+    synth: ResMut<'w, crate::synth::Synth>,
 }
 
 /// Camera-look delta accumulated from every [`Role::Look`] finger this frame, in logical px —
@@ -345,7 +354,7 @@ impl Plugin for TouchPlugin {
     reason = "one pass owns the whole arbitration; splitting it would mean publishing half-built \
               frame state between systems, which is exactly the class of bug this replaces"
 )]
-fn classify_touches(
+pub(crate) fn classify_touches(
     touches: Res<Touches>,
     time: Res<Time<Real>>,
     cfg: Res<JoystickCfg>,
@@ -354,7 +363,8 @@ fn classify_touches(
     window: Query<&Window, With<PrimaryWindow>>,
     script: Option<NonSend<benilla_ui::script::UiScript>>,
     mut fingers: ResMut<Fingers>,
-    mut mv: ResMut<TouchMove>,
+    // The stick's two outputs in one parameter (the arbiter is at Bevy's parameter ceiling).
+    mut stick: StickOut,
     mut look: ResMut<TouchLook>,
     mut pointer: ResMut<TouchPointer>,
     mut anchor: ResMut<JoystickAnchor>,
@@ -371,7 +381,7 @@ fn classify_touches(
     mut settings: Option<ResMut<crate::android_settings::AndroidSettings>>,
 ) {
     // Reset the per-frame outputs. The *fingers* persist; their published effects do not.
-    *mv = TouchMove::default();
+    *stick.mv = TouchMove::default();
     *look = TouchLook::default();
     *pointer = TouchPointer::default();
 
@@ -489,33 +499,27 @@ fn classify_touches(
                 let centre = anchor.centre.unwrap_or(f.start);
                 // y is flipped into the movement model's y-up: screen-up must read as forward.
                 let raw = Vec2::new(f.pos.x - centre.x, centre.y - f.pos.y) / cfg.radius;
-                let len = raw.length();
-                let v = if len <= cfg.dead_zone {
-                    Vec2::ZERO
-                } else {
-                    // Rescale past the dead zone so the very first movement outside it is a
-                    // *small* one. Without this the stick jumps straight to `dead_zone` worth of
-                    // deflection the instant it engages, which reads as a twitch.
-                    let scaled = ((len - cfg.dead_zone) / (1.0 - cfg.dead_zone)).min(1.0);
-                    raw / len * scaled
-                };
-                mv.analog = v;
-                mv.engaged = true;
+                // The dead zone and the axis thresholds are the command layer's rules
+                // ([`crate::synth`]), shared with every other stick.
+                let v = crate::synth::dead_zone_rescale(raw, cfg.dead_zone);
+                stick.mv.analog = v;
+                stick.mv.engaged = true;
                 // Walking turns the world under the parked pointer as surely as a swipe does:
                 // the selection's tooltip has had its moment, and the point must not keep
                 // answering for whatever the body brings in front of it.
                 if v != Vec2::ZERO {
                     vm.cancel_park();
                 }
-                // Digital thresholds. 0.35 on each axis gives clean 8-way output: pushing
-                // diagonally lights both axes, pushing straight lights one.
-                const ON: f32 = 0.35;
-                mv.forward = v.y > ON;
-                mv.backward = v.y < -ON;
-                if cfg.strafe_mode {
-                    mv.strafe_left = v.x < -ON;
-                    mv.strafe_right = v.x > ON;
-                }
+                // The digital directions are the command layer's ([`crate::synth`]): the
+                // deflection goes out as a stick vector and comes back as [`TouchMove`]'s four
+                // bits before the input pass reads them, so a pad's stick takes the same path.
+                // `strafe_mode` decides what the lateral axis means; with it off the axis sends
+                // nothing, as it always has, while the knob still draws the full deflection.
+                stick.synth.analog(if cfg.strafe_mode {
+                    v
+                } else {
+                    Vec2::new(0.0, v.y)
+                });
             }
             Role::Look => {
                 // Moving takes the pointer with it, on the first travel: a tap parks the cursor on
@@ -768,33 +772,34 @@ mod tests {
         }
     }
 
-    /// The dead zone rescale: just past the edge must be a *small* deflection, not a jump to 0.2.
+    /// The dead zone rescale: just past the edge must be a *small* deflection, not a jump to 0.2,
+    /// and a thumb inside the zone is no deflection at all.
     #[test]
     fn dead_zone_rescales_instead_of_stepping() {
         let c = cfg();
-        let len = c.dead_zone + 0.01;
-        let scaled = (len - c.dead_zone) / (1.0 - c.dead_zone);
+        let just_past = crate::synth::dead_zone_rescale(Vec2::new(c.dead_zone + 0.01, 0.0), c.dead_zone);
         assert!(
-            scaled < 0.02,
-            "first step outside the dead zone must be small"
+            just_past.x > 0.0 && just_past.x < 0.02,
+            "first step outside the dead zone must be small, got {just_past:?}"
+        );
+        assert_eq!(
+            crate::synth::dead_zone_rescale(Vec2::splat(c.dead_zone * 0.5), c.dead_zone),
+            Vec2::ZERO
         );
     }
 
     /// 8-way digital output: a clean diagonal lights both axes.
     #[test]
     fn diagonal_lights_both_axes() {
-        let v = Vec2::new(0.7, 0.7);
-        const ON: f32 = 0.35;
-        assert!(v.y > ON && v.x > ON);
+        let d = crate::synth::directions(Vec2::new(0.7, 0.7));
+        assert!(d.forward && d.strafe_right && !d.backward && !d.strafe_left);
     }
 
     /// A straight push lights one axis only.
     #[test]
     fn cardinal_push_lights_one_axis() {
-        let v = Vec2::new(0.05, 0.9);
-        const ON: f32 = 0.35;
-        assert!(v.y > ON);
-        assert!(v.x <= ON && v.x >= -ON);
+        let d = crate::synth::directions(Vec2::new(0.05, 0.9));
+        assert!(d.forward && !d.backward && !d.strafe_left && !d.strafe_right);
     }
 
     /// The zone test is bottom-left: a touch top-right is never the stick.

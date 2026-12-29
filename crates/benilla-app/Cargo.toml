@@ -138,19 +138,22 @@ windows-sys = { version = "0.59", features = [
 # The EditBox clipboard, on the main thread as NSPasteboard requires; bevy_egui's 3.x.
 arboard = "3"
 
-# Android: turns on bevy_winit's NativeActivity backend, which is what makes
+# Android: turns on bevy_winit's GameActivity backend, which is what makes
 # `bevy::android::ANDROID_APP` exist at all (crates/benilla-android reads it — see its
 # src/lib.rs). Cargo unifies feature sets across every place a workspace names the same
 # dependency at the same version, so this ADDS the feature on top of whatever
 # `[workspace.dependencies] bevy = ...` already specifies rather than replacing it — no version
 # given here on purpose, so it can never drift from the workspace pin.
 #
-# `android-native-activity`, not `android-game-activity`: NativeActivity is the older, simpler
-# activity class and the one `benilla-android`'s scaffold targets, and the one cargo-apk builds
-# against with no extra Gradle/Java. The workspace's bevy feature list already leaves
-# `android-game-activity` out, so the union carries exactly one of the two.
+# `android-game-activity`, not `android-native-activity`: Android delivers a gamepad's key and
+# axis events to Java — `Activity.dispatchKeyEvent`/`dispatchGenericMotionEvent` — and only a
+# `GameActivity` subclass has those overrides reach the events at all, because a `NativeActivity`
+# attaches its own native input queue and the Java side never sees them. That subclass is
+# `android/app/src/main/java/com/benilla/wotlk/MainActivity.java`, and it is the whole reason the
+# build is Gradle now (`docs/android-port.md`). The workspace's bevy list names the same feature,
+# so the union carries exactly one of the two activity backends.
 [target.'cfg(target_os = "android")'.dependencies]
-bevy = { workspace = true, features = ["android-native-activity"] }
+bevy = { workspace = true, features = ["android-game-activity"] }
 # The hand-written JNI shims (`android_jni.rs`): the IME's real visibility for the keyboard
 # toggle, the display-cutout mode for the stock-client fullscreen look. android-activity's own
 # version, so the two crates' `JavaVM` types unify into one.

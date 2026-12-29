@@ -549,7 +549,6 @@ fn paint(
     atlas: Option<Res<UiFontAtlas>>,
     window: Query<&Window, With<PrimaryWindow>>,
     mut quads: ResMut<UiQuads>,
-    time: Res<Time>,
     // An `Option`: the cvars plugin is not in every test app's build.
     cvars: Option<Res<crate::cvars::Cvars>>,
 ) {

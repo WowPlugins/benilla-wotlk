@@ -1036,7 +1036,6 @@ type GoClocks<'w, 's> = Query<
 /// The GameObjects of the pick as one [`SystemParam`] (the picker is at Bevy's 16-param limit).
 #[derive(bevy::ecs::system::SystemParam)]
 pub(super) struct HitObjects<'w, 's> {
-    go_parts: Query<'w, 's, Entity, With<GoPickPart>>,
     child_of: Query<'w, 's, &'static ChildOf>,
     guids: Query<'w, 's, &'static Guid>,
     stores: Query<'w, 's, &'static ObjectStore>,

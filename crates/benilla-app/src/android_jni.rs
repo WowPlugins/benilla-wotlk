@@ -17,9 +17,10 @@
 //!   then spends one press un-flipping stale state before the second press finally shows the
 //!   keyboard. `None` below API 30 — the toggle falls back to its own tracked flag there.
 //! * [`set_cutout_short_edges`] — `WindowAttributes.layoutInDisplayCutoutMode = short_edges`,
-//!   API 28+. The generated manifest cannot carry the attribute (cargo-apk emits no arbitrary
-//!   manifest XML), so the stock-client fullscreen look — content under the notch, no black
-//!   pillar at the camera cutout — is set on the window at startup instead.
+//!   API 28+. The stock-client fullscreen look — content under the notch, no black pillar at the
+//!   camera cutout — is set on the window at startup, on the window the client actually draws
+//!   into, rather than as a theme item (the item is API 28's, and the manifest that carries the
+//!   theme was generated back when this call was written).
 
 //! * [`battery_watts`] — the battery draw through the platform API: `BatteryManager
 //!   .getIntProperty(BATTERY_PROPERTY_CURRENT_NOW)` (µA) times the sticky

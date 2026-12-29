@@ -251,15 +251,19 @@ mod tests {
         assert!(c1.y - c.y >= BUTTON_R * 2.0 + SPACING - f32::EPSILON);
 
         // The player's offset moves the button by exactly that much.
-        let mut moved = UiPrefs::default();
-        moved.keyboard = Vec2::new(-60.0, 40.0);
+        let moved = UiPrefs {
+            keyboard: Vec2::new(-60.0, 40.0),
+            ..Default::default()
+        };
         let c = button_centre(0, w, &moved);
         assert!((c.x - (w.x - MARGIN - BUTTON_R + moved.keyboard.x)).abs() < f32::EPSILON);
         assert!((c.y - (MARGIN + BUTTON_R + moved.keyboard.y)).abs() < f32::EPSILON);
 
         // A smaller scale pulls the radius in with it.
-        let mut small = UiPrefs::default();
-        small.scale = 0.8;
+        let small = UiPrefs {
+            scale: 0.8,
+            ..Default::default()
+        };
         let c_small = button_centre(0, w, &small);
         let reach = BUTTON_R * small.scale;
         assert!(

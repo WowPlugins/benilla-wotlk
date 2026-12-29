@@ -8,6 +8,85 @@
 把 benilla-wotlk（Rust + Bevy 的 3.3.5a (build 12340) 客户端）移植到 Android（aarch64），
 复用 benilla-twow 已验证的方案，不引入 Gradle，桌面构建零回归。
 
+## 〇、2026-12-29：打包入口已从 cargo-apk 换成 Gradle（为手机手柄）
+
+下面 §一~§三 记的是首版的 cargo-apk 方案与真机验证结果，**现在不再是打包入口**。换掉的原因只有
+手柄：
+
+- Android 只把手柄的按键/轴事件交给 **Java**（`Activity.dispatchKeyEvent` /
+  `dispatchGenericMotionEvent`）。`NativeActivity` 会自己 attach 原生输入队列，Java 侧根本收不到
+  这些事件（winit 的 Android 后端只处理触摸相位，手柄轴被丢弃）。
+- 想收事件就必须有一个 `Activity` 子类。`android-activity` 0.6.1 的 README 明说"不能从 Rust/JNI
+  单独派生子类"，且 `View.OnGenericMotionListener` 这类 Java 接口实例在纯 JNI 里造不出来。
+  cargo-apk 不编译 Java、也没有 manifest 合并，装不下这个类 → 打包迁到 Gradle。
+
+现在的布局：
+
+| 位置 | 作用 |
+|---|---|
+| `android/` | Gradle 工程（AGP 9.3.1 + Gradle 9.5.0，仓库走阿里云镜像；本机 JDK 25 只能配 Gradle 9.x） |
+| `android/app/build.gradle.kts` | `syncCargoLib` 任务把 `target/aarch64-linux-android/<profile>/libbenilla_android.so` 拷进 `src/main/jniLibs/arm64-v8a/`（`preBuild` 依赖它，缺文件直接报错）。**不能**把 jniLibs 直接指到 cargo 的输出目录：AGP 会给源目录里每个文件算 hash，撞上 cargo 自己的 lock 文件就报 `Accessing unreadable inputs` |
+| `android/app/src/main/AndroidManifest.xml` | 手写 manifest：`MainActivity`、`android.app.lib_name=benilla_android`、三个权限、sensorLandscape |
+| `android/app/src/main/java/com/benilla/wotlk/MainActivity.java` | 全仓唯一的 Java：继承 `GameActivity`，重写两个 dispatch 方法，把 keyCode/axis 原样过 JNI |
+| `crates/benilla-app/src/android_pad.rs` | JNI 接收端（`Java_com_benilla_wotlk_MainActivity_nativePadKey/nativePadAxis`）：按键→`GamepadButton`、轴→`PadSample`，喂给已有的 `PadMapper`（`pad.rs` 一行映射逻辑未改） |
+| `crates/benilla-android/Cargo.toml` | 只剩 cdylib 定义；`[package.metadata.android]` 已删（cargo-apk 路径作废） |
+
+bevy 的 activity 后端从 `android-native-activity` 换成 `android-game-activity`：workspace 的
+`Cargo.toml` 与 `crates/benilla-app/Cargo.toml` 两处一致（这两个 feature 互斥，`android-activity`
+同时开两个直接编译失败）。
+
+构建两步：
+
+```powershell
+# 1) Rust 侧（仓库根目录）
+$env:ANDROID_NDK_HOME = "$env:LOCALAPPDATA\Android\Sdk\ndk\28.2.13676358"
+$bin = "$env:ANDROID_NDK_HOME\toolchains\llvm\prebuilt\windows-x86_64\bin"
+$env:CC_aarch64_linux_android  = "$bin\aarch64-linux-android26-clang.cmd"
+$env:CXX_aarch64_linux_android = "$bin\aarch64-linux-android26-clang++.cmd"   # GameActivity 的 C++ glue
+$env:AR_aarch64_linux_android  = "$bin\llvm-ar.exe"
+$env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = "$bin\aarch64-linux-android26-clang.cmd"
+$env:CARGO_BUILD_JOBS = "2"
+cargo build -p benilla-android --release --target aarch64-linux-android
+
+# 2) 打包（android/ 下；local.properties 写 sdk.dir，或设 ANDROID_HOME）
+cd android
+.\gradlew.bat assembleDebug
+adb install -r app\build\outputs\apk\debug\app-debug.apk
+```
+
+真机迭代时用 dev profile 的 `.so`（`release` 是 fat LTO，整树重建时间以十分钟计）：
+
+```powershell
+cargo build -p benilla-android --target aarch64-linux-android
+cd android
+.\gradlew.bat assembleDebug -PbenillaProfile=debug
+```
+
+min SDK 26、target SDK 34、`INTERNET`/`ACCESS_NETWORK_STATE`/`MANAGE_EXTERNAL_STORAGE`、
+aarch64-only、数据目录 `Android/media/<包名>`、`WOW_DATA`/`BENILLA_HOME`/`wow-root.txt` 全部照旧 ——
+这些事实只是从 cargo-apk 的元数据搬进了手写 manifest 与 `app/build.gradle.kts`。
+
+### GameActivity 带来的两个待真机确认项
+
+1. **输入法**：GameActivity 自带 GameTextInput（比 NativeActivity 的软键盘路径正规），
+   `android_keyboard.rs` 与 `android_jni::soft_input_visible` 的行为要在设备上重新过一遍。
+2. **主题**：GameActivity 继承 `AppCompatActivity`，主题必须来自 AppCompat（用 `@android:style/...`
+   会在启动时抛异常）；`android/app/src/main/res/values/themes.xml` 给的是
+   `Theme.AppCompat.NoActionBar` + 全屏。
+
+### 本次做到的验证（2026-12-29，PC 上）
+
+- `cargo check -p benilla-android --target aarch64-linux-android` 通过（game-activity 的 C++
+  glue 编得过，feature 组合正确）。
+- `cargo build -p benilla-android --target aarch64-linux-android`（dev profile）链接成功，
+  产出 `target/aarch64-linux-android/debug/libbenilla_android.so`（17m39s，`CARGO_BUILD_JOBS=2`、
+  `CARGO_INCREMENTAL=0`）。
+- `gradlew.bat assembleDebug -PbenillaProfile=debug` 成功：`app/build/outputs/apk/debug/app-debug.apk`，
+  `aapt2 dump badging` 确认 `package=com.benilla.wotlk`、`minSdk 26`、`targetSdk 34`、
+  `launchable-activity=com.benilla.wotlk.MainActivity`、`native-code=arm64-v8a`、三个权限齐全、
+  `uses-feature gamepad (not required)`。
+- 未做：真机安装/运行；手柄事件、输入法、主题三项按上面清单在设备上确认。
+
 ## 一、benilla-twow 方案的核心（三块）
 
 ### 1. 新增 `benilla-android` crate（cdylib 入口）
@@ -91,7 +170,7 @@ cloud "Android 11+ 设备" {
 }
 
 desktop --> benilla-app : cargo dev / play
-android --> benilla-app : cargo apk build\n(WOW_DATA / BENILLA_HOME)
+android --> benilla-app : cargo build (aarch64)\n+ Gradle assemble\n(WOW_DATA / BENILLA_HOME)
 benilla-app --> benilla-formats
 benilla-formats --> wowdata : $WOW_DATA 第一候选
 benilla-formats --> home : $BENILLA_HOME\n(Interface\\AddOns\\)
@@ -113,10 +192,11 @@ cargo check -p benilla-android --target aarch64-linux-android
 ### 第二层：真机运行
 
 ```powershell
-cargo install cargo-apk
-# 另需 Android NDK（ANDROID_NDK_HOME 指向它，见下节）
-cargo apk build -p benilla-android
-cargo apk run -p benilla-android   # USB 连接真机
+# 打包（2026-12-29 起；cargo-apk 时期这里是 `cargo apk build/run`）
+cd android
+.\gradlew.bat assembleDebug
+adb install -r app\build\outputs\apk\debug\app-debug.apk
+adb logcat -s benilla:V
 ```
 
 ### 编译环境与已踩过的坑（本机实测，2026-12-25）
@@ -131,15 +211,27 @@ tar -xf "$env:TEMP\android-ndk-r28b-windows.zip" -C "$env:LOCALAPPDATA\Android\S
 Rename-Item "$env:LOCALAPPDATA\Android\Sdk\ndk\android-ndk-r28b" "28.2.13676358"
 ```
 
-**每次跑 aarch64 编译前设三个环境变量**（PowerShell）：
+**每次跑 aarch64 编译前设五个环境变量**（PowerShell）：
 
 ```powershell
 $env:ANDROID_NDK_HOME = "$env:LOCALAPPDATA\Android\Sdk\ndk\28.2.13676358"
-$env:CC_aarch64_linux_android = "$env:ANDROID_NDK_HOME\toolchains\llvm\prebuilt\windows-x86_64\bin\aarch64-linux-android26-clang.cmd"
-$env:AR_aarch64_linux_android = "$env:ANDROID_NDK_HOME\toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-ar.exe"
+$bin = "$env:ANDROID_NDK_HOME\toolchains\llvm\prebuilt\windows-x86_64\bin"
+$env:CC_aarch64_linux_android  = "$bin\aarch64-linux-android26-clang.cmd"
+$env:CXX_aarch64_linux_android = "$bin\aarch64-linux-android26-clang++.cmd"
+$env:AR_aarch64_linux_android  = "$bin\llvm-ar.exe"
+$env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = "$bin\aarch64-linux-android26-clang.cmd"
 ```
 
-（API 26 与 `min_sdk_version` 一致；`cargo apk build` 时 cargo-apk 自己定位 NDK，此设置主要为裸 `cargo check`/`cargo build` 服务。`cargo apk build` 只需前两个；裸 `cargo check/build --target aarch64-linux-android` 还需第三个 `AR_aarch64_linux_android`——某依赖的 build script 要归档目标平台的静态库，cc-rs 不猜 `AR_<triple>`，缺了报 `unable to find library -lstdc++` 一类的链接器错。r28 的 bin 里没有按 triple 命名的 ar，统一用 `llvm-ar.exe` 带目标参数即可。）
+（API 26 与 minSdk 一致。`CXX_` 是 GameActivity 带来的新要求：`android-activity` 的
+game-activity 后端要编 `GameActivity.cpp`/`GameActivityEvents.cpp`/`gametextinput.cpp` 这些 C++
+glue（native-activity 后端只编 C），cc-rs 找不到 `aarch64-linux-android-clang++` 时报
+`cc-rs: failed to find tool "clang++.exe"` 并把 build script 整个挂掉——不是假警报，必须显式给
+`CXX_aarch64_linux_android`。`CARGO_TARGET_..._LINKER` 同理是 cargo-apk 时代不用管的：
+rustc 对 linux target 的默认 linker 是 `cc`，本机 PATH 上的 `cc` 是 MSYS2 的 gcc，于是最终链接
+交给 `M:/msys64/.../ld.exe` 并报 `unrecognized option '--eh-frame-hdr'`；裸 `cargo build` 必须
+显式指向 NDK 的 clang。`AR_` 是为某依赖 build script 归档目标平台静态库，
+cc-rs 不猜 `AR_<triple>`，缺了报 `unable to find library -lstdc++` 一类链接错误；r28 的 bin 里没有
+按 triple 命名的 ar，统一用 `llvm-ar.exe`。）
 
 **坑位与现象**：
 
@@ -182,11 +274,18 @@ $env:AR_aarch64_linux_android = "$env:ANDROID_NDK_HOME\toolchains\llvm\prebuilt\
 11. **工具链环境**：rustup 直连 `static.rust-lang.org` 在大陆网络会挂起，配 rsproxy.cn
     或 TUNA 镜像；本机若有代理（如 Clash 端口 7897）但未运行，cargo 拉依赖会失败，
     需清掉代理环境变量与 git 全局代理。
+12. **同一 target 目录不要同时跑两个 `cargo build`**：两个进程会各自写同一份 incremental
+    缓存，随后 rustc 在编码 metadata 时 ICE——`rustc_metadata/src/rmeta/encoder.rs: no entry
+    found for key`（与代码无关，是缓存被踩坏）。串行跑；已经踩过一次就加
+    `CARGO_INCREMENTAL=0` 重跑，或在 `target/aarch64-linux-android` 下删掉被踩坏的
+    `incremental/`。
 
 **真机验证结果（2026-12-25，红米 K90 / 澎湃 OS 4 / Android 17 / Adreno 830 Vulkan）**：
 APK 安装、NativeActivity 启动、Vulkan 渲染（1156x2510）、kira 音频、Lua UI VM、MPQ
 patch chain、横竖屏自适应全部工作；WLK 登录界面带主题曲正常显示。遗留：音频线程
 `SCHED_FIFO` 被沙盒拒绝，偶发 underrun；`ZYKai_T` 字体 shaping 小 bug。
+**这条记录属于 cargo-apk + NativeActivity 首版**：换成 Gradle + GameActivity 之后（§〇）尚未在
+真机上跑过，渲染/音频/输入法三处需要按 §〇 的两条清单重新确认。
 
 **验证结果（第 1~3 步完成时）**：`cargo check -p benilla-android --target
 aarch64-linux-android --no-default-features` 通过；桌面 `cargo check --workspace` 通过
@@ -208,11 +307,11 @@ start
 :PC: cargo check + cargo dev\n(桌面零回归);
 :PC: cargo check --target aarch64-linux-android\n(交叉编译检查);
 fork
-  :PC: cargo apk build 出 APK;
+  :PC: cargo build --target aarch64-linux-android\n+ Gradle assembleDebug 出 APK;
 fork again
   :手机: 拷 MPQ 到\nAndroid/media/.../WOWDATA;
 end fork
-:真机: cargo apk run;
+:真机: adb install -r app-debug.apk;
 :验证 Vulkan 渲染 + 音频;
 if (报 not an MPQ archive?) then (是)
   :改名隔离假 MPQ\n(zip 头 PK\x03\x04);
@@ -233,17 +332,12 @@ stop
 | twow 桌面 | gilrs 后端 |
 | twow iOS | GameController 框架轮询（`inilla-platform/gamepad.rs`） |
 | twow Android | **无后端**，`poll` 恒空 |
-| wotlk Android | 移植后默认不支持 |
+| wotlk Android | 已支持：`GameActivity` 子类的 Java dispatch → JNI → `android_pad.rs` → `PadMapper`（2026-12-29） |
 
-规划（三期递进）：
-
-1. **基础移植**先落地（不含手柄），真机验证渲染与音频。
-2. 把 twow 的 `inilla-core/pad.rs`（平台无关的手柄状态 + PadMapper，WoW Forever 布局：
-   左摇杆移动、右摇杆视角、L3 自动跑、LB/RB 切目标、扳机 modifier 分层 32 键、radial
-   menu、虚拟光标）搬进 wotlk，桌面端启用 gilrs——PC 版先支持手柄，映射先在 PC 调好。
-3. 写 Android 手柄后端（NativeActivity 事件流转 `PadState`；gilrs 在 Android 沙盒里读不了
-   `/dev/input`，是死路）。过渡期可用 MyGamepadEm 链路：手柄 → 触摸注入 / 生成的 addon →
-   benilla 的 Lua VM。
+三期里已经完成的是第 2 期（`pad.rs` 的平台无关映射：`PadSample`/`PadFrame`/分层/径向菜单/`pad.txt`
+profile，桌面走 gilrs）与第 3 期（Android 后端，见上）。与原规划不同的地方：Android 后端没有用
+`NativeActivity` 事件流——那条路走不通（Java 收不到事件），改成 GameActivity + 一个 thin Java
+forwarder，映射逻辑仍全在 Rust。
 
 ```plantuml
 @startuml

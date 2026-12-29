@@ -193,6 +193,12 @@ impl PluginGroup for GamePlugins {
             .add(crate::cvars::CvarPlugin)
             .add(crate::console::ConsolePlugin)
             .add(crate::bindings::BindingsPlugin)
+            // The command layer: producers' held commands run through the binding executor, ahead
+            // of the input pass that dispatches the frame's key edges.
+            .add(crate::synth::SynthPlugin)
+            // The desktop pad, writing the same command layer: its stick and buttons reach the
+            // pass through the synth.
+            .add(crate::pad::PadPlugin)
             .add(UiUnitPlugin)
             .add(UiPartyPlugin)
             // After the party plugin, so its group-list handler reads the list the party applied.

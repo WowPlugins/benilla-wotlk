@@ -1,0 +1,10 @@
+# Gradle's own state; nothing here is source.
+.gradle/
+build/
+app/build/
+# The cargo-built cdylib, copied in by the `syncCargoLib` task.
+app/src/main/jniLibs/
+# The SDK location is this machine's (`sdk.dir=...`); CI and other machines set ANDROID_HOME.
+local.properties
+*.iml
+.idea/

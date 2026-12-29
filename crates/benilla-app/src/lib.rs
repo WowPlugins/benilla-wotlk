@@ -41,6 +41,10 @@ pub mod addon_harness;
 pub mod android_jni;
 mod android_hud;
 mod android_keyboard;
+/// The Android pad backend: the phone's `GameActivity` subclass forwards a gamepad's keys and axes
+/// across JNI (`docs/android-port.md`), and this reads them as the frame's pad sample. Off Android
+/// its `sample` is always `None`, so the poll falls back to `gilrs`' own resources.
+mod android_pad;
 /// The touch layer's persisted user state: the floating controls' offsets, the HUD switch, the
 /// size step and the server history. Registered before the plugins whose geometry reads it.
 mod android_prefs;
@@ -105,6 +109,8 @@ mod names;
 mod net;
 mod npc_text;
 mod occlusion;
+/// The desktop pad, as a producer on the command layer ([`synth`]).
+mod pad;
 mod pass_now;
 mod pending_item_ops;
 /// Ships in part (the FPS journal and the clocks it reads); the rest is `dev`.
@@ -144,6 +150,8 @@ mod sound;
 mod spell;
 /// The melee swing refusal's latch + 4 s repeat (`SMSG_ATTACKSWING_*`).
 mod swing_refusal;
+/// Synthetic input's command layer: producers press commands by binding name, never keys.
+mod synth;
 mod target;
 #[cfg(test)]
 pub(crate) mod test_support;

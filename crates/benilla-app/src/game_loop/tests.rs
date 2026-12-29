@@ -231,6 +231,12 @@ const CENSUS: &[(&str, &str)] = &[
     // The touch arbiter (Android; `WOW_TOUCH=1` on a desktop): one pass, before the input pass,
     // that decides per finger what it drives (stick / UI pointer / camera look).
     ("benilla_app::touch::classify_touches", "Input"),
+    // The command layer's spend: the producers' held commands and the stick's bits, through the
+    // binding executor in the same input frame, after the arbiters and before the pass.
+    ("benilla_app::synth::", "Input"),
+    // The desktop pad's poll: its stick into the same movement bits and its buttons into the same
+    // commands, in the input frame ahead of the pass.
+    ("benilla_app::pad::", "Input"),
     // The Android soft keyboard's toggle: the overlay button's tap flips the IME in the same
     // input frame, everywhere it compiles (the desktop runs it too; it just never fires).
     ("benilla_app::android_keyboard::toggle_keyboard", "Input"),
@@ -769,6 +775,8 @@ const POST_CENSUS: &[(&str, &str)] = &[
     ("bevy_camera::", "Engine"),
     ("bevy_core_pipeline::", "Engine"),
     ("bevy_egui::", "Engine"),
+    // the pad's rumble playback, which no rumble request reaches yet.
+    ("bevy_gilrs::", "Engine"),
     ("bevy_gizmos::", "Engine"),
     ("bevy_light::", "Engine"),
     ("bevy_mesh::", "Engine"),
