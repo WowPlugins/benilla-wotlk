@@ -14,7 +14,7 @@ translation is nearly one to one:
     SwitchLayer(layer)              -> switch <button> <layer>
     SwitchLayerAndKey(layer, key)   -> switch <button> <layer> <key>
     LookAround / MouseMove          -> (the stick's own role; `pointer <button>` for a cursor)
-    LongPressAction(key|mouse)      -> long 0.45 <button> <key ...|mouse ...>
+    LongPressAction(key|mouse)      -> long [<layer>] 0.45 <button> <key ...|mouse ...>
     TurnAround                      -> turn180 <button>
 
 What has no benilla form is written out as a `#`-commented line naming what was dropped, so the
@@ -216,7 +216,10 @@ def convert(config: dict) -> tuple[list[str], str]:
                 if long_text is None:
                     dropped.append(f"# {where}: long-press action has no pad form")
                 else:
-                    rows.append(f"long 0.45 {button} {long_text}")
+                    # `long [<layer>] <secs> <button> <target>`: the layer leads, as `bind` does,
+                    # so a hold inside a layer is that layer's and base keeps its own.
+                    head = "long" if is_common else f"long {name}"
+                    rows.append(f"{head} 0.45 {button} {long_text}")
             if kind in ("keyboard", "numpadKey"):
                 names = chord(action, sub)
                 if names is None:

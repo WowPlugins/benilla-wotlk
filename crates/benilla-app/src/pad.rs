@@ -57,6 +57,10 @@
 //! pointer rightthumb            toggle the pad's own pointer: the right stick aims it, south
 //!                               clicks left and east right
 //! radial start                  the button that opens the ring
+//! turn180 start                 the button that half-turns the character
+//! long 0.45 south 9             hold `south` that long to run `9` instead of its own binding
+//! long lt 0.45 south ctrl       the same hold only in the `lt` layer, so a layer's own hold
+//!                               takes over its short press (a layer naming none keeps base's)
 //! ```
 //!
 //! # The pointer
@@ -174,9 +178,14 @@ pub(crate) struct PadRow {
     target: Target,
 }
 
-/// One `long` row: holding `button` past `secs` runs `target` instead of the button's own binding.
+/// One `long` row: holding `button` past `secs` in `layer` runs `target` instead of the button's
+/// own binding. A button may hold in more than one layer, as a `bind`/`key` row can: the press
+/// resolves its hold in the layer it was pressed in, and a layer that names no hold falls back to
+/// base.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LongRow {
+    /// The layer the hold resolves in; [`BASE_LAYER`] when the row names none.
+    layer: String,
     button: GamepadButton,
     /// The hold that turns the press into the long one, in seconds.
     secs: f32,
@@ -200,8 +209,9 @@ pub(crate) struct PadProfile {
     pub(crate) pointer_button: Option<GamepadButton>,
     /// The button that turns the character around, if the player gives one.
     pub(crate) turn180_button: Option<GamepadButton>,
-    /// The buttons whose hold means something else, by button.
-    pub(crate) longs: Vec<LongRow>,    /// How many times the file has been read: `profileRevision()` in `Benilla.gp` compares it to
+    /// The buttons whose hold means something else, by layer and button.
+    pub(crate) longs: Vec<LongRow>,
+    /// How many times the file has been read: `profileRevision()` in `Benilla.gp` compares it to
     /// notice an edit landed.
     pub(crate) revision: u64,
 }
@@ -337,10 +347,16 @@ impl PadProfile {
                     self.turn180_button = Some(button);
                 }
             }
-            // `long <secs> <button> <COMMAND|key <chord>|mouse <left|right|middle>>`: the hold that
-            // means something else, taken on a shorter press by the button's own binding.
+            // `long [<layer>] <secs> <button> <COMMAND|key <chord>|mouse <left|right|middle>>`: the
+            // hold that means something else, taken on a shorter press by the button's own binding.
+            // The layer leads, as it does on `bind`, `key` and `mouse`; left out, the row is base's.
             "long" => {
-                let parts: Vec<&str> = rest.split_whitespace().collect();
+                let mut parts: Vec<&str> = rest.split_whitespace().collect();
+                // A leading token that is not a number names the layer; the hold is always one.
+                let layer = match parts.first().map(|token| token.parse::<f32>().is_err()) {
+                    Some(true) => parts.remove(0).to_string(),
+                    _ => BASE_LAYER.to_string(),
+                };
                 let [secs, button, tail @ ..] = parts.as_slice() else {
                     return;
                 };
@@ -350,8 +366,10 @@ impl PadProfile {
                 let Some(target) = long_target(tail) else {
                     return;
                 };
-                self.longs.retain(|row| row.button != button);
+                self.longs
+                    .retain(|row| !(row.layer.eq_ignore_ascii_case(&layer) && row.button == button));
                 self.longs.push(LongRow {
+                    layer,
                     button,
                     secs: secs.clamp(0.1, 5.0),
                     target,
@@ -395,9 +413,15 @@ impl PadProfile {
         out
     }
 
-    /// The long press `button` answers, if any: base layer only, as the file's `long` rows are.
-    fn long_press(&self, button: GamepadButton) -> Option<&LongRow> {
-        self.longs.iter().find(|row| row.button == button)
+    /// The long press `button` answers in `layers` (highest priority first, [`BASE_LAYER`] last):
+    /// the layer stack's first row for it, so a hold a layer names is that layer's, and one it
+    /// does not falls back to base's.
+    fn long_press(&self, layers: &[String], button: GamepadButton) -> Option<&LongRow> {
+        layers.iter().find_map(|l| {
+            self.longs
+                .iter()
+                .find(|row| row.layer.eq_ignore_ascii_case(l) && row.button == button)
+        })
     }
 
     /// Replace a base-layer button's command for the rest of the session
@@ -428,8 +452,8 @@ impl PadProfile {
              # `switch <button> <layer> [<chord>]` holds a layer while the button is down;\n\
              # `radial <button>` opens the ring and `pointer <button>` the pad's pointer;\n\
              # `turn180 <button>` half-turns the character, and\n\
-             # `long <secs> <button> <COMMAND|key <chord>|mouse <left|right|middle>>` runs\n\
-             # another target when the button is held that long.\n",
+             # `long [<layer>] <secs> <button> <COMMAND|key <chord>|mouse <left|right|middle>>`\n\
+             # runs another target when the button is held that long in that layer.\n",
         );
         out.push_str(&format!("stick {:.2}\n", self.stick_dead_zone));
         out.push_str(&format!("turn {:.2}\n", self.turn_dead_zone));
@@ -497,7 +521,13 @@ impl PadProfile {
                 Target::Mouse(button) => format!("mouse {}", mouse_name(*button)),
                 Target::Held { .. } => continue,
             };
-            out.push_str(&format!("long {:.2} {button} {target}\n", long.secs));
+            // The layer leads when it is not base's, the head the parser reads back.
+            let head = if long.layer.eq_ignore_ascii_case(BASE_LAYER) {
+                format!("long {:.2}", long.secs)
+            } else {
+                format!("long {} {:.2}", long.layer, long.secs)
+            };
+            out.push_str(&format!("{head} {button} {target}\n"));
         }
         out
     }
@@ -1031,8 +1061,9 @@ impl PadMapper {
             // the frame it was pressed, as the reference's mouse button click is.
             let target = target.clone();
             // A `long` row holds the button's own binding until the hold is decided: the release
-            // runs it, unless the threshold fires the long target first.
-            if let Some(long) = profile.long_press(*button) {
+            // runs it, unless the threshold fires the long target first. The hold resolves in the
+            // layers the press resolves in, so a layer's own long press takes over its short one.
+            if let Some(long) = profile.long_press(&layers, *button) {
                 self.pending.push(PendingLong {
                     button: *button,
                     held: 0.0,
@@ -1989,6 +2020,89 @@ mod tests {
         assert!(
             poll(&mut mapper, &profile, &released).taps.is_empty(),
             "the release after a long press is silent"
+        );
+    }
+
+    /// A `long` row names the layer it holds in: the same button may hold differently per layer,
+    /// and a layer that names none keeps the base hold. One row per (layer, button).
+    #[test]
+    fn a_long_row_names_the_layer_it_holds_in() {
+        let mut profile = PadProfile::default();
+        profile.apply_line("long 0.1 south TOGGLEAUTORUN");
+        profile.apply_line("long lt 0.1 south key ctrl");
+        assert_eq!(profile.longs.len(), 2, "the same button holds in two layers");
+
+        fn held(profile: &PadProfile, layers: &[String]) -> Option<Target> {
+            profile
+                .long_press(layers, GamepadButton::South)
+                .map(|row| row.target.clone())
+        }
+        let with = |layer: &str| vec![layer.to_string(), BASE_LAYER.to_string()];
+        assert_eq!(held(&profile, &base()), Some(cmd("TOGGLEAUTORUN")));
+        assert_eq!(
+            held(&profile, &with("lt")),
+            Some(Target::Keys(vec![KeyCode::ControlLeft])),
+            "the press resolves in lt, so its hold is lt's"
+        );
+        assert_eq!(
+            held(&profile, &with("rt")),
+            Some(cmd("TOGGLEAUTORUN")),
+            "a layer naming no hold keeps base's"
+        );
+
+        // A later row for the same slot wins, and the other layer's stays as it was.
+        profile.apply_line("long lt 0.2 south key shift");
+        assert_eq!(profile.longs.len(), 2, "one row per (layer, button)");
+        assert_eq!(
+            held(&profile, &with("lt")),
+            Some(Target::Keys(vec![KeyCode::ShiftLeft]))
+        );
+        let text = profile.to_text();
+        assert!(
+            text.contains("long 0.10 south TOGGLEAUTORUN"),
+            "base's head carries no layer: {text}"
+        );
+        assert!(
+            text.contains("long lt 0.20 south key shift"),
+            "a layer's head leads with it: {text}"
+        );
+        // The written file reads back as the row it came from.
+        let mut back = PadProfile::default();
+        for line in text.lines() {
+            back.apply_line(line);
+        }
+        assert_eq!(back.longs, profile.longs);
+    }
+
+    /// A hold resolves in the layers its press did: holding `lt` makes `south`'s hold the layer's
+    /// target, not base's.
+    #[test]
+    fn a_layer_long_press_takes_over_its_hold() {
+        let mut profile = PadProfile::default();
+        profile.apply_line("long 0.1 south TOGGLEAUTORUN");
+        profile.apply_line("long lt 0.1 south key ctrl");
+        let mut mapper = PadMapper::default();
+        let pressed = PadSample {
+            lt: 1.0,
+            pressed: vec![GamepadButton::South],
+            ..sample()
+        };
+        assert!(
+            poll(&mut mapper, &profile, &pressed).taps.is_empty(),
+            "a press waits for the hold's decision"
+        );
+        let held = PadSample {
+            lt: 1.0,
+            ..sample()
+        };
+        let mut fired = Vec::new();
+        for _ in 0..10 {
+            fired.extend(poll(&mut mapper, &profile, &held).taps);
+        }
+        assert_eq!(
+            fired,
+            vec![Target::Keys(vec![KeyCode::ControlLeft])],
+            "past the threshold the lt layer's hold fires, not base's"
         );
     }
 
