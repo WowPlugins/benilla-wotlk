@@ -459,6 +459,53 @@ fn apply_call_in_call(lua: &mlua::Lua, call: ScriptCall) -> bool {
         })
         .is_some();
     }
+    // `Benilla.gp.consume(name, on)`: the add-on owns the button while `on`, so the pad runs none
+    // of its bindings; the button's own events still fire.
+    if let ScriptCall::PadConsume(name, on) = &call {
+        return with_world(|world| {
+            let Some(button) = crate::pad::pad_button(name) else {
+                return false;
+            };
+            if let Some(mut consumed) = world.get_resource_mut::<crate::pad::PadConsumed>() {
+                consumed.set(button, *on);
+                true
+            } else {
+                false
+            }
+        })
+        .is_some();
+    }
+    // `Benilla.gp.press(name)`: one tap of that button's binding, queued for the next poll.
+    if let ScriptCall::PadPress(name) = &call {
+        return with_world(|world| {
+            let Some(button) = crate::pad::pad_button(name) else {
+                return false;
+            };
+            if let Some(mut presses) = world.get_resource_mut::<crate::pad::PadPresses>() {
+                presses.0.push(button);
+                true
+            } else {
+                false
+            }
+        })
+        .is_some();
+    }
+    // `Benilla.gp.setBinding(name, command)`: the button's base-layer command for the rest of the
+    // session; `nil` unbinds it.
+    if let ScriptCall::PadSetBinding(name, command) = &call {
+        return with_world(|world| {
+            let Some(button) = crate::pad::pad_button(name) else {
+                return false;
+            };
+            if let Some(mut profile) = world.get_resource_mut::<crate::pad::PadProfile>() {
+                profile.set_binding(button, command.as_deref());
+                true
+            } else {
+                false
+            }
+        })
+        .is_some();
+    }
     // A UI sound and a music verb play inside the call (`0x9858da`, `0x98591b`, `0x9859ef`, `0x98598f`, `0x985a10`).
     if let ScriptCall::Sound(sound) = call {
         return with_world(|world| crate::sound::ui::play_request(world, sound)).is_some();
@@ -1214,6 +1261,9 @@ fn apply_one(
             | ScriptCall::MoverResync
             | ScriptCall::Mouselook(_)
             | ScriptCall::PadPointer(_)
+            | ScriptCall::PadConsume(..)
+            | ScriptCall::PadPress(_)
+            | ScriptCall::PadSetBinding(..)
             | ScriptCall::Loot(_)
             | ScriptCall::Bag(_)
             | ScriptCall::Party(_)

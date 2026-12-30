@@ -14,11 +14,13 @@ translation is nearly one to one:
     SwitchLayer(layer)              -> switch <button> <layer>
     SwitchLayerAndKey(layer, key)   -> switch <button> <layer> <key>
     LookAround / MouseMove          -> (the stick's own role; `pointer <button>` for a cursor)
+    LongPressAction(key|mouse)      -> long 0.45 <button> <key ...|mouse ...>
+    TurnAround                      -> turn180 <button>
 
 What has no benilla form is written out as a `#`-commented line naming what was dropped, so the
 conversion is a starting profile to finish by hand, never a silent loss: mouse toggles and locks,
-turn-180, scroll, the overlay/keyboard toggles, long-press actions, sub-command blocks that
-switch layers, and the two-key combo switches.
+scroll, the overlay/keyboard toggles, sub-command blocks that switch layers, and the two-key combo
+switches.
 
     scripts/steamlike-import.py steamlike_config.json            # to the terminal
     scripts/steamlike-import.py steamlike_config.json -o pad.txt # to a file
@@ -156,6 +158,22 @@ def slot(layer: str, button: str) -> str:
     return button if layer == "base" else f"{layer} {button}"
 
 
+def long_target(action: dict, sub: list[int]) -> str | None:
+    """A long-press action as the tail of a `long` row: a key chord, a mouse click, or a command.
+
+    What has no row form (a layer switch, a stick action) answers `None`, and the caller writes
+    the line as dropped.
+    """
+    kind = action.get("type")
+    if kind in ("keyboard", "numpadKey"):
+        names = chord(action, sub)
+        return None if names is None else "key " + "-".join(names)
+    if kind == "mouse":
+        button = MOUSE.get(action.get("button", ""))
+        return None if button is None else f"mouse {button}"
+    return None
+
+
 def layer_name(name: str, is_common: bool) -> str:
     """A steamlike layer's name as a pad.txt one: `Common` is the base layer, and spaces (a name
     the file could not read back) become underscores."""
@@ -194,7 +212,11 @@ def convert(config: dict) -> tuple[list[str], str]:
             kind = action.get("type")
             where = f"{name}:{button_name}"
             if mapping.get("longPressAction"):
-                dropped.append(f"# {where}: long-press action has no pad form")
+                long_text = long_target(action=mapping["longPressAction"], sub=sub)
+                if long_text is None:
+                    dropped.append(f"# {where}: long-press action has no pad form")
+                else:
+                    rows.append(f"long 0.45 {button} {long_text}")
             if kind in ("keyboard", "numpadKey"):
                 names = chord(action, sub)
                 if names is None:
@@ -228,6 +250,9 @@ def convert(config: dict) -> tuple[list[str], str]:
                 # The sticks' own roles: the left one walks, the right one is the camera, and the
                 # pointer is the `pointer` row above.
                 dropped.append(f"# {where}: {kind} — the sticks' own role here")
+            elif kind in ("turn180", "turnAround"):
+                rows.append(f"turn180 {button}")
+                used.add(button)
             else:
                 dropped.append(f"# {where}: {kind} has no pad form")
         if rows:

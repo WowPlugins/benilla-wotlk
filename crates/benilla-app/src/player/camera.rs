@@ -169,7 +169,7 @@ impl Default for LookConfig {
 
 impl LookConfig {
     /// Radians of yaw per raw mouse unit, read by both the rotation and the click travel budget.
-    pub(super) fn yaw_rate(self) -> f32 {
+    pub(crate) fn yaw_rate(self) -> f32 {
         self.yaw_speed * LOOK_YAW_PER_SPEED * self.sensitivity
     }
 

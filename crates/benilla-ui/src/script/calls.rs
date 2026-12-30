@@ -368,6 +368,14 @@ pub enum ScriptCall {
     /// `Benilla.gp.pointer(on)`: the pad's pointer raised or lowered by the host inside the call —
     /// a ring an add-on draws itself asks for the hand its stick steers, with no button of its own.
     PadPointer(bool),
+    /// `Benilla.gp.consume(name[, on])`: the button belongs to the add-on while `on`, so the pad
+    /// runs none of its bindings; the `GAMEPAD_BUTTON_*` events still fire.
+    PadConsume(String, bool),
+    /// `Benilla.gp.press(name)`: one tap of that button's binding, as if the player pressed it.
+    PadPress(String),
+    /// `Benilla.gp.setBinding(name, command)`: the button's base-layer command for the rest of the
+    /// session; `nil` unbinds it.
+    PadSetBinding(String, Option<String>),
     /// A loot verb, run by the host inside the call.
     Loot(LootVerb),
     /// A bag verb's send, run by the host inside the call at the verb's step.

@@ -94,7 +94,7 @@ const RADIAL_TAP_SECS: f32 = 0.25;
 
 /// The ring's entries, clockwise from the top: every window a desktop player reaches by key, by
 /// its label and its `Bindings.xml` command.
-const RADIAL_ITEMS: &[(&str, &str)] = &[
+pub(crate) const RADIAL_ITEMS: &[(&str, &str)] = &[
     ("Character", "TOGGLECHARACTER0"),
     ("Bags", "OPENALLBAGS"),
     ("Spellbook", "TOGGLESPELLBOOK"),
@@ -116,6 +116,8 @@ impl Plugin for PadPlugin {
         app.init_resource::<PadProfile>()
             .init_resource::<PadMapper>()
             .init_resource::<PadPointer>()
+            .init_resource::<PadConsumed>()
+            .init_resource::<PadPresses>()
             .init_resource::<PadUi>()
             .add_systems(
                 Startup,
@@ -172,6 +174,15 @@ pub(crate) struct PadRow {
     target: Target,
 }
 
+/// One `long` row: holding `button` past `secs` runs `target` instead of the button's own binding.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LongRow {
+    button: GamepadButton,
+    /// The hold that turns the press into the long one, in seconds.
+    secs: f32,
+    target: Target,
+}
+
 /// The pad's mapping: both sticks' dead zones, the layer threshold, and what each button does.
 #[derive(Resource, Debug, Clone)]
 pub(crate) struct PadProfile {
@@ -187,7 +198,10 @@ pub(crate) struct PadProfile {
     pub(crate) radial_button: Option<GamepadButton>,
     /// The button that toggles the pad's own pointer, if the player gives one.
     pub(crate) pointer_button: Option<GamepadButton>,
-    /// How many times the file has been read: `profileRevision()` in `Benilla.gp` compares it to
+    /// The button that turns the character around, if the player gives one.
+    pub(crate) turn180_button: Option<GamepadButton>,
+    /// The buttons whose hold means something else, by button.
+    pub(crate) longs: Vec<LongRow>,    /// How many times the file has been read: `profileRevision()` in `Benilla.gp` compares it to
     /// notice an edit landed.
     pub(crate) revision: u64,
 }
@@ -220,6 +234,8 @@ impl Default for PadProfile {
             // The pointer is the right stick's click: pressing the stick a player is turning with
             // is a small cost, and a cursor no button raises is a feature nobody finds.
             pointer_button: Some(GamepadButton::RightThumb),
+            turn180_button: None,
+            longs: Vec::new(),
             // No file read yet; [`load_profile`] counts the first.
             revision: 0,
         }
@@ -316,6 +332,31 @@ impl PadProfile {
                     self.pointer_button = Some(button);
                 }
             }
+            "turn180" => {
+                if let Some(button) = pad_button(rest.trim()) {
+                    self.turn180_button = Some(button);
+                }
+            }
+            // `long <secs> <button> <COMMAND|key <chord>|mouse <left|right|middle>>`: the hold that
+            // means something else, taken on a shorter press by the button's own binding.
+            "long" => {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                let [secs, button, tail @ ..] = parts.as_slice() else {
+                    return;
+                };
+                let (Ok(secs), Some(button)) = (secs.parse::<f32>(), pad_button(button)) else {
+                    return;
+                };
+                let Some(target) = long_target(tail) else {
+                    return;
+                };
+                self.longs.retain(|row| row.button != button);
+                self.longs.push(LongRow {
+                    button,
+                    secs: secs.clamp(0.1, 5.0),
+                    target,
+                });
+            }
             _ => {}
         }
     }
@@ -354,6 +395,26 @@ impl PadProfile {
         out
     }
 
+    /// The long press `button` answers, if any: base layer only, as the file's `long` rows are.
+    fn long_press(&self, button: GamepadButton) -> Option<&LongRow> {
+        self.longs.iter().find(|row| row.button == button)
+    }
+
+    /// Replace a base-layer button's command for the rest of the session
+    /// (`Benilla.gp.setBinding`); `None` unbinds it. The file is left as it was — the edit is a
+    /// runtime one, and a reload brings the file's row back.
+    pub(crate) fn set_binding(&mut self, button: GamepadButton, command: Option<&str>) {
+        self.rows
+            .retain(|row| !(row.layer == BASE_LAYER && row.button == button));
+        if let Some(command) = command {
+            self.rows.push(PadRow {
+                layer: BASE_LAYER.to_string(),
+                button,
+                target: Target::Command(command.to_string()),
+            });
+        }
+    }
+
     /// The profile as the file's lines, the shape [`Self::apply_line`] reads back: the header a
     /// player needs to edit it, then the numbers, the ring's and the pointer's buttons, and every
     /// row by layer.
@@ -365,7 +426,10 @@ impl PadProfile {
              # `key [<layer>] <button> <key|ctrl-3>` a keyboard key or chord, and\n\
              # `mouse [<layer>] <button> <left|right|middle>` a click at the pointer.\n\
              # `switch <button> <layer> [<chord>]` holds a layer while the button is down;\n\
-             # `radial <button>` opens the ring and `pointer <button>` the pad's pointer.\n",
+             # `radial <button>` opens the ring and `pointer <button>` the pad's pointer;\n\
+             # `turn180 <button>` half-turns the character, and\n\
+             # `long <secs> <button> <COMMAND|key <chord>|mouse <left|right|middle>>` runs\n\
+             # another target when the button is held that long.\n",
         );
         out.push_str(&format!("stick {:.2}\n", self.stick_dead_zone));
         out.push_str(&format!("turn {:.2}\n", self.turn_dead_zone));
@@ -378,6 +442,9 @@ impl PadProfile {
         match self.pointer_button.and_then(button_name) {
             Some(name) => out.push_str(&format!("pointer {name}\n")),
             None => out.push_str("# pointer rightthumb\n"),
+        }
+        if let Some(name) = self.turn180_button.and_then(button_name) {
+            out.push_str(&format!("turn180 {name}\n"));
         }
         for layer in self.layer_names() {
             let mut seated = false;
@@ -419,6 +486,18 @@ impl PadProfile {
                     }
                 }
             }
+        }
+        for long in &self.longs {
+            let Some(button) = button_name(long.button) else {
+                continue;
+            };
+            let target = match &long.target {
+                Target::Command(command) => command.clone(),
+                Target::Keys(keys) => format!("key {}", chord_text(keys)),
+                Target::Mouse(button) => format!("mouse {}", mouse_name(*button)),
+                Target::Held { .. } => continue,
+            };
+            out.push_str(&format!("long {:.2} {button} {target}\n", long.secs));
         }
         out
     }
@@ -490,9 +569,21 @@ fn mouse_target(name: &str) -> Option<Target> {
     Some(Target::Mouse(button))
 }
 
+/// The target a `long` row's tail names, in the spellings `key` and `mouse` take.
+fn long_target(tail: &[&str]) -> Option<Target> {
+    match tail {
+        ["key", rest @ ..] => {
+            let keys = parse_chord(&rest.join("-"))?;
+            (!keys.is_empty()).then_some(Target::Keys(keys))
+        }
+        ["mouse", rest @ ..] => mouse_target(&rest.join(" ")),
+        [command, ..] => Some(Target::Command(command.to_ascii_uppercase())),
+        [] => None,
+    }
+}
+
 /// A mouse button as the file spells it.
-fn mouse_name(button: MouseButton) -> &'static str {
-    match button {
+fn mouse_name(button: MouseButton) -> &'static str {    match button {
         MouseButton::Left => "left",
         MouseButton::Right => "right",
         MouseButton::Middle => "middle",
@@ -647,7 +738,7 @@ const BUTTON_NAMES: &[(GamepadButton, &str)] = &[
 ];
 
 /// A button's name in the profile file.
-fn pad_button(name: &str) -> Option<GamepadButton> {
+pub(crate) fn pad_button(name: &str) -> Option<GamepadButton> {
     let name = name.to_ascii_lowercase();
     BUTTON_NAMES
         .iter()
@@ -769,6 +860,22 @@ struct Radial {
     moved: bool,
 }
 
+/// A press waiting to see whether it becomes a long press: the button's own target runs on the
+/// release only if the hold threshold is not reached first.
+#[derive(Clone, Debug)]
+struct PendingLong {
+    button: GamepadButton,
+    /// How long it has been down, seconds.
+    held: f32,
+    /// The hold that makes it the long press.
+    secs: f32,
+    /// What a shorter press runs, on the release.
+    normal: Target,
+    /// What a longer one ran already, at the threshold.
+    long: Target,
+    fired: bool,
+}
+
 /// The per-frame mapper: one pad, from the frame a backend reports to the commands it asks for,
 /// with the press-time layer resolution and the ring's state carried between frames.
 #[derive(Resource, Default)]
@@ -780,6 +887,11 @@ pub(crate) struct PadMapper {
     /// a chord's keys go down in that order and come up in the reverse.
     keys: Vec<KeyCode>,
     radial: Option<Radial>,
+    /// The buttons an add-on owns this frame (`Benilla.gp.consume`): their presses resolve to
+    /// nothing, and a hold already running is let go as the add-on takes them.
+    consumed: std::collections::HashSet<GamepadButton>,
+    /// The presses still deciding whether they are long ones.
+    pending: Vec<PendingLong>,
 }
 
 impl PadMapper {
@@ -788,6 +900,7 @@ impl PadMapper {
     fn let_go(&mut self) {
         self.latched.clear();
         self.radial = None;
+        self.pending.clear();
     }
 
     /// The layers a press resolves in this frame, highest priority first: the held `switch` rows,
@@ -814,8 +927,9 @@ impl PadMapper {
         profile.layers(&held, trigger)
     }
 
-    /// The ring's highlight while it is up, for `Benilla.gp`'s `radial()`.
-    fn radial_state(&self) -> Option<Option<usize>> {
+    /// The ring's highlight while it is up, for `Benilla.gp`'s `radial()` and the wheel's paint
+    /// ([`crate::ui_radial`]).
+    pub(crate) fn radial_state(&self) -> Option<Option<usize>> {
         self.radial.as_ref().map(|r| r.selected)
     }
 
@@ -842,9 +956,34 @@ impl PadMapper {
 
         // The buttons: resolve at the press, and hold what the press resolved to until the button
         // comes up, so a trigger let go first still releases the layer's binding.
+        for button in &self.consumed {
+            self.latched.retain(|(b, _)| b != button);
+        }
+        // An add-on taking a button also takes the press still deciding whether it is a long one.
+        let consumed = &self.consumed;
+        self.pending.retain(|p| !consumed.contains(&p.button));
         for button in &sample.released {
             self.latched.retain(|(b, _)| b != button);
         }
+        // The long presses: a hold that reaches its threshold fires its own target once, and a
+        // release before it runs the button's own binding instead.
+        for p in &mut self.pending {
+            p.held += dt;
+            if !p.fired && p.held >= p.secs {
+                out.taps.push(p.long.clone());
+                p.fired = true;
+            }
+        }
+        self.pending.retain(|p| {
+            if sample.released.contains(&p.button) {
+                if !p.fired {
+                    out.taps.push(p.normal.clone());
+                }
+                false
+            } else {
+                true
+            }
+        });
         let trigger = match (
             sample.lt >= profile.trigger_dead_zone,
             sample.rt >= profile.trigger_dead_zone,
@@ -855,6 +994,11 @@ impl PadMapper {
             (false, false) => None,
         };
         for button in &sample.pressed {
+            // The add-on owns this button: its press is the add-on's to read from the events, and
+            // the pad runs none of its bindings.
+            if self.consumed.contains(button) {
+                continue;
+            }
             if profile.radial_button == Some(*button) {
                 self.radial = Some(Radial {
                     button: Some(*button),
@@ -865,6 +1009,7 @@ impl PadMapper {
                 // The press that opens the ring is the ring's, not a binding's, and a hold that was
                 // running is let go as the ring takes the pad.
                 self.latched.clear();
+                self.pending.clear();
                 return out;
             }
             // The layer stack is read fresh per press, so a switch pressed earlier in this frame
@@ -885,6 +1030,19 @@ impl PadMapper {
             // by the latch like any other target. A mouse row is a click, though — down and up in
             // the frame it was pressed, as the reference's mouse button click is.
             let target = target.clone();
+            // A `long` row holds the button's own binding until the hold is decided: the release
+            // runs it, unless the threshold fires the long target first.
+            if let Some(long) = profile.long_press(*button) {
+                self.pending.push(PendingLong {
+                    button: *button,
+                    held: 0.0,
+                    secs: long.secs,
+                    normal: target,
+                    long: long.target.clone(),
+                    fired: false,
+                });
+                continue;
+            }
             match target {
                 Target::Mouse(_) => out.taps.push(target),
                 _ if sample.released.contains(button) => match target {
@@ -1000,6 +1158,35 @@ const AXIS_EVENT_DELTA: f32 = 0.05;
 /// One frame's snapshot and the edges it moved past, waiting for [`publish_pad_ui`].
 type PadOutgoing = (GamepadView, Vec<(&'static str, Vec<ScriptValue>)>);
 
+/// The buttons an add-on owns (`Benilla.gp.consume`): the pad runs none of their bindings while
+/// they are here, and their `GAMEPAD_BUTTON_*` events still fire, so the add-on can act on them.
+#[derive(Resource, Default)]
+pub(crate) struct PadConsumed(std::collections::HashSet<GamepadButton>);
+
+impl PadConsumed {
+    /// Give the button to the add-on (`true`) or back to the pad (`false`).
+    pub(crate) fn set(&mut self, button: GamepadButton, on: bool) {
+        if on {
+            self.0.insert(button);
+        } else {
+            self.0.remove(&button);
+        }
+    }
+}
+
+/// The taps `Benilla.gp.press` queued: the next poll replays each as a press edge, so a synthetic
+/// press resolves through the same layer stack and bindings a player's does.
+#[derive(Resource, Default)]
+pub(crate) struct PadPresses(pub(crate) Vec<GamepadButton>);
+
+/// The pad's write-side resources, one `SystemParam`: the poll already sits at bevy's sixteen-arg
+/// limit, and these two travel together.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct PadWrites<'w> {
+    consumed: Res<'w, PadConsumed>,
+    presses: ResMut<'w, PadPresses>,
+}
+
 /// The pad as `Benilla.gp` sees it: the last snapshot pushed to the VM, the buttons down and the
 /// desktop pad's name, so the host raises one `GAMEPAD_*` event per edge rather than per frame.
 #[derive(Resource, Default)]
@@ -1013,6 +1200,9 @@ pub(crate) struct PadUi {
     profile: Option<Option<String>>,
     /// This frame's snapshot and edges, pushed by [`publish_pad_ui`] once the poll is done.
     outgoing: Option<PadOutgoing>,
+    /// A turn-around was asked for this frame (`turn180 <button>`): [`publish_pad`] spends it as
+    /// one 180° step on the camera's yaw, where the speed law is known.
+    turn: bool,
 }
 
 /// What a row's target is called in `bindings()`: the command's own name, its chord, or the
@@ -1227,6 +1417,7 @@ fn poll_pad(
     mut vm: ResMut<crate::touch::vmouse::VirtualMouse>,
     mut keys: ResMut<ButtonInput<KeyCode>>,
     mut key_events: MessageWriter<KeyboardInput>,
+    mut writes: PadWrites,
 ) {
     // The desktop pad names itself once, at its connection; the phone's bridge has no name.
     for event in connections.read() {
@@ -1244,10 +1435,22 @@ fn poll_pad(
     } else {
         desktop_sample(axis.as_deref(), buttons.as_deref())
     };
-    let Some(sample) = sample else {
+    let Some(mut sample) = sample else {
         ui.outgoing = Some(snapshot_pad(&profile, &mapper, None, &mut ui));
         return;
     };
+    // The add-on's buttons, and the taps it asked for: `Benilla.gp.press` replays through the same
+    // press path a player's edge takes, layers and all.
+    mapper.consumed = writes.consumed.0.clone();
+    sample.pressed.append(&mut writes.presses.0);
+    // The turn-around is spent where the camera's speed law lives, not here: one 180° step is
+    // `π / yaw_rate` of the look channel's pixels, and that rate is the cvars' to set.
+    if profile
+        .turn180_button
+        .is_some_and(|button| sample.pressed.contains(&button))
+    {
+        ui.turn = true;
+    }
     let win = windows
         .single()
         .map(|w| Vec2::new(w.width(), w.height()))
@@ -1349,6 +1552,13 @@ fn poll_pad(
 /// [`crate::synth::apply`], which already lends the `World` this frame — so the pad adds no holder
 /// and no order of its own. A host with no VM lends nothing and drops the snapshot.
 pub(crate) fn publish_pad(world: &mut World) {
+    if world
+        .get_resource_mut::<PadUi>()
+        .map(|mut ui| std::mem::take(&mut ui.turn))
+        .unwrap_or(false)
+    {
+        turn_around(world);
+    }
     let Some((view, edges)) = world
         .get_resource_mut::<PadUi>()
         .and_then(|mut ui| ui.outgoing.take())
@@ -1361,6 +1571,25 @@ pub(crate) fn publish_pad(world: &mut World) {
         }
         script.set_gamepad(view);
     });
+}
+
+/// One 180° step on the look channel: `π / yaw_rate` logical pixels, the unit
+/// [`crate::touch::TouchLook`] and the camera's speed law share, so the turn lands exactly half a
+/// circle whatever `cameraYawMoveSpeed` and the sensitivity are set to.
+fn turn_around(world: &mut World) {
+    let Some(rate) = world
+        .get_resource::<crate::player::camera::LookConfig>()
+        .map(|config| config.yaw_rate())
+        .filter(|rate| *rate > 0.0)
+    else {
+        return;
+    };
+    if let Some(mut look) = world.get_resource_mut::<crate::touch::TouchLook>() {
+        // `turn_by_move` turns `-delta.x * yaw_rate`, so a left half-turn is `-π / rate`.
+        look.delta.x -= std::f32::consts::PI / rate;
+        look.active = true;
+        look.finger_count = look.finger_count.max(1);
+    }
 }
 
 /// One keyboard key's edge, as the OS would send it: the [`KeyboardInput`] message the binding
@@ -1678,6 +1907,115 @@ mod tests {
         pointer.lower(&mut vm);
         assert!(!pointer.engaged);
         assert!(!pointer.step(&profile, &sample, 0.016, win, &mut vm));
+    }
+
+    /// A consumed button (`Benilla.gp.consume`) resolves to nothing, and a hold already running
+    /// under it is let go.
+    #[test]
+    fn a_consumed_button_resolves_to_nothing() {
+        let profile = PadProfile::default();
+        let mut mapper = PadMapper::default();
+        let pressed = PadSample {
+            pressed: vec![GamepadButton::South],
+            ..sample()
+        };
+        assert_eq!(poll(&mut mapper, &profile, &pressed).held, vec![cmd("JUMP")]);
+        mapper.consumed.insert(GamepadButton::South);
+        let frame = poll(&mut mapper, &profile, &pressed);
+        assert!(frame.held.is_empty(), "the add-on's button runs no binding");
+        assert!(frame.taps.is_empty());
+    }
+
+    /// `Benilla.gp.setBinding` replaces a base-layer command, and `None` unbinds the button.
+    #[test]
+    fn a_rebound_button_runs_the_new_command() {
+        let mut profile = PadProfile::default();
+        profile.set_binding(GamepadButton::South, Some("TOGGLESHEATH"));
+        let mut mapper = PadMapper::default();
+        let pressed = PadSample {
+            pressed: vec![GamepadButton::South],
+            ..sample()
+        };
+        assert_eq!(
+            poll(&mut mapper, &profile, &pressed).held,
+            vec![cmd("TOGGLESHEATH")]
+        );
+        poll(
+            &mut mapper,
+            &profile,
+            &PadSample {
+                released: vec![GamepadButton::South],
+                ..sample()
+            },
+        );
+        profile.set_binding(GamepadButton::South, None);
+        let frame = poll(&mut mapper, &profile, &pressed);
+        assert!(frame.held.is_empty(), "an unbound button asks for nothing");
+    }
+
+    /// A `long` row holds the press: the release runs the button's own binding, and the long
+    /// target fires only if the hold reaches the threshold.
+    #[test]
+    fn a_long_row_turns_a_hold_into_its_own_target() {
+        let mut profile = PadProfile::default();
+        profile.apply_line("long 0.1 south TOGGLEAUTORUN");
+        let mut mapper = PadMapper::default();
+        let pressed = PadSample {
+            pressed: vec![GamepadButton::South],
+            ..sample()
+        };
+        assert!(
+            poll(&mut mapper, &profile, &pressed).taps.is_empty(),
+            "a press waits for the hold's decision"
+        );
+        let released = PadSample {
+            released: vec![GamepadButton::South],
+            ..sample()
+        };
+        assert_eq!(
+            poll(&mut mapper, &profile, &released).taps,
+            vec![cmd("JUMP")],
+            "a short press runs the button's own binding"
+        );
+
+        // The same press held past the threshold: the long target fires once, and the release
+        // does not run the short one too.
+        poll(&mut mapper, &profile, &pressed);
+        let mut fired = Vec::new();
+        for _ in 0..10 {
+            fired.extend(poll(&mut mapper, &profile, &sample()).taps);
+        }
+        assert_eq!(fired, vec![cmd("TOGGLEAUTORUN")]);
+        assert!(
+            poll(&mut mapper, &profile, &released).taps.is_empty(),
+            "the release after a long press is silent"
+        );
+    }
+
+    /// `turn180 <button>` names the button, and the profile writes it back.
+    #[test]
+    fn a_turn180_row_names_the_button() {
+        let mut profile = PadProfile::default();
+        profile.apply_line("turn180 dpadleft");
+        assert_eq!(profile.turn180_button, Some(GamepadButton::DPadLeft));
+        assert!(profile.to_text().contains("turn180 dpadleft"));
+    }
+
+    /// A turn-around is exactly half a circle on the look channel, whatever the speed cvars say:
+    /// the step is `π / yaw_rate` of the pixels the camera integrates.
+    #[test]
+    fn a_turn_around_is_half_a_circle_on_the_look_channel() {
+        let mut world = World::new();
+        world.init_resource::<crate::player::camera::LookConfig>();
+        world.init_resource::<crate::touch::TouchLook>();
+        let rate = world
+            .resource::<crate::player::camera::LookConfig>()
+            .yaw_rate();
+        turn_around(&mut world);
+        let look = *world.resource::<crate::touch::TouchLook>();
+        assert!((look.delta.x + std::f32::consts::PI / rate).abs() < 1e-4);
+        assert!(look.active);
+        assert_eq!(look.finger_count, 1);
     }
 
     /// The default profile binds the four faces and the two menu buttons, as the stock keys'

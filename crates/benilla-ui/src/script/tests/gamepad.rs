@@ -117,6 +117,38 @@ fn a_pad_snapshot_does_not_move_the_models_mutation_count() {
 }
 
 #[test]
+fn the_write_verbs_reach_the_host_as_calls() {
+    use crate::script::{set_apply, world_loan, ScriptCall};
+    use std::cell::RefCell;
+    thread_local! { static TAKEN: RefCell<Vec<ScriptCall>> = const { RefCell::new(Vec::new()) }; }
+    fn take(_: &mlua::Lua, call: ScriptCall) -> bool {
+        TAKEN.with(|t| t.borrow_mut().push(call));
+        true
+    }
+    let s = script();
+    set_apply(s.lua(), take);
+    let mut host = ();
+    world_loan::lend(s.lua(), &mut host, || {
+        s.run(
+            "Benilla.gp.consume('south') Benilla.gp.consume('east', false) \
+             Benilla.gp.press('west') Benilla.gp.setBinding('north', 'TOGGLEAUTORUN') \
+             Benilla.gp.setBinding('north', nil)",
+        )
+        .unwrap();
+    });
+    assert_eq!(
+        TAKEN.with(|t| t.borrow().clone()),
+        vec![
+            ScriptCall::PadConsume("south".into(), true),
+            ScriptCall::PadConsume("east".into(), false),
+            ScriptCall::PadPress("west".into()),
+            ScriptCall::PadSetBinding("north".into(), Some("TOGGLEAUTORUN".into())),
+            ScriptCall::PadSetBinding("north".into(), None),
+        ]
+    );
+}
+
+#[test]
 fn pointer_asks_the_host_for_the_pads_hand() {
     use crate::script::{set_apply, world_loan, ScriptCall};
     use std::cell::RefCell;

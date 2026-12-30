@@ -708,6 +708,9 @@ const POST_CENSUS: &[(&str, &str)] = &[
     // The HUD monitor pill's paint (fps + battery draw), the same append lane below the
     // overlay buttons' z-band.
     ("benilla_app::android_hud::paint", "Render/Layers"),
+    // The pad's ring, the same append lane one z-band under the touch layer's: the wheel the
+    // `radial` button opens, drawn while the pad owns the sticks.
+    ("benilla_app::ui_radial::", "Render/Layers"),
     ("benilla_app::game_tip::", "Render/Layers"),
     ("benilla_app::screen_fade::", "Render/Layers"),
     ("benilla_app::cinematic::feed_ui", "Render/Layers"),

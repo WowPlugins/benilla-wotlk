@@ -199,6 +199,8 @@ impl PluginGroup for GamePlugins {
             // The desktop pad, writing the same command layer: its stick and buttons reach the
             // pass through the synth.
             .add(crate::pad::PadPlugin)
+            // The pad's ring, drawn in the device layer's lane (it is the pad's, not the UI's).
+            .add(crate::ui_radial::RadialHudPlugin)
             .add(UiUnitPlugin)
             .add(UiPartyPlugin)
             // After the party plugin, so its group-list handler reads the list the party applied.

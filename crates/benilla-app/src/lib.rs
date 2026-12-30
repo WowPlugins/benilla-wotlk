@@ -222,6 +222,7 @@ mod ui_quest;
 mod ui_quest_log;
 mod ui_quest_share;
 mod ui_quest_watch;
+mod ui_radial;
 mod ui_reputation;
 mod ui_rune;
 mod ui_saved;

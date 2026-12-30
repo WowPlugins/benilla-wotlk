@@ -229,6 +229,36 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    // The write half: a ring an add-on draws itself owns buttons the pad would otherwise press.
+    // `consume` takes a button away from the pad (its events still fire), `press` runs its binding
+    // once, and `setBinding` replaces its command for the rest of the session.
+    gp.set(
+        "consume",
+        lua.create_function(|lua, (name, on): (String, Option<Value>)| {
+            let on = match on {
+                None => true,
+                Some(Value::Boolean(on)) => on,
+                Some(Value::Nil) => false,
+                Some(_) => true,
+            };
+            super::calls::make(lua, ScriptCall::PadConsume(name, on));
+            Ok(())
+        })?,
+    )?;
+    gp.set(
+        "press",
+        lua.create_function(|lua, name: String| {
+            super::calls::make(lua, ScriptCall::PadPress(name));
+            Ok(())
+        })?,
+    )?;
+    gp.set(
+        "setBinding",
+        lua.create_function(|lua, (name, command): (String, Option<String>)| {
+            super::calls::make(lua, ScriptCall::PadSetBinding(name, command));
+            Ok(())
+        })?,
+    )?;
     benilla.set("gp", gp)?;
     globals.set("Benilla", benilla)?;
     Ok(())
