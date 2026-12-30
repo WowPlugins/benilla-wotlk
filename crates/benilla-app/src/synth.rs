@@ -166,6 +166,9 @@ pub(crate) fn apply(world: &mut World) {
             }
         }
     });
+    // The pad's own VM half — its snapshot and this frame's edges — rides this pass's lend: the
+    // poll before it filled the snapshot, and `Benilla.gp`'s readers see it in the same frame.
+    crate::pad::publish_pad(world);
 }
 
 /// One command through the binding executor, with the `World` lent to whatever its body reaches. A

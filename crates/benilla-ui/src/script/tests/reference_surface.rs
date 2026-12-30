@@ -20,6 +20,10 @@ const BEYOND_REFERENCE: &[&str] = &[
     "ToggleMouseMove",
     "UnitIsCivilian",
     "UnitIsPlusMob",
+    // The pad's own root: 3.3.5a has no pad, as it has no touch (see `crate::pad`), so `Benilla.gp`
+    // hangs off a root of ours. An add-on feature-detects `Benilla.gp` to tell this client's pad
+    // verbs from the reference's absence, which is the one thing a missing global cannot say.
+    "Benilla",
 ];
 
 /// `reference/3.3.5a-globals.tsv`'s names.

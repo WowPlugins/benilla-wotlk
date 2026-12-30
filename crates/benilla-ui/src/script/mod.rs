@@ -144,6 +144,7 @@ mod follow;
 pub(crate) mod font;
 pub(crate) mod font_block;
 mod frame_enum;
+mod gamepad;
 mod get_text;
 mod glue;
 mod glue_addons;
@@ -182,6 +183,7 @@ mod handler_prof;
 mod screenshot;
 mod tabard;
 pub use handler_prof::HandlerRow;
+pub use gamepad::{GamepadView, RadialView};
 
 mod surface;
 pub use surface::widget_method_census;
@@ -1197,6 +1199,9 @@ fn install_framescript(vm: VmKind, os: ClientOs) -> mlua::Result<Lua> {
     // Before anything can fire a handler and while no app-data borrow is held, as the
     // profiler's slot requires.
     handler_prof::install(&lua);
+    // The pad's snapshot, pushed once a frame; its verbs read it, never the model, so a pad
+    // moving every frame costs the extract nothing.
+    lua.set_app_data(gamepad::GamepadFeed::default());
 
     stdlib::sandbox(&lua)?;
     bit::install(&lua)?;
@@ -1266,6 +1271,7 @@ fn install_in_game(lua: &Lua) -> mlua::Result<()> {
     guild::install(lua)?;
     petition::install(lua)?;
     binder::install(lua)?;
+    gamepad::install(lua)?;
     summon::install(lua)?;
     bind_confirm::install(lua)?;
     instance::install(lua)?;
@@ -1541,6 +1547,19 @@ impl UiScript {
         let mut model = self.model_mut();
         model.modifiers = sides;
         model.modifier_keys = keys;
+    }
+
+    /// Push the pad's snapshot behind `Benilla.gp` (`0x0` — no reference verb: the client has no
+    /// pad). The host calls it every frame the pad spoke, before the UI tick, so a `GAMEPAD_*`
+    /// handler reads the frame its event describes. It touches no `Model` field, so a moving
+    /// stick never forces an extract.
+    pub fn set_gamepad(&self, view: GamepadView) {
+        let Some(feed) = self.lua.app_data_ref::<gamepad::GamepadFeed>() else {
+            return;
+        };
+        if *feed.get() != view {
+            feed.set(view);
+        }
     }
 
     /// Run `GetTime()` on from the host's last clock set, on every read, as the reference's OS

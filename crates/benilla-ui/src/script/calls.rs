@@ -365,6 +365,9 @@ pub enum ScriptCall {
     Binding(super::BindingInput),
     /// `MouselookStart` (`true`) or `MouselookStop`: the host's look session and click disarm, inside the call.
     Mouselook(bool),
+    /// `Benilla.gp.pointer(on)`: the pad's pointer raised or lowered by the host inside the call —
+    /// a ring an add-on draws itself asks for the hand its stick steers, with no button of its own.
+    PadPointer(bool),
     /// A loot verb, run by the host inside the call.
     Loot(LootVerb),
     /// A bag verb's send, run by the host inside the call at the verb's step.

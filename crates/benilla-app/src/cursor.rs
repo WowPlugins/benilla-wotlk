@@ -641,15 +641,17 @@ mod other {
         hw_cursor: bool,
         handle: Handle<Image>,
     ) {
+        // The image is kept whatever the mode: a device cursor that is on still leaves the art
+        // here for the pad's own pointer, which is drawn in the frame on a device that has no
+        // cursor to give it ([`super::other::place_software_cursor`]).
+        if let Some(mut software) = world.get_resource_mut::<SoftwareCursor>() {
+            software.image = Some(handle.clone());
+        }
         if !hw_cursor {
             if let Some(blank) = world
                 .get_resource::<SoftwareCursor>()
                 .map(|sw| sw.blank.clone())
             {
-                world
-                    .get_resource_mut::<SoftwareCursor>()
-                    .expect("present above")
-                    .image = Some(handle);
                 world.entity_mut(window).insert(cursor_icon(blank));
                 return;
             }
@@ -715,15 +717,23 @@ mod other {
         video: Res<crate::video::VideoConfig>,
         cursor: Option<Res<SoftwareCursor>>,
         covered: Option<Res<crate::loading_screen::input::CoveredPointer>>,
+        pad_pointer: Option<Res<crate::pad::PadPointer>>,
         window: Option<Single<(&Window, &bevy::window::CursorOptions), With<PrimaryWindow>>>,
         mut quads: ResMut<crate::ui_pass::UiQuads>,
     ) {
+        // The pad's own hand: raised by a `pointer` row, it is a pointer the player holds up, so it
+        // is drawn even on a device that shows no cursor of its own — that is the whole of the
+        // "where am I aiming" question a pad player has.
+        let pad = pad_pointer
+            .as_ref()
+            .filter(|p| p.engaged)
+            .and_then(|p| p.pos);
         // The touch device's synthetic mouse: the taps speak mouse and the aim parks the pointer
         // where the finger tapped, but the device shows no pointer of its own — painting the
         // cursor icon at every tap's spot is the synthesis showing through, a hand that flashes
         // and dies with each tap. (`MouseOp::Clear` already returns the position to `None`; this
         // keeps the three tap frames from flashing it either.)
-        if cfg!(target_os = "android") {
+        if cfg!(target_os = "android") && pad.is_none() {
             return;
         }
         let Some(cursor) = cursor else {
@@ -732,7 +742,7 @@ mod other {
         let Some(image) = cursor.image.clone() else {
             return;
         };
-        if video.hw_cursor {
+        if video.hw_cursor && pad.is_none() {
             return;
         }
         let Some((window, options)) = window.as_ref().map(|w| **w) else {
@@ -741,9 +751,13 @@ mod other {
         if !options.visible {
             return;
         }
-        let at = window
-            .cursor_position()
-            .or_else(|| covered.and_then(|c| c.position(window)));
+        // The pad's pointer is the frame's own aim: the window's cursor may be nowhere on a device
+        // that has none, and the pad's place stands in for it.
+        let at = pad.or_else(|| {
+            window
+                .cursor_position()
+                .or_else(|| covered.and_then(|c| c.position(window)))
+        });
         let Some(p) = at else {
             return;
         };

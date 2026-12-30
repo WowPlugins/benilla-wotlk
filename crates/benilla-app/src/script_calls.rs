@@ -446,6 +446,19 @@ fn apply_call_in_call(lua: &mlua::Lua, call: ScriptCall) -> bool {
     if let ScriptCall::Mouselook(on) = call {
         return with_world(|world| crate::player::mover_sync::mouselook(world, on)).is_some();
     }
+    // `Benilla.gp.pointer(on)`: the pad's own hand, raised or lowered inside the call, so the
+    // ring an add-on draws has a cursor its stick steers from the frame it opens.
+    if let ScriptCall::PadPointer(on) = call {
+        return with_world(|world| {
+            if let Some(mut pointer) = world.get_resource_mut::<crate::pad::PadPointer>() {
+                pointer.request(on);
+                true
+            } else {
+                false
+            }
+        })
+        .is_some();
+    }
     // A UI sound and a music verb play inside the call (`0x9858da`, `0x98591b`, `0x9859ef`, `0x98598f`, `0x985a10`).
     if let ScriptCall::Sound(sound) = call {
         return with_world(|world| crate::sound::ui::play_request(world, sound)).is_some();
@@ -1200,6 +1213,7 @@ fn apply_one(
             | ScriptCall::Binding(_)
             | ScriptCall::MoverResync
             | ScriptCall::Mouselook(_)
+            | ScriptCall::PadPointer(_)
             | ScriptCall::Loot(_)
             | ScriptCall::Bag(_)
             | ScriptCall::Party(_)

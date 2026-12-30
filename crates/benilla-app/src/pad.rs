@@ -1,8 +1,11 @@
 //! Gamepad: the desktop pad as a producer on the command layer ([`crate::synth`]).
 //!
 //! 3.3.5a has no pad support, as it has no touch support (deviation, like [`crate::touch`]): the
-//! left stick drives the same movement bits a thumb's does, and the buttons press the commands a
-//! key's press runs, so a rebind or a profile applies to both and the pad never names a key.
+//! left stick drives the same movement bits a thumb's does, and a button presses either the command
+//! a key's press runs — so a rebind or a profile applies to both — or, with `key`/`mouse`, the
+//! keyboard key and mouse button a `steamlike` profile injects into the reference client. The
+//! second form is the reason the pad can carry a mapping made for the Windows client: those
+//! profiles are key-and-mouse maps, and the game's own bindings read them here unchanged.
 //!
 //! The right stick is the camera, as the mouse is on the reference: both axes feed the look
 //! channel a touch swipe already uses ([`crate::touch::TouchLook`]). It is **not** the keyboard's
@@ -17,6 +20,10 @@
 //! sticks. A button resolves **once, at its press**: letting go of the trigger before the button
 //! still releases the layer's binding, never the base one, and a button a layer does not remap
 //! keeps its base binding.
+//!
+//! A layer may also be a name of the player's own, held by a `switch` row: while that button is
+//! down its layer is active, and the most recently activated layer wins — `steamlike`'s own rule,
+//! where a profile holds a trigger, a shoulder or a d-pad direction to reach a set of bindings.
 //!
 //! # The ring
 //!
@@ -40,16 +47,38 @@
 //! turn 0.18                     the right stick's
 //! trigger 0.35                  the trigger travel that counts as held, for a layer
 //! bind south JUMP               a button's command, by its `Bindings.xml` name
-//! bind lt south ACTIONBUTTON1   a button's command in a layer (`base`, `lt`, `rt`, `both`)
+//! bind lt south ACTIONBUTTON1   a button's command in a layer (`base`, `lt`, `rt`, `both`, or a
+//!                               name of the player's own, held by a `switch` row)
+//! key north f1                  a button's keyboard key: the key itself, not a command
+//! key north ctrl-3              a chord, held in the order written and let go in reverse
+//! mouse west left               a button's mouse click, at the pointer
+//! switch dpadup Layer1          hold the button for that layer (a `steamlike` layer switch)
+//! switch dpadup Layer1 ctrl-1   the same, with the chord held for as long as the layer is
+//! pointer rightthumb            toggle the pad's own pointer: the right stick aims it, south
+//!                               clicks left and east right
 //! radial start                  the button that opens the ring
 //! ```
+//!
+//! # The pointer
+//!
+//! With a `pointer` row the pad has a hand of its own: the button toggles it up, the right stick
+//! (the camera's, while the pointer is down) aims it, and south and east click at it — the same
+//! synthetic mouse the touch layer's taps use ([`crate::touch::vmouse`]), so a world pick, an
+//! interface button and an addon's own frame all answer it alike. It is drawn with the game's own
+//! cursor art ([`crate::cursor`]); the left stick keeps walking while it is up.
 //!
 //! A line the parser does not know is skipped, so an older file degrades per line. The first run
 //! writes the whole mapping out ([`PadProfile::to_text`]) rather than leave the player a file name
 //! and no file, and [`reload_profile`] re-applies an edit a second later with the game running.
 
-use bevy::input::gamepad::{GamepadAxis, GamepadButton};
+use bevy::input::gamepad::{
+    Gamepad, GamepadAxis, GamepadButton, GamepadConnection, GamepadConnectionEvent,
+};
+use bevy::input::keyboard::{Key, KeyboardInput, NativeKey};
+use bevy::input::ButtonState;
 use bevy::prelude::*;
+
+use benilla_ui::script::{GamepadView, RadialView, ScriptValue};
 
 use crate::synth::Synth;
 
@@ -86,6 +115,8 @@ impl Plugin for PadPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<PadProfile>()
             .init_resource::<PadMapper>()
+            .init_resource::<PadPointer>()
+            .init_resource::<PadUi>()
             .add_systems(
                 Startup,
                 // The file before the first frame's poll, with the prefs' own load.
@@ -102,46 +133,46 @@ impl Plugin for PadPlugin {
                 .in_set(crate::ui_script::UiPress)
                 .after(crate::touch::classify_touches)
                 .after(crate::ui_tradeskill::drain_trade_skill)
+                // Behind the settings panel's field, which reads the key messages itself while the
+                // panel is up: the pad's synthesized keys are the game's, and must not arrive ahead
+                // of the panel's own read.
+                .after(crate::android_settings::take_typed)
                 .before(crate::synth::apply),
         );
     }
 }
 
-/// Which trigger layer a button presses in: the triggers are modifiers, not actions.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Layer {
-    /// No trigger held.
-    #[default]
-    Base,
-    /// The left trigger held.
-    Lt,
-    /// The right trigger held.
-    Rt,
-    /// Both triggers held.
-    Both,
+/// The layer every button falls back to, and the name the file spells it with.
+const BASE_LAYER: &str = "base";
+
+/// What a button does in its layer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Target {
+    /// A `Bindings.xml` command, run through the command layer ([`crate::synth`]) — the game's own
+    /// bindings, whatever the player has them set to.
+    Command(String),
+    /// A keyboard key, or a chord: down in the order written at the press, up in reverse at the
+    /// release. The keys the game's binding dispatch sees are the keys a keyboard would send.
+    Keys(Vec<KeyCode>),
+    /// A mouse button, clicked at the pointer.
+    Mouse(MouseButton),
+    /// A layer held for as long as the button is, with a chord held alongside it — `steamlike`'s
+    /// `SwitchLayer`/`SwitchLayerAndKey`, the state the layer's own rows are resolved in.
+    Held {
+        layer: String,
+        keys: Vec<KeyCode>,
+    },
 }
 
-impl Layer {
-    /// The layer the held triggers select.
-    fn of(lt: bool, rt: bool) -> Self {
-        match (lt, rt) {
-            (true, true) => Layer::Both,
-            (true, false) => Layer::Lt,
-            (false, true) => Layer::Rt,
-            (false, false) => Layer::Base,
-        }
-    }
-}
-
-/// One row of the mapping: in `layer`, `button` presses `command`.
+/// One row of the mapping: in `layer`, `button` does `target`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PadRow {
-    layer: Layer,
+    layer: String,
     button: GamepadButton,
-    command: String,
+    target: Target,
 }
 
-/// The pad's mapping: both sticks' dead zones, the layer threshold, and what each button presses.
+/// The pad's mapping: both sticks' dead zones, the layer threshold, and what each button does.
 #[derive(Resource, Debug, Clone)]
 pub(crate) struct PadProfile {
     /// The left stick's dead zone, a fraction of full travel.
@@ -154,6 +185,11 @@ pub(crate) struct PadProfile {
     pub(crate) rows: Vec<PadRow>,
     /// The button that opens the ring, if the player gives one.
     pub(crate) radial_button: Option<GamepadButton>,
+    /// The button that toggles the pad's own pointer, if the player gives one.
+    pub(crate) pointer_button: Option<GamepadButton>,
+    /// How many times the file has been read: `profileRevision()` in `Benilla.gp` compares it to
+    /// notice an edit landed.
+    pub(crate) revision: u64,
 }
 
 impl Default for PadProfile {
@@ -168,9 +204,9 @@ impl Default for PadProfile {
         ]
         .into_iter()
         .map(|(button, command)| PadRow {
-            layer: Layer::Base,
+            layer: BASE_LAYER.to_string(),
             button,
-            command: command.to_string(),
+            target: Target::Command(command.to_string()),
         })
         .collect();
         Self {
@@ -181,13 +217,19 @@ impl Default for PadProfile {
             rows,
             // The face and menu buttons are all spoken for, so the ring is the player's to place.
             radial_button: None,
+            // The pointer is the right stick's click: pressing the stick a player is turning with
+            // is a small cost, and a cursor no button raises is a feature nobody finds.
+            pointer_button: Some(GamepadButton::RightThumb),
+            // No file read yet; [`load_profile`] counts the first.
+            revision: 0,
         }
     }
 }
 
+
 impl PadProfile {
-    /// Applies one line of the profile: `stick`, `turn`, `trigger`, `bind`, `radial`; anything else
-    /// is skipped.
+    /// Applies one line of the profile: `stick`, `turn`, `trigger`, `bind`, `key`, `mouse`,
+    /// `switch`, `radial`, `pointer`; anything else is skipped.
     pub(crate) fn apply_line(&mut self, line: &str) {
         let Some((key, rest)) = line.split_once(' ') else {
             return;
@@ -208,60 +250,122 @@ impl PadProfile {
                     self.trigger_dead_zone = v.clamp(0.05, 0.95);
                 }
             }
+            // `bind <button> <COMMAND>`, or `bind <layer> <button> <COMMAND>`.
             "bind" => {
-                // `bind <button> <COMMAND>`, or `bind <layer> <button> <COMMAND>`.
+                let Some((layer, button, tail)) = split_slot(rest) else {
+                    return;
+                };
+                let Some(command) = tail.first() else {
+                    return;
+                };
+                self.set(layer, button, Target::Command(command.to_ascii_uppercase()));
+            }
+            // `key <button> <key|chord>`, or `key <layer> <button> <key|chord>`.
+            "key" => {
+                let Some((layer, button, tail)) = split_slot(rest) else {
+                    return;
+                };
+                let Some(keys) = parse_chord(&tail.join("-")) else {
+                    return;
+                };
+                if keys.is_empty() {
+                    return;
+                }
+                self.set(layer, button, Target::Keys(keys));
+            }
+            // `mouse <button> <left|right|middle>`, or with a layer.
+            "mouse" => {
+                let Some((layer, button, tail)) = split_slot(rest) else {
+                    return;
+                };
+                let Some(target) = mouse_target(&tail.join(" ")) else {
+                    return;
+                };
+                self.set(layer, button, target);
+            }
+            // `switch <button> <layer>`, or `switch <button> <layer> <chord>`.
+            "switch" => {
                 let parts: Vec<&str> = rest.split_whitespace().collect();
-                let (layer, button, command) = match *parts.as_slice() {
-                    [button, command] => (Layer::Base, button, command),
-                    [layer, button, command] => {
-                        let Some(layer) = parse_layer(layer) else {
-                            return;
-                        };
-                        (layer, button, command)
-                    }
-                    _ => return,
+                let [button, layer, chord @ ..] = parts.as_slice() else {
+                    return;
                 };
                 let Some(button) = pad_button(button) else {
                     return;
                 };
-                // A later line for the same slot replaces it, so a hand edit's last word wins.
-                self.rows
-                    .retain(|r| !(r.layer == layer && r.button == button));
-                self.rows.push(PadRow {
-                    layer,
+                let Some(keys) = parse_chord(&chord.join("-")) else {
+                    return;
+                };
+                // From the base layer, as `steamlike` takes a layer switch: the switch has to be
+                // reachable in every layer it is not itself a part of.
+                self.set(
+                    BASE_LAYER.to_string(),
                     button,
-                    command: command.to_ascii_uppercase(),
-                });
+                    Target::Held {
+                        layer: (*layer).to_string(),
+                        keys,
+                    },
+                );
             }
             "radial" => {
                 if let Some(button) = pad_button(rest.trim()) {
                     self.radial_button = Some(button);
                 }
             }
+            "pointer" => {
+                if let Some(button) = pad_button(rest.trim()) {
+                    self.pointer_button = Some(button);
+                }
+            }
             _ => {}
         }
     }
 
-    /// The command `button` presses in `layer`: its own row, else the base layer's, as a button a
-    /// layer does not remap keeps working.
-    fn binding(&self, layer: Layer, button: GamepadButton) -> Option<&str> {
-        let find = |l: Layer| {
+    /// Writes `target` into `(layer, button)`, replacing what was there: a later line for the same
+    /// slot wins, so a hand edit's last word is the one that stands.
+    fn set(&mut self, layer: String, button: GamepadButton, target: Target) {
+        self.rows
+            .retain(|r| !(r.layer.eq_ignore_ascii_case(&layer) && r.button == button));
+        self.rows.push(PadRow {
+            layer,
+            button,
+            target,
+        });
+    }
+
+    /// What `button` does with `layers` active, highest priority first and [`BASE_LAYER`] last: the
+    /// first layer that remaps the button, as a button a layer does not remap keeps working.
+    fn binding(&self, layers: &[String], button: GamepadButton) -> Option<&Target> {
+        layers.iter().find_map(|l| {
             self.rows
                 .iter()
-                .find(|r| r.layer == l && r.button == button)
-                .map(|r| r.command.as_str())
-        };
-        find(layer).or_else(|| (layer != Layer::Base).then(|| find(Layer::Base)).flatten())
+                .find(|r| r.layer.eq_ignore_ascii_case(l) && r.button == button)
+                .map(|r| &r.target)
+        })
+    }
+
+    /// The layers a press resolves in, highest priority first: the held `switch` rows, the most
+    /// recently activated one ahead of the rest, then the trigger modifier, then [`BASE_LAYER`].
+    fn layers(&self, held: &[(GamepadButton, String)], triggers: Option<&str>) -> Vec<String> {
+        let mut out: Vec<String> = held.iter().rev().map(|(_, l)| l.clone()).collect();
+        if let Some(t) = triggers {
+            out.push(t.to_string());
+        }
+        out.push(BASE_LAYER.to_string());
+        out
     }
 
     /// The profile as the file's lines, the shape [`Self::apply_line`] reads back: the header a
-    /// player needs to edit it, then the numbers, the ring's button, and every row by layer.
+    /// player needs to edit it, then the numbers, the ring's and the pointer's buttons, and every
+    /// row by layer.
     fn to_text(&self) -> String {
         let mut out = String::from(
             "# benilla pad profile: re-read a second after an edit.\n\
              # `stick`/`turn`/`trigger` are fractions of full travel, 0..1.\n\
-             # `bind [base|lt|rt|both] <button> <COMMAND>` presses a Bindings.xml command in a\n\
-             # layer (the layer is left out for base), and `radial <button>` opens the ring.\n",
+             # `bind [<layer>] <button> <COMMAND>` presses a Bindings.xml command,\n\
+             # `key [<layer>] <button> <key|ctrl-3>` a keyboard key or chord, and\n\
+             # `mouse [<layer>] <button> <left|right|middle>` a click at the pointer.\n\
+             # `switch <button> <layer> [<chord>]` holds a layer while the button is down;\n\
+             # `radial <button>` opens the ring and `pointer <button>` the pad's pointer.\n",
         );
         out.push_str(&format!("stick {:.2}\n", self.stick_dead_zone));
         out.push_str(&format!("turn {:.2}\n", self.turn_dead_zone));
@@ -271,9 +375,17 @@ impl PadProfile {
             // Left in as the hint it is: removing the `#` gives that button to the ring.
             None => out.push_str("# radial start\n"),
         }
-        for layer in [Layer::Base, Layer::Lt, Layer::Rt, Layer::Both] {
+        match self.pointer_button.and_then(button_name) {
+            Some(name) => out.push_str(&format!("pointer {name}\n")),
+            None => out.push_str("# pointer rightthumb\n"),
+        }
+        for layer in self.layer_names() {
             let mut seated = false;
-            for row in self.rows.iter().filter(|r| r.layer == layer) {
+            for row in self
+                .rows
+                .iter()
+                .filter(|r| r.layer.eq_ignore_ascii_case(&layer))
+            {
                 let Some(button) = button_name(row.button) else {
                     continue;
                 };
@@ -281,20 +393,49 @@ impl PadProfile {
                     out.push('\n');
                     seated = true;
                 }
-                if layer == Layer::Base {
-                    out.push_str(&format!("bind {button} {}\n", row.command));
+                let slot = if layer.eq_ignore_ascii_case(BASE_LAYER) {
+                    button.to_string()
                 } else {
-                    out.push_str(&format!(
-                        "bind {} {button} {}\n",
-                        layer_name(layer),
-                        row.command
-                    ));
+                    format!("{layer} {button}")
+                };
+                match &row.target {
+                    Target::Command(command) => {
+                        out.push_str(&format!("bind {slot} {command}\n"));
+                    }
+                    Target::Keys(keys) => {
+                        out.push_str(&format!("key {slot} {}\n", chord_text(keys)));
+                    }
+                    Target::Mouse(button) => {
+                        let name = mouse_name(*button);
+                        out.push_str(&format!("mouse {slot} {name}\n"));
+                    }
+                    // A `switch` is a base row by construction, so it prints whole here.
+                    Target::Held { layer, keys } => {
+                        let chord = chord_text(keys);
+                        match chord.is_empty() {
+                            true => out.push_str(&format!("switch {button} {layer}\n")),
+                            false => out.push_str(&format!("switch {button} {layer} {chord}\n")),
+                        }
+                    }
                 }
             }
         }
         out
     }
+
+    /// Every layer the rows name, [`BASE_LAYER`] first and the rest in the order they first
+    /// appear: the order the file is written in.
+    fn layer_names(&self) -> Vec<String> {
+        let mut out = vec![BASE_LAYER.to_string()];
+        for row in &self.rows {
+            if !out.iter().any(|l| l.eq_ignore_ascii_case(&row.layer)) {
+                out.push(row.layer.clone());
+            }
+        }
+        out
+    }
 }
+
 
 /// Rewrites the profile file whole. No `$BENILLA_HOME` (a desktop build run without the config
 /// root) is a silent no-op, the same posture [`crate::android_prefs::UiPrefs::save`] takes; a
@@ -309,15 +450,176 @@ fn save_text(text: &str) {
     }
 }
 
-/// A layer's name in the profile file.
-fn parse_layer(name: &str) -> Option<Layer> {
-    Some(match name.to_ascii_lowercase().as_str() {
-        "base" => Layer::Base,
-        "lt" => Layer::Lt,
-        "rt" => Layer::Rt,
-        "both" => Layer::Both,
+/// A row's head, `[<layer>] <button>`: the layer it seats in, the button, and the tokens after it.
+/// The form is told apart by the button name, so a layer may be called anything — `base`, `lt`,
+/// `rt` and `both` are the built-ins, not a closed list.
+fn split_slot(rest: &str) -> Option<(String, GamepadButton, Vec<&str>)> {
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if let Some(button) = parts.first().and_then(|name| pad_button(name)) {
+        return Some((BASE_LAYER.to_string(), button, parts[1..].to_vec()));
+    }
+    let button = pad_button(parts.get(1)?)?;
+    Some((parts[0].to_string(), button, parts[2..].to_vec()))
+}
+
+/// A chord as the file spells it, `ctrl-3` or `shift-f1`: a `-` between keys, split into them in
+/// the order written. `""` is the empty chord (a switch with no key).
+fn parse_chord(text: &str) -> Option<Vec<KeyCode>> {
+    text.split('-')
+        .filter(|token| !token.is_empty())
+        .map(key_by_name)
+        .collect()
+}
+
+/// A chord as [`parse_chord`] reads it back.
+fn chord_text(keys: &[KeyCode]) -> String {
+    keys.iter()
+        .map(|k| key_name(*k).unwrap_or("?").to_string())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// A mouse button a `mouse` row names, as a click target.
+fn mouse_target(name: &str) -> Option<Target> {
+    let button = match name.trim().to_ascii_lowercase().as_str() {
+        "left" => MouseButton::Left,
+        "right" => MouseButton::Right,
+        "middle" => MouseButton::Middle,
         _ => return None,
-    })
+    };
+    Some(Target::Mouse(button))
+}
+
+/// A mouse button as the file spells it.
+fn mouse_name(button: MouseButton) -> &'static str {
+    match button {
+        MouseButton::Left => "left",
+        MouseButton::Right => "right",
+        MouseButton::Middle => "middle",
+        _ => "left",
+    }
+}
+
+/// The keys a `key`/`switch` row may name, and the only place their spelling lives: the parser and
+/// the file it writes ([`to_text`]) read the same table. The names are the client's own for the
+/// common keys (`BINDING_NAME`'s `SPACE`, `NUMLOCK`) where it has one, and `a`..`z`/`1`..`9` for the
+/// rest, so a hand-typed chord reads like the one a `Bindings.xml` uses.
+const KEY_NAMES: &[(KeyCode, &str)] = &[
+    (KeyCode::KeyA, "a"),
+    (KeyCode::KeyB, "b"),
+    (KeyCode::KeyC, "c"),
+    (KeyCode::KeyD, "d"),
+    (KeyCode::KeyE, "e"),
+    (KeyCode::KeyF, "f"),
+    (KeyCode::KeyG, "g"),
+    (KeyCode::KeyH, "h"),
+    (KeyCode::KeyI, "i"),
+    (KeyCode::KeyJ, "j"),
+    (KeyCode::KeyK, "k"),
+    (KeyCode::KeyL, "l"),
+    (KeyCode::KeyM, "m"),
+    (KeyCode::KeyN, "n"),
+    (KeyCode::KeyO, "o"),
+    (KeyCode::KeyP, "p"),
+    (KeyCode::KeyQ, "q"),
+    (KeyCode::KeyR, "r"),
+    (KeyCode::KeyS, "s"),
+    (KeyCode::KeyT, "t"),
+    (KeyCode::KeyU, "u"),
+    (KeyCode::KeyV, "v"),
+    (KeyCode::KeyW, "w"),
+    (KeyCode::KeyX, "x"),
+    (KeyCode::KeyY, "y"),
+    (KeyCode::KeyZ, "z"),
+    (KeyCode::Digit0, "0"),
+    (KeyCode::Digit1, "1"),
+    (KeyCode::Digit2, "2"),
+    (KeyCode::Digit3, "3"),
+    (KeyCode::Digit4, "4"),
+    (KeyCode::Digit5, "5"),
+    (KeyCode::Digit6, "6"),
+    (KeyCode::Digit7, "7"),
+    (KeyCode::Digit8, "8"),
+    (KeyCode::Digit9, "9"),
+    (KeyCode::F1, "f1"),
+    (KeyCode::F2, "f2"),
+    (KeyCode::F3, "f3"),
+    (KeyCode::F4, "f4"),
+    (KeyCode::F5, "f5"),
+    (KeyCode::F6, "f6"),
+    (KeyCode::F7, "f7"),
+    (KeyCode::F8, "f8"),
+    (KeyCode::F9, "f9"),
+    (KeyCode::F10, "f10"),
+    (KeyCode::F11, "f11"),
+    (KeyCode::F12, "f12"),
+    (KeyCode::Space, "space"),
+    (KeyCode::Enter, "enter"),
+    (KeyCode::Tab, "tab"),
+    (KeyCode::Escape, "escape"),
+    (KeyCode::Backspace, "backspace"),
+    (KeyCode::Delete, "delete"),
+    (KeyCode::Insert, "insert"),
+    (KeyCode::Home, "home"),
+    (KeyCode::End, "end"),
+    (KeyCode::PageUp, "pageup"),
+    (KeyCode::PageDown, "pagedown"),
+    (KeyCode::ArrowUp, "up"),
+    (KeyCode::ArrowDown, "down"),
+    (KeyCode::ArrowLeft, "left"),
+    (KeyCode::ArrowRight, "right"),
+    (KeyCode::ShiftLeft, "shift"),
+    (KeyCode::ControlLeft, "ctrl"),
+    (KeyCode::AltLeft, "alt"),
+    (KeyCode::Minus, "minus"),
+    (KeyCode::Equal, "equal"),
+    (KeyCode::BracketLeft, "bracketleft"),
+    (KeyCode::BracketRight, "bracketright"),
+    (KeyCode::Semicolon, "semicolon"),
+    (KeyCode::Quote, "quote"),
+    (KeyCode::Backslash, "backslash"),
+    (KeyCode::Comma, "comma"),
+    (KeyCode::Period, "period"),
+    (KeyCode::Slash, "slash"),
+    (KeyCode::Backquote, "backquote"),
+    (KeyCode::CapsLock, "capslock"),
+    (KeyCode::NumLock, "numlock"),
+    (KeyCode::ScrollLock, "scrolllock"),
+    (KeyCode::PrintScreen, "printscreen"),
+    (KeyCode::Pause, "pause"),
+    (KeyCode::Numpad0, "num0"),
+    (KeyCode::Numpad1, "num1"),
+    (KeyCode::Numpad2, "num2"),
+    (KeyCode::Numpad3, "num3"),
+    (KeyCode::Numpad4, "num4"),
+    (KeyCode::Numpad5, "num5"),
+    (KeyCode::Numpad6, "num6"),
+    (KeyCode::Numpad7, "num7"),
+    (KeyCode::Numpad8, "num8"),
+    (KeyCode::Numpad9, "num9"),
+    (KeyCode::NumpadDivide, "numdivide"),
+    (KeyCode::NumpadMultiply, "nummultiply"),
+    (KeyCode::NumpadSubtract, "numsubtract"),
+    (KeyCode::NumpadAdd, "numadd"),
+    (KeyCode::NumpadDecimal, "numdecimal"),
+    (KeyCode::NumpadEnter, "numenter"),
+];
+
+/// A key as the file spells it.
+fn key_by_name(name: &str) -> Option<KeyCode> {
+    let name = name.to_ascii_lowercase();
+    KEY_NAMES
+        .iter()
+        .find(|(_, n)| *n == name)
+        .map(|(key, _)| *key)
+}
+
+/// A key as the profile file spells it.
+fn key_name(key: KeyCode) -> Option<&'static str> {
+    KEY_NAMES
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, name)| *name)
 }
 
 /// A button's name in the profile file, and the only place the spelling lives: the parser and the
@@ -361,16 +663,6 @@ fn button_name(button: GamepadButton) -> Option<&'static str> {
         .map(|(_, name)| *name)
 }
 
-/// A layer's name in the profile file.
-fn layer_name(layer: Layer) -> &'static str {
-    match layer {
-        Layer::Base => "base",
-        Layer::Lt => "lt",
-        Layer::Rt => "rt",
-        Layer::Both => "both",
-    }
-}
-
 /// Reads the file once at boot. A missing file leaves the defaults standing and writes them out
 /// spelled whole, so the player's first run has something to edit instead of a file name in a
 /// comment; a missing mount writes nothing and the pad still works on the defaults.
@@ -381,11 +673,13 @@ fn load_profile(mut profile: ResMut<PadProfile>) {
     let path = std::path::Path::new(&dir).join(FILE_NAME);
     let Ok(text) = std::fs::read_to_string(&path) else {
         save_text(&profile.to_text());
+        profile.revision += 1;
         return;
     };
     for line in text.lines() {
         profile.apply_line(line);
     }
+    profile.revision += 1;
 }
 
 /// Watches the file and re-applies it when it changes: a hand edit lands within a second, with the
@@ -417,10 +711,12 @@ fn reload_profile(
     };
     // From the defaults, so a line the player deleted goes back to what it was instead of
     // lingering from the previous read.
+    let revision = profile.revision + 1;
     *profile = PadProfile::default();
     for line in text.lines() {
         profile.apply_line(line);
     }
+    profile.revision = revision;
 }
 
 /// One frame of the pad, as a backend reports it: sticks `-1..=1` with `+y` up, triggers `0..=1`,
@@ -445,10 +741,11 @@ const LOOK_PX_PER_SEC: f32 = 700.0;
 /// What the mapper asks of the command layer this frame.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct PadFrame {
-    /// The commands to hold, each resolved at its button's press.
-    held: Vec<String>,
-    /// The commands to tap: a press and release inside one frame, and a ring's pick.
-    taps: Vec<String>,
+    /// What the held buttons do, each resolved at its press.
+    held: Vec<Target>,
+    /// What goes down and up inside one frame: a button pressed and released between two frames,
+    /// and a ring's pick.
+    taps: Vec<Target>,
     /// The left stick's deflection, dead zone applied, `-1..=1` with `+y` forward.
     analog: Option<Vec2>,
     /// The right stick as camera look, in the logical pixels a swipe would have moved
@@ -476,12 +773,52 @@ struct Radial {
 /// with the press-time layer resolution and the ring's state carried between frames.
 #[derive(Resource, Default)]
 pub(crate) struct PadMapper {
-    /// The command each held button resolved to at its press, by button.
-    latched: Vec<(GamepadButton, String)>,
+    /// What each held button resolved to at its press, by button. A `Held` target's layer sits
+    /// here too, so a switch's layer lives exactly as long as its button does.
+    latched: Vec<(GamepadButton, Target)>,
+    /// The keys the pad holds down this frame, last frame's, in the order the rows wrote them, so
+    /// a chord's keys go down in that order and come up in the reverse.
+    keys: Vec<KeyCode>,
     radial: Option<Radial>,
 }
 
 impl PadMapper {
+    /// Let go of everything held: something else took the pad (the ring, the pointer), and the
+    /// holds a button was standing for are over.
+    fn let_go(&mut self) {
+        self.latched.clear();
+        self.radial = None;
+    }
+
+    /// The layers a press resolves in this frame, highest priority first: the held `switch` rows,
+    /// the triggers' layer, then [`BASE_LAYER`]. `Benilla.gp`'s `layer()` answers the first and
+    /// `bindings()` resolves every button against the list.
+    fn layer_stack(&self, profile: &PadProfile, lt: f32, rt: f32) -> Vec<String> {
+        let held: Vec<(GamepadButton, String)> = self
+            .latched
+            .iter()
+            .filter_map(|(b, t)| match t {
+                Target::Held { layer, .. } => Some((*b, layer.clone())),
+                _ => None,
+            })
+            .collect();
+        let trigger = match (
+            lt >= profile.trigger_dead_zone,
+            rt >= profile.trigger_dead_zone,
+        ) {
+            (true, true) => Some("both"),
+            (true, false) => Some("lt"),
+            (false, true) => Some("rt"),
+            (false, false) => None,
+        };
+        profile.layers(&held, trigger)
+    }
+
+    /// The ring's highlight while it is up, for `Benilla.gp`'s `radial()`.
+    fn radial_state(&self) -> Option<Option<usize>> {
+        self.radial.as_ref().map(|r| r.selected)
+    }
+
     /// Advance one frame. `dt` is the frame time in seconds.
     fn poll(&mut self, sample: &PadSample, profile: &PadProfile, dt: f32) -> PadFrame {
         let mut out = PadFrame::default();
@@ -508,10 +845,15 @@ impl PadMapper {
         for button in &sample.released {
             self.latched.retain(|(b, _)| b != button);
         }
-        let layer = Layer::of(
+        let trigger = match (
             sample.lt >= profile.trigger_dead_zone,
             sample.rt >= profile.trigger_dead_zone,
-        );
+        ) {
+            (true, true) => Some("both"),
+            (true, false) => Some("lt"),
+            (false, true) => Some("rt"),
+            (false, false) => None,
+        };
         for button in &sample.pressed {
             if profile.radial_button == Some(*button) {
                 self.radial = Some(Radial {
@@ -525,18 +867,46 @@ impl PadMapper {
                 self.latched.clear();
                 return out;
             }
-            let Some(command) = profile.binding(layer, *button) else {
+            // The layer stack is read fresh per press, so a switch pressed earlier in this frame
+            // is already in force for a button pressed after it.
+            let held: Vec<(GamepadButton, String)> = self
+                .latched
+                .iter()
+                .filter_map(|(b, t)| match t {
+                    Target::Held { layer, .. } => Some((*b, layer.clone())),
+                    _ => None,
+                })
+                .collect();
+            let layers = profile.layers(&held, trigger);
+            let Some(target) = profile.binding(&layers, *button) else {
                 continue;
             };
-            if sample.released.contains(button) {
-                // Pressed and released inside one frame: the hold's down and up halves.
-                out.taps.push(command.to_string());
-            } else {
-                self.latched.push((*button, command.to_string()));
+            // A switch's own layer is not a press: its target is the layer, and the layer is held
+            // by the latch like any other target. A mouse row is a click, though — down and up in
+            // the frame it was pressed, as the reference's mouse button click is.
+            let target = target.clone();
+            match target {
+                Target::Mouse(_) => out.taps.push(target),
+                _ if sample.released.contains(button) => match target {
+                    // A switch with a chord, pressed and let go inside one frame: the chord's own
+                    // press and release, not a layer that outlives it.
+                    Target::Held { keys, .. } if !keys.is_empty() => {
+                        out.taps.push(Target::Keys(keys));
+                    }
+                    Target::Held { .. } => {}
+                    other => out.taps.push(other),
+                },
+                _ => self.latched.push((*button, target)),
             }
         }
-        for (_, command) in &self.latched {
-            out.held.push(command.clone());
+        for (_, target) in &self.latched {
+            match target {
+                // A switch's chord is a key hold like any other; a switch of its own is nothing
+                // but the layer it already is.
+                Target::Held { keys, .. } if keys.is_empty() => {}
+                Target::Held { keys, .. } => out.held.push(Target::Keys(keys.clone())),
+                other => out.held.push(other.clone()),
+            }
         }
         out
     }
@@ -605,7 +975,8 @@ impl PadMapper {
             self.radial = None;
         }
         if let Some(i) = pick {
-            out.taps.push(RADIAL_ITEMS[i].1.to_string());
+            out.taps
+                .push(Target::Command(RADIAL_ITEMS[i].1.to_string()));
         }
     }
 }
@@ -622,24 +993,287 @@ fn radial_index(v: Vec2, n: usize) -> usize {
     (((a + wedge / 2.0) / wedge) as usize) % n
 }
 
-/// Publish this frame's pad input to the command layer.
+/// How far a stick or a trigger must move between frames before `GAMEPAD_STICK`/`GAMEPAD_TRIGGER`
+/// fires again: a worn stick's jitter would otherwise raise one event a frame.
+const AXIS_EVENT_DELTA: f32 = 0.05;
+
+/// One frame's snapshot and the edges it moved past, waiting for [`publish_pad_ui`].
+type PadOutgoing = (GamepadView, Vec<(&'static str, Vec<ScriptValue>)>);
+
+/// The pad as `Benilla.gp` sees it: the last snapshot pushed to the VM, the buttons down and the
+/// desktop pad's name, so the host raises one `GAMEPAD_*` event per edge rather than per frame.
+#[derive(Resource, Default)]
+pub(crate) struct PadUi {
+    last: GamepadView,
+    /// Every button down now, by its profile name; copied into each snapshot.
+    down: Vec<&'static str>,
+    /// The desktop pad's name from its connection event; the phone's bridge names nothing.
+    device: Option<String>,
+    /// The profile file's path, read once: it follows `BENILLA_HOME`, which does not move.
+    profile: Option<Option<String>>,
+    /// This frame's snapshot and edges, pushed by [`publish_pad_ui`] once the poll is done.
+    outgoing: Option<PadOutgoing>,
+}
+
+/// What a row's target is called in `bindings()`: the command's own name, its chord, or the
+/// `mouse:`/`layer:` prefix for the two targets that are not a command.
+fn target_text(target: &Target) -> String {
+    match target {
+        Target::Command(command) => command.clone(),
+        Target::Keys(keys) => chord_text(keys),
+        Target::Mouse(button) => format!("mouse:{}", mouse_name(*button)),
+        Target::Held { layer, .. } => format!("layer:{layer}"),
+    }
+}
+
+/// The profile file's path, `$BENILLA_HOME/pad.txt`; `None` with no config root.
+fn profile_path() -> Option<String> {
+    std::env::var("BENILLA_HOME")
+        .ok()
+        .map(|dir| {
+            std::path::Path::new(&dir)
+                .join(FILE_NAME)
+                .to_string_lossy()
+                .into_owned()
+        })
+}
+
+/// This frame's snapshot and the edges it moved past: a connection, a button, a stick past
+/// [`AXIS_EVENT_DELTA`], a trigger, the resolved layer, the ring's state. The host's
+/// [`publish_pad_ui`] hands them to the VM, which is why this pass holds no Lua state.
+fn snapshot_pad(
+    profile: &PadProfile,
+    mapper: &PadMapper,
+    sample: Option<&PadSample>,
+    ui: &mut PadUi,
+) -> PadOutgoing {
+    // The buttons down: the sample's edges, or none once the pad is gone.
+    match sample {
+        Some(s) => {
+            for button in &s.released {
+                if let Some(name) = button_name(*button) {
+                    ui.down.retain(|d| *d != name);
+                }
+            }
+            for button in &s.pressed {
+                if let Some(name) = button_name(*button) {
+                    if !ui.down.contains(&name) {
+                        ui.down.push(name);
+                    }
+                }
+            }
+        }
+        None => ui.down.clear(),
+    }
+    let (left, right, raw_left, raw_right, lt, rt) = match sample {
+        Some(s) => (
+            crate::synth::dead_zone_rescale(s.left, profile.stick_dead_zone),
+            crate::synth::dead_zone_rescale(s.right, profile.turn_dead_zone),
+            s.left,
+            s.right,
+            s.lt,
+            s.rt,
+        ),
+        None => (Vec2::ZERO, Vec2::ZERO, Vec2::ZERO, Vec2::ZERO, 0.0, 0.0),
+    };
+    let stack = mapper.layer_stack(profile, lt, rt);
+    let layer = stack.first().cloned().unwrap_or_else(|| BASE_LAYER.to_string());
+    let bindings = BUTTON_NAMES
+        .iter()
+        .filter_map(|(button, name)| {
+            profile
+                .binding(&stack, *button)
+                .map(|target| (*name, target_text(target)))
+        })
+        .collect();
+    let profile_file = ui.profile.get_or_insert_with(profile_path).clone();
+    let view = GamepadView {
+        connected: sample.is_some(),
+        device: ui.device.clone(),
+        down: ui.down.clone(),
+        left: (left.x, left.y),
+        right: (right.x, right.y),
+        raw_left: (raw_left.x, raw_left.y),
+        raw_right: (raw_right.x, raw_right.y),
+        lt,
+        rt,
+        layer,
+        bindings,
+        profile: profile_file,
+        revision: profile.revision,
+        radial: mapper.radial_state().map(|selected| RadialView {
+            selected,
+            count: RADIAL_ITEMS.len(),
+        }),
+    };
+    // The edges, one event each, where the value actually moved.
+    let edges = pad_edges(&ui.last, &view);
+    ui.last = view.clone();
+    (view, edges)
+}
+
+/// The `GAMEPAD_*` edges between two snapshots: one event where a value moved, quiet where it did
+/// not, so a stick held still raises nothing.
+fn pad_edges(prev: &GamepadView, view: &GamepadView) -> Vec<(&'static str, Vec<ScriptValue>)> {
+    let mut out = Vec::new();
+    if view.connected != prev.connected {
+        if view.connected {
+            out.push((
+                "GAMEPAD_CONNECTED",
+                vec![match &view.device {
+                    Some(name) => ScriptValue::Str(name.clone()),
+                    None => ScriptValue::Nil,
+                }],
+            ));
+        } else {
+            out.push(("GAMEPAD_DISCONNECTED", vec![]));
+        }
+    }
+    for name in &view.down {
+        if !prev.down.contains(name) {
+            out.push((
+                "GAMEPAD_BUTTON_DOWN",
+                vec![ScriptValue::Str((*name).to_string())],
+            ));
+        }
+    }
+    for name in &prev.down {
+        if !view.down.contains(name) {
+            out.push((
+                "GAMEPAD_BUTTON_UP",
+                vec![ScriptValue::Str((*name).to_string())],
+            ));
+        }
+    }
+    for (axis, now, before) in [
+        ("left", view.left, prev.left),
+        ("right", view.right, prev.right),
+    ] {
+        if (now.0 - before.0).abs() > AXIS_EVENT_DELTA || (now.1 - before.1).abs() > AXIS_EVENT_DELTA
+        {
+            out.push((
+                "GAMEPAD_STICK",
+                vec![
+                    ScriptValue::Str(axis.to_string()),
+                    ScriptValue::Number(f64::from(now.0)),
+                    ScriptValue::Number(f64::from(now.1)),
+                ],
+            ));
+        }
+    }
+    for (name, now, before) in [("lt", view.lt, prev.lt), ("rt", view.rt, prev.rt)] {
+        if (now - before).abs() > AXIS_EVENT_DELTA {
+            out.push((
+                "GAMEPAD_TRIGGER",
+                vec![
+                    ScriptValue::Str(name.to_string()),
+                    ScriptValue::Number(f64::from(now)),
+                ],
+            ));
+        }
+    }
+    if view.layer != prev.layer {
+        out.push((
+            "GAMEPAD_LAYER_CHANGED",
+            vec![ScriptValue::Str(view.layer.clone())],
+        ));
+    }
+    match (&prev.radial, &view.radial) {
+        (None, Some(r)) => out.push((
+            "GAMEPAD_RADIAL_OPEN",
+            vec![ScriptValue::Int(r.count as i64)],
+        )),
+        (Some(_), None) => out.push((
+            "GAMEPAD_RADIAL_CLOSE",
+            vec![match prev.radial.and_then(|r| r.selected) {
+                Some(i) => ScriptValue::Int(i as i64 + 1),
+                None => ScriptValue::Nil,
+            }],
+        )),
+        (Some(p), Some(r)) if p.selected != r.selected => out.push((
+            "GAMEPAD_RADIAL_SELECT",
+            vec![
+                match r.selected {
+                    Some(i) => ScriptValue::Int(i as i64 + 1),
+                    None => ScriptValue::Nil,
+                },
+                match r.selected {
+                    Some(i) => ScriptValue::Str(RADIAL_ITEMS[i].0.to_string()),
+                    None => ScriptValue::Nil,
+                },
+            ],
+        )),
+        _ => {}
+    }
+    out
+}
+
+/// Publish this frame's pad input: the command layer's holds and taps, the keyboard edges a
+/// `key` row asks for, and the mouse clicks a `mouse` row or the pad's own pointer asks for.
+#[allow(clippy::too_many_arguments)]
 fn poll_pad(
     profile: Res<PadProfile>,
     mut mapper: ResMut<PadMapper>,
+    mut pointer: ResMut<PadPointer>,
+    mut ui: ResMut<PadUi>,
     axis: Option<Res<Axis<GamepadAxis>>>,
     buttons: Option<Res<ButtonInput<GamepadButton>>>,
+    gamepads: Query<Entity, With<Gamepad>>,
+    mut connections: MessageReader<GamepadConnectionEvent>,
+    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
     time: Res<Time>,
     mut synth: ResMut<Synth>,
     mut look: ResMut<crate::touch::TouchLook>,
+    mut vm: ResMut<crate::touch::vmouse::VirtualMouse>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut key_events: MessageWriter<KeyboardInput>,
 ) {
-    // The desktop pair first (it reports nothing off the desktop), then the phone's bridge.
-    // Either may report no pad this frame, which keeps the command layer untouched — a pad that
-    // is not there asks for nothing.
-    let sample =
-        desktop_sample(axis.as_deref(), buttons.as_deref()).or_else(crate::android_pad::sample);
+    // The desktop pad names itself once, at its connection; the phone's bridge has no name.
+    for event in connections.read() {
+        match &event.connection {
+            GamepadConnection::Connected { name, .. } => ui.device = Some(name.clone()),
+            GamepadConnection::Disconnected => ui.device = None,
+        }
+    }
+    // The desktop pair when Bevy has a pad entity, else the phone's bridge: the axis resources
+    // exist on every desktop whether or not a pad is plugged in, so the entity is what says "a
+    // pad". Either may report none, which keeps the command layer untouched — a pad that is not
+    // there asks for nothing.
+    let sample = if gamepads.is_empty() {
+        crate::android_pad::sample()
+    } else {
+        desktop_sample(axis.as_deref(), buttons.as_deref())
+    };
     let Some(sample) = sample else {
+        ui.outgoing = Some(snapshot_pad(&profile, &mapper, None, &mut ui));
         return;
     };
+    let win = windows
+        .single()
+        .map(|w| Vec2::new(w.width(), w.height()))
+        .unwrap_or(Vec2::new(1280.0, 720.0));
+    // What `Benilla.gp.pointer` asked of the pad, applied where the window is known: an add-on's
+    // own ring raises the hand its stick steers, so the player need not press its button first.
+    match pointer.take_request() {
+        Some(true) => pointer.raise(win),
+        Some(false) => pointer.lower(&mut vm),
+        None => {}
+    }
+    if pointer.step(&profile, &sample, time.delta_secs(), win, &mut vm) {
+        // The pointer has the pad: the right stick aims it and south/east click at it, so no
+        // binding runs this frame. The left stick keeps walking, as it does under the ring — and
+        // any key a row was holding comes up, since nothing restates it from here on.
+        for key in std::mem::take(&mut mapper.keys).iter().rev() {
+            key_edge(*key, false, &mut keys, &mut key_events);
+        }
+        mapper.let_go();
+        let left = crate::synth::dead_zone_rescale(sample.left, profile.stick_dead_zone);
+        if left != Vec2::ZERO {
+            synth.analog(left);
+        }
+        ui.outgoing = Some(snapshot_pad(&profile, &mapper, Some(&sample), &mut ui));
+        return;
+    }
     let frame = mapper.poll(&sample, &profile, time.delta_secs());
     if let Some(v) = frame.analog {
         synth.analog(v);
@@ -653,11 +1287,225 @@ fn poll_pad(
         look.active = true;
         look.finger_count += 1;
     }
-    for command in frame.held {
-        synth.hold(command);
+    // A `mouse` row without the pad's pointer clicks at the OS cursor, which is where a desktop
+    // player sees it; with no cursor there is no point to click, so the row does nothing.
+    let click_at = windows.single().ok().and_then(|w| w.cursor_position());
+    let mut now: Vec<KeyCode> = Vec::new();
+    for target in &frame.held {
+        match target {
+            Target::Command(command) => synth.hold(command),
+            Target::Keys(keys) => now.extend(keys.iter().copied()),
+            Target::Held { keys, .. } => now.extend(keys.iter().copied()),
+            Target::Mouse(_) => {}
+        }
     }
-    for command in frame.taps {
-        synth.tap(command);
+    for target in &frame.taps {
+        match target {
+            Target::Command(command) => synth.tap(command),
+            // A click inside one frame is the chord's press and release: down in the order
+            // written, up in the reverse, as `steamlike` injects a chord.
+            Target::Keys(chord) | Target::Held { keys: chord, .. } => {
+                for key in chord {
+                    key_edge(*key, true, &mut keys, &mut key_events);
+                }
+                for key in chord.iter().rev() {
+                    key_edge(*key, false, &mut keys, &mut key_events);
+                }
+            }
+            Target::Mouse(button) => {
+                if let Some(at) = click_at {
+                    vm.tap(at, *button);
+                }
+            }
+        }
+    }
+    // The held keys' edges: what the pad let go of this frame comes up (in the reverse of the
+    // order it went down), what it took comes down, and a key it kept holding sends nothing (the
+    // dispatch latches its own held state).
+    for key in mapper
+        .keys
+        .iter()
+        .rev()
+        .filter(|k| !now.contains(k))
+        .copied()
+        .collect::<Vec<_>>()
+    {
+        key_edge(key, false, &mut keys, &mut key_events);
+    }
+    for key in now
+        .iter()
+        .filter(|k| !mapper.keys.contains(*k))
+        .copied()
+        .collect::<Vec<_>>()
+    {
+        key_edge(key, true, &mut keys, &mut key_events);
+    }
+    mapper.keys = now;
+    ui.outgoing = Some(snapshot_pad(&profile, &mapper, Some(&sample), &mut ui));
+}
+
+/// Hand this frame's pad snapshot to `Benilla.gp` and fire the edges it moved past, with the
+/// `World` lent: a `GAMEPAD_*` handler may call any verb, as the reference's handler can. Called by
+/// [`crate::synth::apply`], which already lends the `World` this frame — so the pad adds no holder
+/// and no order of its own. A host with no VM lends nothing and drops the snapshot.
+pub(crate) fn publish_pad(world: &mut World) {
+    let Some((view, edges)) = world
+        .get_resource_mut::<PadUi>()
+        .and_then(|mut ui| ui.outgoing.take())
+    else {
+        return;
+    };
+    crate::ui_script::safe_world::lend(world, |script| {
+        for (event, args) in edges {
+            script.fire_event(event, args);
+        }
+        script.set_gamepad(view);
+    });
+}
+
+/// One keyboard key's edge, as the OS would send it: the [`KeyboardInput`] message the binding
+/// dispatch's edges read, and the [`ButtonInput`] state the held-state readers read.
+fn key_edge(
+    key: KeyCode,
+    down: bool,
+    keys: &mut ButtonInput<KeyCode>,
+    events: &mut MessageWriter<KeyboardInput>,
+) {
+    if down {
+        keys.press(key);
+    } else {
+        keys.release(key);
+    }
+    events.write(KeyboardInput {
+        key_code: key,
+        logical_key: Key::Unidentified(NativeKey::Unidentified),
+        state: if down {
+            ButtonState::Pressed
+        } else {
+            ButtonState::Released
+        },
+        text: None,
+        repeat: false,
+        window: Entity::PLACEHOLDER,
+    });
+}
+
+/// How fast a fully deflected stick walks the pad's pointer, in logical px per second.
+const POINTER_PX_PER_SEC: f32 = 1400.0;
+
+/// The pad's own pointer: the hand a profile's `mouse` rows click with, and the one a `pointer`
+/// row raises. It is the same synthetic mouse a touch tap is ([`crate::touch::vmouse`]), so the
+/// world's pick, an interface button and an add-on's frame all answer it alike; a device that
+/// shows no cursor of its own draws it with the game's art ([`crate::cursor`]).
+#[derive(Resource, Debug, Default)]
+pub(crate) struct PadPointer {
+    /// Where it is, window logical px, y-down. `None` until it is first raised.
+    pub(crate) pos: Option<Vec2>,
+    /// It is up: the right stick aims it instead of the camera, and south/east click at it.
+    pub(crate) engaged: bool,
+    /// An add-on raised it (`Benilla.gp.pointer(true)`), not the player's button: a profile that
+    /// loses its button must not lower a hand its owner still wants.
+    requested: bool,
+    /// What an add-on asked for since the last poll, taken there where the window is known.
+    pending: Option<bool>,
+    /// Which of its two buttons are down, south then east: a toggle-off mid-drag has to let go of
+    /// them, or the game keeps the button pressed with no hand behind it.
+    down: [bool; 2],
+}
+
+impl PadPointer {
+    /// An add-on asked for the hand (`Benilla.gp.pointer`): kept until the next poll applies it,
+    /// inside the call that asked, so a ring raises its cursor as it opens.
+    pub(crate) fn request(&mut self, on: bool) {
+        self.pending = Some(on);
+    }
+
+    /// What an add-on asked since the last poll, taken.
+    fn take_request(&mut self) -> Option<bool> {
+        self.pending.take()
+    }
+
+    /// Raise it where the player left it, or the middle of the window the first time.
+    fn raise(&mut self, win: Vec2) {
+        self.requested = true;
+        self.engaged = true;
+        self.pos.get_or_insert(win * 0.5);
+    }
+
+    /// One frame of the pointer — the toggle, the aim and the clicks — and whether it holds the pad
+    /// this frame.
+    fn step(
+        &mut self,
+        profile: &PadProfile,
+        sample: &PadSample,
+        dt: f32,
+        win: Vec2,
+        vm: &mut crate::touch::vmouse::VirtualMouse,
+    ) -> bool {
+        match profile.pointer_button {
+            Some(toggle) => {
+                if sample.pressed.contains(&toggle) {
+                    self.engaged = !self.engaged;
+                    if self.engaged {
+                        // Raised at the middle of the screen the first time, then wherever it was
+                        // left.
+                        self.pos.get_or_insert(win * 0.5);
+                    } else {
+                        // The hand is gone, so the pointer it stood for is too — the same exit a
+                        // touch finger's lift queues.
+                        self.lower(vm);
+                    }
+                }
+            }
+            // A profile that lost its button also loses the pointer — unless an add-on raised it,
+            // which owns its hand until it says otherwise.
+            None if self.engaged && !self.requested => self.lower(vm),
+            None => {}
+        }
+        if !self.engaged {
+            return false;
+        }
+        let pole = self.pos.get_or_insert(win * 0.5);
+        let stick = crate::synth::dead_zone_rescale(sample.right, profile.turn_dead_zone);
+        if stick != Vec2::ZERO {
+            // The right stick's `+y` is up; the pointer's is down the screen.
+            *pole = (*pole + Vec2::new(stick.x, -stick.y) * POINTER_PX_PER_SEC * dt)
+                .clamp(Vec2::ZERO, win);
+            vm.aim(*pole);
+        }
+        // The clicks: south is the left button, east the right. A press holds it down until the
+        // release, so a drag (a click-and-hold) is a button held, as it is on a mouse.
+        for (i, (pad, button)) in [
+            (GamepadButton::South, MouseButton::Left),
+            (GamepadButton::East, MouseButton::Right),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if sample.pressed.contains(&pad) {
+                self.down[i] = true;
+                vm.press(*pole, button, true);
+            }
+            if sample.released.contains(&pad) {
+                self.down[i] = false;
+                vm.press(*pole, button, false);
+            }
+        }
+        true
+    }
+
+    /// Put the pointer down: let go of any button it was holding, then queue its exit. A drag cut
+    /// short by the toggle would otherwise leave the game's button pressed for ever.
+    fn lower(&mut self, vm: &mut crate::touch::vmouse::VirtualMouse) {
+        self.engaged = false;
+        self.requested = false;
+        let at = self.pos.unwrap_or(Vec2::ZERO);
+        for (i, button) in [MouseButton::Left, MouseButton::Right].into_iter().enumerate() {
+            if std::mem::take(&mut self.down[i]) {
+                vm.press(at, button, false);
+            }
+        }
+        vm.clear();
     }
 }
 
@@ -707,6 +1555,131 @@ mod tests {
         mapper.poll(sample, profile, 0.016)
     }
 
+    /// A command target, the common case in these tests.
+    fn cmd(command: &str) -> Target {
+        Target::Command(command.to_string())
+    }
+
+    /// The layer list a press with nothing held resolves in.
+    fn base() -> Vec<String> {
+        vec![BASE_LAYER.to_string()]
+    }
+
+    /// A connected snapshot with one button down, a leaned stick, a layer and the ring up.
+    fn ui_view() -> GamepadView {
+        GamepadView {
+            connected: true,
+            down: vec!["south"],
+            left: (0.6, 0.0),
+            layer: "lt".to_string(),
+            radial: Some(RadialView {
+                selected: Some(2),
+                count: RADIAL_ITEMS.len(),
+            }),
+            ..GamepadView::default()
+        }
+    }
+
+    /// One snapshot to the next raises one event an edge, in a fixed order, and nothing where the
+    /// value did not move — a held stick and a pad standing still are the same frame twice.
+    #[test]
+    fn the_snapshots_edges_are_one_event_each() {
+        let names = |edges: &[(&'static str, Vec<ScriptValue>)]| -> Vec<&'static str> {
+            edges.iter().map(|(event, _)| *event).collect()
+        };
+        let off = GamepadView::default();
+        let on = ui_view();
+        assert_eq!(
+            names(&pad_edges(&off, &on)),
+            vec![
+                "GAMEPAD_CONNECTED",
+                "GAMEPAD_BUTTON_DOWN",
+                "GAMEPAD_STICK",
+                "GAMEPAD_LAYER_CHANGED",
+                "GAMEPAD_RADIAL_OPEN",
+            ]
+        );
+        assert!(pad_edges(&on, &on).is_empty());
+        let back = pad_edges(&on, &off);
+        assert_eq!(
+            names(&back),
+            vec![
+                "GAMEPAD_DISCONNECTED",
+                "GAMEPAD_BUTTON_UP",
+                "GAMEPAD_STICK",
+                "GAMEPAD_LAYER_CHANGED",
+                "GAMEPAD_RADIAL_CLOSE",
+            ]
+        );
+        // The close names the entry the ring was on, 1-based as Lua indexes it.
+        assert_eq!(back[4].1, vec![ScriptValue::Int(3)]);
+    }
+
+    /// A stick's jitter and a trigger's tremor under the threshold raise nothing; a real move
+    /// raises one event.
+    #[test]
+    fn a_value_inside_the_event_delta_raises_nothing() {
+        let a = ui_view();
+        let mut b = a.clone();
+        b.left = (0.62, 0.03);
+        assert!(pad_edges(&a, &b).is_empty());
+        b.lt = 0.6;
+        let edges = pad_edges(&a, &b);
+        assert_eq!(edges.len(), 1, "only the trigger moved: {edges:?}");
+        assert_eq!(edges[0].0, "GAMEPAD_TRIGGER");
+    }
+
+    /// What `layer()` answers is the press's own stack: a held `switch` first, the trigger's layer
+    /// under it, `base` last.
+    #[test]
+    fn the_layer_stack_is_what_gp_answers() {
+        let mut profile = PadProfile::default();
+        profile.apply_line("switch dpadup layerone");
+        let mut mapper = PadMapper::default();
+        let mut pressed = sample();
+        pressed.pressed.push(GamepadButton::DPadUp);
+        mapper.poll(&pressed, &profile, 0.016);
+        assert_eq!(
+            mapper.layer_stack(&profile, 0.0, 0.0),
+            vec!["layerone".to_string(), BASE_LAYER.to_string()]
+        );
+        assert_eq!(
+            mapper.layer_stack(&profile, 0.9, 0.0),
+            vec![
+                "layerone".to_string(),
+                "lt".to_string(),
+                BASE_LAYER.to_string()
+            ]
+        );
+        let mut released = sample();
+        released.released.push(GamepadButton::DPadUp);
+        mapper.poll(&released, &profile, 0.016);
+        assert_eq!(mapper.layer_stack(&profile, 0.0, 0.0), base());
+    }
+
+    /// An add-on's `Benilla.gp.pointer(true)` raises the pointer, and the pad button's absence
+    /// must not lower it: a ring that wants a cursor keeps its hand until it says otherwise.
+    #[test]
+    fn an_addons_pointer_holds_the_stick_without_a_profile_button() {
+        let mut pointer = PadPointer::default();
+        let mut vm = crate::touch::vmouse::VirtualMouse::default();
+        let win = Vec2::new(1280.0, 720.0);
+        pointer.raise(win);
+        let profile = PadProfile {
+            pointer_button: None,
+            ..PadProfile::default()
+        };
+        let sample = sample();
+        assert!(
+            pointer.step(&profile, &sample, 0.016, win, &mut vm),
+            "the add-on's hand holds the pad with no button behind it"
+        );
+        assert_eq!(pointer.pos, Some(win * 0.5));
+        pointer.lower(&mut vm);
+        assert!(!pointer.engaged);
+        assert!(!pointer.step(&profile, &sample, 0.016, win, &mut vm));
+    }
+
     /// The default profile binds the four faces and the two menu buttons, as the stock keys'
     /// commands do — a new face button must choose its command here rather than be dropped.
     #[test]
@@ -720,10 +1693,15 @@ mod tests {
             (GamepadButton::Start, "TOGGLEGAMEMENU"),
             (GamepadButton::Select, "TOGGLEBACKPACK"),
         ] {
-            assert_eq!(profile.binding(Layer::Base, button), Some(command));
+            assert_eq!(profile.binding(&base(), button), Some(&cmd(command)));
         }
-        assert_eq!(profile.binding(Layer::Base, GamepadButton::DPadUp), None);
+        assert_eq!(profile.binding(&base(), GamepadButton::DPadUp), None);
         assert_eq!(profile.radial_button, None);
+        assert_eq!(
+            profile.pointer_button,
+            Some(GamepadButton::RightThumb),
+            "the pointer is a click of the right stick, which nothing else uses"
+        );
     }
 
     /// A file's lines override per line: the dead zones, a rebind (last line wins), a command the
@@ -740,7 +1718,7 @@ mod tests {
             "bind dpadup TOGGLEAUTHORMBARPLACEHOLDER",
             "nonsense 1 2 3",
             "bind nosuchbutton JUMP",
-            "bind nosuchlayer south JUMP",
+            "bind lt nosuchbutton JUMP",
         ] {
             profile.apply_line(line);
         }
@@ -748,17 +1726,17 @@ mod tests {
         assert!((profile.turn_dead_zone - 0.25).abs() < f32::EPSILON);
         assert!((profile.trigger_dead_zone - 0.5).abs() < f32::EPSILON);
         assert_eq!(
-            profile.binding(Layer::Base, GamepadButton::South),
-            Some("TARGETNEARESTENEMY"),
+            profile.binding(&base(), GamepadButton::South),
+            Some(&cmd("TARGETNEARESTENEMY")),
             "the last line for a button wins, upper-cased"
         );
         assert_eq!(
-            profile.binding(Layer::Base, GamepadButton::East),
-            Some("TOGGLESHEATH")
+            profile.binding(&base(), GamepadButton::East),
+            Some(&cmd("TOGGLESHEATH"))
         );
         assert_eq!(
-            profile.binding(Layer::Base, GamepadButton::DPadUp),
-            Some("TOGGLEAUTHORMBARPLACEHOLDER")
+            profile.binding(&base(), GamepadButton::DPadUp),
+            Some(&cmd("TOGGLEAUTHORMBARPLACEHOLDER"))
         );
     }
 
@@ -770,19 +1748,75 @@ mod tests {
         profile.apply_line("bind lt west MULTIACTIONBAR1BUTTON3");
         profile.apply_line("radial start");
         assert_eq!(
-            profile.binding(Layer::Lt, GamepadButton::West),
-            Some("MULTIACTIONBAR1BUTTON3")
+            profile.binding(&profile.layers(&[], Some("lt")), GamepadButton::West),
+            Some(&cmd("MULTIACTIONBAR1BUTTON3"))
         );
         assert_eq!(
-            profile.binding(Layer::Base, GamepadButton::West),
-            Some("SITORSTAND")
+            profile.binding(&base(), GamepadButton::West),
+            Some(&cmd("SITORSTAND"))
         );
         assert_eq!(
-            profile.binding(Layer::Both, GamepadButton::West),
-            Some("SITORSTAND"),
+            profile.binding(&profile.layers(&[], Some("both")), GamepadButton::West),
+            Some(&cmd("SITORSTAND")),
             "an unremapped layer falls back to base"
         );
         assert_eq!(profile.radial_button, Some(GamepadButton::Start));
+    }
+
+    /// `key` rows take a key or a chord, `mouse` rows a button, and a layer of the player's own is
+    /// as good as a built-in one.
+    #[test]
+    fn key_mouse_and_named_layers_parse() {
+        let mut profile = PadProfile::default();
+        for line in [
+            "key north f1",
+            "key lt north ctrl-shift-3",
+            "mouse west left",
+            "mouse lt west right",
+            "pointer rightthumb",
+            // A name of the player's own, seated by a switch.
+            "switch dpadup Layer1",
+            "key Layer1 south num1",
+        ] {
+            profile.apply_line(line);
+        }
+        assert_eq!(
+            profile.binding(&base(), GamepadButton::North),
+            Some(&Target::Keys(vec![KeyCode::F1]))
+        );
+        assert_eq!(
+            profile.binding(
+                &profile.layers(&[], Some("lt")),
+                GamepadButton::North
+            ),
+            Some(&Target::Keys(vec![
+                KeyCode::ControlLeft,
+                KeyCode::ShiftLeft,
+                KeyCode::Digit3
+            ]))
+        );
+        assert_eq!(
+            profile.binding(&base(), GamepadButton::West),
+            Some(&Target::Mouse(MouseButton::Left))
+        );
+        assert_eq!(profile.pointer_button, Some(GamepadButton::RightThumb));
+        let switched = profile.layers(&[(GamepadButton::DPadUp, "Layer1".to_string())], None);
+        assert_eq!(switched, vec!["Layer1".to_string(), BASE_LAYER.to_string()]);
+        assert_eq!(
+            profile.binding(&switched, GamepadButton::South),
+            Some(&Target::Keys(vec![KeyCode::Numpad1])),
+            "a switched layer's own row wins over the base layer's"
+        );
+        assert_eq!(
+            profile.binding(&switched, GamepadButton::West),
+            Some(&Target::Mouse(MouseButton::Left)),
+            "a button a layer does not remap keeps working"
+        );
+        assert_eq!(
+            profile.binding(&base(), GamepadButton::South),
+            Some(&cmd("JUMP")),
+            "the base layer is still the base layer"
+        );
     }
 
     /// A dead zone outside the sensible range is clamped rather than taken, so a hand edit cannot
@@ -799,8 +1833,9 @@ mod tests {
     }
 
     /// The file and the profile speak the same language: what [`PadProfile::to_text`] writes,
-    /// [`PadProfile::apply_line`] reads back — layer tags, upper-cased commands and the ring's
-    /// button included, and the commented `radial` hint of an unbound ring reads as nothing.
+    /// [`PadProfile::apply_line`] reads back — layer tags, upper-cased commands, keys, chords,
+    /// mouse clicks, switches, and the ring's and pointer's buttons included — and the commented
+    /// hints of an unbound ring and pointer read as nothing.
     #[test]
     fn the_profile_round_trips_through_its_text() {
         let mut profile = PadProfile::default();
@@ -810,7 +1845,15 @@ mod tests {
             "trigger 0.4",
             "bind lt west ACTIONBUTTON1",
             "bind both dpadup ACTIONBUTTON2",
+            "key north f1",
+            "key lt north ctrl-shift-3",
+            "key Layer1 south num1",
+            "mouse west left",
+            "mouse lt west right",
+            "switch dpadup Layer1",
+            "switch dpadleft Layer2 ctrl",
             "radial start",
+            "pointer rightthumb",
         ] {
             profile.apply_line(line);
         }
@@ -818,28 +1861,54 @@ mod tests {
         for line in profile.to_text().lines() {
             back.apply_line(line);
         }
-        assert_eq!(back.rows, profile.rows);
+        assert_eq!(
+            back.to_text(),
+            profile.to_text(),
+            "the file the profile writes is the file it reads"
+        );
         assert!((back.stick_dead_zone - 0.25).abs() < f32::EPSILON);
         assert!((back.turn_dead_zone - 0.3).abs() < f32::EPSILON);
         assert!((back.trigger_dead_zone - 0.4).abs() < f32::EPSILON);
         assert_eq!(back.radial_button, Some(GamepadButton::Start));
+        assert_eq!(back.pointer_button, Some(GamepadButton::RightThumb));
 
         let defaults = PadProfile::default();
         let mut back = PadProfile::default();
         for line in defaults.to_text().lines() {
             back.apply_line(line);
         }
-        assert_eq!(back.rows, defaults.rows);
+        assert_eq!(back.to_text(), defaults.to_text());
         assert_eq!(back.radial_button, None, "the hint is a comment, not a bind");
+        assert_eq!(back.pointer_button, defaults.pointer_button);
     }
 
-    /// The triggers select a layer; the ring's wedges run clockwise from the top.
+    /// The triggers select a layer under whatever `switch` rows hold, base always last; the ring's
+    /// wedges run clockwise from the top.
     #[test]
     fn layers_and_wedges_follow_the_pad() {
-        assert_eq!(Layer::of(false, false), Layer::Base);
-        assert_eq!(Layer::of(true, false), Layer::Lt);
-        assert_eq!(Layer::of(false, true), Layer::Rt);
-        assert_eq!(Layer::of(true, true), Layer::Both);
+        let profile = PadProfile::default();
+        assert_eq!(profile.layers(&[], None), base());
+        assert_eq!(
+            profile.layers(&[], Some("lt")),
+            vec!["lt".to_string(), BASE_LAYER.to_string()]
+        );
+        // The most recently activated layer is resolved first: a switch pressed under a trigger
+        // wins over the trigger's own layer.
+        assert_eq!(
+            profile.layers(
+                &[
+                    (GamepadButton::DPadUp, "Layer1".to_string()),
+                    (GamepadButton::DPadLeft, "Layer2".to_string()),
+                ],
+                Some("rt")
+            ),
+            vec![
+                "Layer2".to_string(),
+                "Layer1".to_string(),
+                "rt".to_string(),
+                BASE_LAYER.to_string()
+            ]
+        );
         assert_eq!(radial_index(Vec2::new(0.0, 1.0), 4), 0);
         assert_eq!(radial_index(Vec2::new(1.0, 0.0), 4), 1);
         assert_eq!(radial_index(Vec2::new(0.0, -1.0), 4), 2);
@@ -884,13 +1953,13 @@ mod tests {
         s.lt = 0.9;
         s.pressed.push(GamepadButton::West);
         let frame = poll(&mut mapper, &profile, &s);
-        assert_eq!(frame.held, vec!["MULTIACTIONBAR1BUTTON3".to_string()]);
+        assert_eq!(frame.held, vec![cmd("MULTIACTIONBAR1BUTTON3")]);
         s.lt = 0.0;
         s.pressed.clear();
         let frame = poll(&mut mapper, &profile, &s);
         assert_eq!(
             frame.held,
-            vec!["MULTIACTIONBAR1BUTTON3".to_string()],
+            vec![cmd("MULTIACTIONBAR1BUTTON3")],
             "the trigger's release is not the button's"
         );
         s.released.push(GamepadButton::West);
@@ -908,7 +1977,7 @@ mod tests {
         s.pressed.push(GamepadButton::South);
         s.released.push(GamepadButton::South);
         let frame = poll(&mut mapper, &profile, &s);
-        assert_eq!(frame.taps, vec!["JUMP".to_string()]);
+        assert_eq!(frame.taps, vec![cmd("JUMP")]);
         assert!(frame.held.is_empty());
     }
 
@@ -934,7 +2003,7 @@ mod tests {
         s.released.push(GamepadButton::Start);
         let frame = poll(&mut mapper, &profile, &s);
         let n = RADIAL_ITEMS.len();
-        assert_eq!(frame.taps, vec![RADIAL_ITEMS[n / 4].1.to_string()]);
+        assert_eq!(frame.taps, vec![cmd(RADIAL_ITEMS[n / 4].1)]);
     }
 
     /// A tap leaves the ring up: the d-pad steps it and the south button picks, the east one
@@ -956,7 +2025,7 @@ mod tests {
         poll(&mut mapper, &profile, &s);
         s.pressed.clear();
         let frame = poll(&mut mapper, &profile, &s);
-        assert_eq!(frame.held, Vec::<String>::new(), "a step presses nothing");
+        assert_eq!(frame.held, Vec::<Target>::new(), "a step presses nothing");
         s.pressed.push(GamepadButton::East);
         let frame = poll(&mut mapper, &profile, &s);
         assert!(frame.taps.is_empty(), "east cancels without picking");
@@ -965,7 +2034,7 @@ mod tests {
         s.released.push(GamepadButton::East);
         s.pressed.push(GamepadButton::South);
         let frame = poll(&mut mapper, &profile, &s);
-        assert_eq!(frame.held, vec!["JUMP".to_string()]);
+        assert_eq!(frame.held, vec![cmd("JUMP")]);
     }
 
     /// The south button picks the stepped highlight, which is the first entry after one step.
@@ -987,6 +2056,107 @@ mod tests {
         poll(&mut mapper, &profile, &s);
         s.pressed.push(GamepadButton::South);
         let frame = poll(&mut mapper, &profile, &s);
-        assert_eq!(frame.taps, vec![RADIAL_ITEMS[0].1.to_string()]);
+        assert_eq!(frame.taps, vec![cmd(RADIAL_ITEMS[0].1)]);
+    }
+
+    /// A `switch` row holds its layer for as long as its button is down: a button pressed under it
+    /// resolves there, and letting the switch go does not take a press it already made with it.
+    #[test]
+    fn a_switch_holds_its_layer_while_the_button_is_down() {
+        let mut profile = PadProfile::default();
+        profile.apply_line("switch dpadup Layer1");
+        profile.apply_line("key Layer1 south num1");
+        let mut mapper = PadMapper::default();
+        let mut s = sample();
+        s.pressed.push(GamepadButton::DPadUp);
+        let frame = poll(&mut mapper, &profile, &s);
+        assert!(
+            frame.held.is_empty() && frame.taps.is_empty(),
+            "a switch is a layer, not a press"
+        );
+        s.pressed.clear();
+        s.pressed.push(GamepadButton::South);
+        let frame = poll(&mut mapper, &profile, &s);
+        assert_eq!(frame.held, vec![Target::Keys(vec![KeyCode::Numpad1])]);
+        // The switch comes up first: the key it was pressed under keeps its resolution.
+        s.pressed.clear();
+        s.released.push(GamepadButton::DPadUp);
+        let frame = poll(&mut mapper, &profile, &s);
+        assert_eq!(frame.held, vec![Target::Keys(vec![KeyCode::Numpad1])]);
+        // A press made after the switch is gone is the base layer's again.
+        s.released.clear();
+        s.released.push(GamepadButton::South);
+        let frame = poll(&mut mapper, &profile, &s);
+        assert!(frame.held.is_empty(), "the key came up with its button");
+        s.released.clear();
+        s.pressed.push(GamepadButton::South);
+        let frame = poll(&mut mapper, &profile, &s);
+        assert_eq!(frame.held, vec![cmd("JUMP")]);
+    }
+
+    /// A `switch` row's chord is held for as long as the layer is, which is how a profile spells
+    /// a held modifier: the layer arrives with `ctrl` down and leaves with it up.
+    #[test]
+    fn a_switch_chord_is_held_with_its_layer() {
+        let mut profile = PadProfile::default();
+        profile.apply_line("switch dpadleft Layer2 ctrl");
+        let mut mapper = PadMapper::default();
+        let mut s = sample();
+        s.pressed.push(GamepadButton::DPadLeft);
+        let frame = poll(&mut mapper, &profile, &s);
+        assert_eq!(
+            frame.held,
+            vec![Target::Keys(vec![KeyCode::ControlLeft])],
+            "the switch's chord is a key hold, not a layer entry of its own"
+        );
+        s.pressed.clear();
+        s.released.push(GamepadButton::DPadLeft);
+        let frame = poll(&mut mapper, &profile, &s);
+        assert!(frame.held.is_empty(), "the modifier comes up with the layer");
+    }
+
+    /// A `mouse` row is a click: the frame it is pressed in, both halves, never a hold — the
+    /// hold form is the pad's own pointer, where a button held is a drag.
+    #[test]
+    fn a_mouse_row_is_a_click_not_a_hold() {
+        let mut profile = PadProfile::default();
+        profile.apply_line("mouse west left");
+        let mut mapper = PadMapper::default();
+        let mut s = sample();
+        s.pressed.push(GamepadButton::West);
+        let frame = poll(&mut mapper, &profile, &s);
+        assert_eq!(frame.taps, vec![Target::Mouse(MouseButton::Left)]);
+        assert!(frame.held.is_empty(), "a click is both halves, not a hold");
+    }
+
+    /// The pointer's button toggles it, the right stick walks it inside the window, and a second
+    /// press puts it down again.
+    #[test]
+    fn the_pointer_toggles_and_the_right_stick_aims_it() {
+        let mut profile = PadProfile::default();
+        profile.apply_line("pointer rightthumb");
+        let mut pointer = PadPointer::default();
+        let mut vm = crate::touch::vmouse::VirtualMouse::default();
+        let win = Vec2::new(1000.0, 500.0);
+        let mut s = sample();
+        assert!(
+            !pointer.step(&profile, &s, 0.016, win, &mut vm),
+            "nothing holds the pad until the toggle"
+        );
+        s.pressed.push(GamepadButton::RightThumb);
+        assert!(
+            pointer.step(&profile, &s, 0.016, win, &mut vm),
+            "the toggle raises it"
+        );
+        assert_eq!(pointer.pos, Some(win * 0.5), "raised at the middle");
+        s.pressed.clear();
+        s.right = Vec2::new(1.0, 0.0);
+        pointer.step(&profile, &s, 0.5, win, &mut vm);
+        let at = pointer.pos.expect("up");
+        assert!(at.x > win.x * 0.5, "the stick walks it right");
+        assert!(at.x <= win.x && at.y <= win.y, "and it stays in the window");
+        s.right = Vec2::ZERO;
+        s.pressed.push(GamepadButton::RightThumb);
+        assert!(!pointer.step(&profile, &s, 0.016, win, &mut vm), "and back down");
     }
 }

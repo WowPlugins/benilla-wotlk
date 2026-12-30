@@ -228,7 +228,7 @@ fn open_from_overlay(
 /// skips them whole — see the module doc), so the buffer takes the characters and the editing
 /// keys directly. Press edges only, repeats included: a held Backspace erases steadily, as it
 /// would in any field.
-fn take_typed(
+pub(crate) fn take_typed(
     mut settings: ResMut<AndroidSettings>,
     mut keys: MessageReader<KeyboardInput>,
     mut requests: MessageWriter<crate::android_keyboard::SoftKeyboardRequest>,
