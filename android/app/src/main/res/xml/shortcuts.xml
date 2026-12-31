@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The app icon's long-press shortcuts.
+
+  One entry, the pad mapping page, and its intent names `com.benilla.wotlk.MappingEditActivity`
+  outright. That is the whole point: a shortcut cannot be resolved to the wrong activity, while a
+  second launcher icon in the same package can — the launcher sends a bare `ACTION_MAIN` and the
+  system has to pick one of the two, which it does not do consistently.
+
+  No icon is given on purpose: the platform then falls back to the application's own, which is what
+  a shortcut for a screen inside the app should look like.
+-->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:enabled="true"
+        android:shortcutId="pad_mapping"
+        android:shortcutLongLabel="@string/pad_title"
+        android:shortcutShortLabel="@string/pad_title">
+        <intent
+            android:action="android.intent.action.MAIN"
+            android:targetClass="com.benilla.wotlk.MappingEditActivity"
+            android:targetPackage="com.benilla.wotlk" />
+    </shortcut>
+</shortcuts>

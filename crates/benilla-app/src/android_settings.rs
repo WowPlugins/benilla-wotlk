@@ -72,6 +72,9 @@ impl Plugin for AndroidSettingsPlugin {
                         .in_set(crate::ui_script::UiPress)
                         .before(crate::android_keyboard::toggle_keyboard)
                         .before(crate::bindings::BindingSet),
+                    // No order of its own: it only writes the panel's keyboard height, which the
+                    // paint and the tap hit tests read later in the same frame or the next.
+                    track_ime.in_set(crate::ui_script::UiPress),
                 ),
             )
             .add_systems(
@@ -111,6 +114,14 @@ pub(crate) struct AndroidSettings {
     /// the paint draws them `scroll` higher, so a short panel's viewport moves down the column.
     /// Written by the arbiter's drag ([`crate::touch`]), clamped to [`max_scroll`].
     pub(crate) scroll: f32,
+    /// The soft keyboard's height in logical px, zero when it is down. The IME draws over the
+    /// game's window rather than resizing it, so the panel lays itself out in what the keyboard
+    /// leaves — the reason this module has to know the number at all: a Start Game button under a
+    /// keyboard cannot be tapped, and a tap the system eats looks exactly like a broken button.
+    pub(crate) ime: f32,
+    /// The last Start Game tap found the address unusable. The field stays as typed and the panel
+    /// says why: a tap that closes nothing and says nothing reads as "the button does not work".
+    invalid: bool,
 }
 
 /// Which of the panel's fields the soft keyboard is typing into. One keyboard, one focus: the
@@ -241,6 +252,8 @@ pub(crate) fn take_typed(
         if ev.state != ButtonState::Pressed {
             continue;
         }
+        // The player is fixing the address (or the credentials): the complaint goes.
+        settings.invalid = false;
         match &ev.logical_key {
             Key::Character(s) => {
                 // The focused field takes the characters, bounded — `MAX_LETTERS` is the address
@@ -270,6 +283,28 @@ pub(crate) fn take_typed(
     }
 }
 
+/// Samples the soft keyboard's height, a few times a second.
+///
+/// The IME draws over the game's window instead of resizing it, so `Window::height` never learns it
+/// is there: a Start Game row in the keyboard's band looks live and answers nothing, because the
+/// system's own window eats the tap. Asking the platform for the inset is the only way to put the
+/// panel's rows where a thumb can reach them — and it is asked on a clock rather than per frame
+/// because it crosses JNI, which is not a per-frame surface.
+fn track_ime(time: Res<Time>, mut settings: ResMut<AndroidSettings>, mut clock: Local<f32>) {
+    if !settings.open {
+        settings.ime = 0.0;
+        return;
+    }
+    *clock += time.delta_secs();
+    if *clock < 0.2 {
+        return;
+    }
+    *clock = 0.0;
+    if let Some(ime) = crate::android_jni::ime_height() {
+        settings.ime = ime;
+    }
+}
+
 /// The open panel's taps: the field raises the keyboard; the history button and its rows pick
 /// an address; the HUD row and the size step persist through [`UiPrefs`]; Start Game saves and
 /// enters; Cancel (game mode only) closes. A tap anywhere else is nothing — the field never
@@ -294,7 +329,7 @@ fn take_taps(
         let Ok(window) = window.single() else {
             continue;
         };
-        let l = layout(Vec2::new(window.width(), window.height()));
+        let l = layout(Vec2::new(window.width(), window.height()), settings.ime);
         // The arbiter's taps are screen points; the rows live in content coordinates, so the
         // scroll puts the tap where the finger actually pointed. The whole hit-test below runs
         // in content space.
@@ -315,6 +350,7 @@ fn take_taps(
             // The keyboard is the tapped field's: a tap raises the IME (already up stays up —
             // the request's edge rule lives in the keyboard module) and points it at the field.
             settings.focus = Field::Address;
+            settings.invalid = false;
             requests.write(crate::android_keyboard::SoftKeyboardRequest(true));
         } else if l.acct_pass[0].contains(at) {
             settings.focus = Field::Account;
@@ -325,6 +361,7 @@ fn take_taps(
         } else if l.history.contains(at) {
             settings.dropdown_open = !settings.dropdown_open;
             requests.write(crate::android_keyboard::SoftKeyboardRequest(false));
+            settings.invalid = false;
         } else if l.hud_row.contains(at) {
             prefs.hud_enabled = !prefs.hud_enabled;
             prefs.save();
@@ -376,11 +413,21 @@ fn take_taps(
                     }
                 }
                 settings.entry = false;
+                settings.invalid = false;
                 settings.close(&mut requests);
+            } else {
+                // An unusable address keeps the panel open with the text as typed — and says so.
+                // A tap that closes nothing and prints nothing is indistinguishable from a button
+                // that does not work.
+                settings.invalid = true;
             }
-            // An unusable address keeps the panel open with the text as typed: fix it and start.
         } else if !settings.entry && l.cancel.contains(at) {
             settings.close(&mut requests);
+        } else if l.mapping.contains(at) {
+            // Out of the panel and into Java's own screen. The panel stays as it is underneath —
+            // coming back from the page lands here again, on the same address and size picks.
+            crate::android_jni::open_mapping_page();
+            requests.write(crate::android_keyboard::SoftKeyboardRequest(false));
         }
     }
 }
@@ -400,24 +447,29 @@ const RENDER_STEPS: [f32; 4] = [1.0, 0.8, 0.65, 0.5];
 
 /// The column's content height: the last row's bottom plus the bottom margin. The panel shows
 /// this much through its viewport; the rest scrolls ([`max_scroll`]).
-const CONTENT_H: f32 = 734.0;
+const CONTENT_H: f32 = 790.0;
 
-/// The panel's viewport: centred, its height at most 88% of the window and never past the
-/// window itself — the `430` floor is a phone-landscape reading, and a shorter window (a small
-/// floating window, a split screen) must shrink the panel below it instead of standing the
-/// column's head past the screen's top edge, where the title would clip. A short screen gets a
-/// shorter panel and the column scrolls ([`max_scroll`]); a tall one caps at the column's own
-/// height and never scrolls.
-fn panel_rect(win: Vec2) -> Rect {
+/// The panel's viewport: centred in what the soft keyboard leaves, its height at most 88% of that
+/// and never past it — the `430` floor is a phone-landscape reading, and a shorter window (a small
+/// floating window, a split screen, the keyboard's own band) must shrink the panel below it instead
+/// of standing the column's head past the screen's top edge, where the title would clip. A short
+/// screen gets a shorter panel and the column scrolls ([`max_scroll`]); a tall one caps at the
+/// column's own height and never scrolls.
+fn panel_rect(win: Vec2, ime: f32) -> Rect {
+    // The keyboard is a hole in the screen, and the panel is laid out in what is left of it: a
+    // Start Game row behind the keyboard cannot be tapped, and a tap the system eats reads exactly
+    // like a button that does not work. The 30% floor keeps the panel on screen if a device
+    // reports a nonsensical inset.
+    let visible = (win.y - ime).max(win.y * 0.3);
     let w = (win.x * 0.55).clamp(320.0, 640.0);
-    let h = ((win.y * 0.88).clamp(430.0, CONTENT_H)).min(win.y * 0.92);
-    Rect::from_center_size(Vec2::new(win.x * 0.5, win.y * 0.5), Vec2::new(w, h))
+    let h = ((visible * 0.88).clamp(430.0, CONTENT_H)).min(visible);
+    Rect::from_center_size(Vec2::new(win.x * 0.5, visible * 0.5), Vec2::new(w, h))
 }
 
 /// How far the column can scroll for this window's panel: zero on a tall screen, the surplus on
 /// a short one. Shared with the arbiter, whose drag writes the scroll.
-pub(crate) fn max_scroll(win: Vec2) -> f32 {
-    (CONTENT_H - panel_rect(win).height()).max(0.0)
+pub(crate) fn max_scroll(win: Vec2, ime: f32) -> f32 {
+    (CONTENT_H - panel_rect(win, ime).height()).max(0.0)
 }
 
 /// Every control's rect, laid out in the panel's one column. Pure, so the paint and the taps
@@ -434,12 +486,14 @@ struct Layout {
     render: [Rect; 4],
     /// The dialogue-text size row ([`crate::android_prefs::DIALOG_STEPS`]).
     dialog: [Rect; 3],
+    /// The row that leaves the game for the pad mapping page.
+    mapping: Rect,
     start: Rect,
     cancel: Rect,
 }
 
-fn layout(win: Vec2) -> Layout {
-    let panel = panel_rect(win);
+fn layout(win: Vec2, ime: f32) -> Layout {
+    let panel = panel_rect(win, ime);
     let w = panel.width() - 44.0;
     let x = panel.center().x;
     let row = |cy: f32, h: f32| Rect::from_center_size(Vec2::new(x, panel.min.y + cy), Vec2::new(w, h));
@@ -481,6 +535,7 @@ fn layout(win: Vec2) -> Layout {
         ui_scale,
         render,
         dialog,
+        mapping: row(756.0, ROW_H),
         start: row(634.0, BUTTON_H),
         cancel: row(694.0, BUTTON_H),
     }
@@ -559,7 +614,7 @@ fn paint(
         return;
     };
     let win = Vec2::new(window.width(), window.height());
-    let l = layout(win);
+    let l = layout(win, settings.ime);
     let panel = l.panel;
     // The column scrolls: the rows live in content coordinates and the paint draws them
     // `scroll` higher, clipped to the panel's viewport ([`UiQuad::clip`], the pass's CPU clip).
@@ -611,6 +666,12 @@ fn paint(
     }));
     quads.overlays.push(view(UiQuad {
         rect: l.hud_row,
+        z_key: Z_PANEL + 2,
+        color: [0.0, 0.0, 0.0, 0.45],
+        ..default()
+    }));
+    quads.overlays.push(view(UiQuad {
+        rect: l.mapping,
         z_key: Z_PANEL + 2,
         color: [0.0, 0.0, 0.0, 0.45],
         ..default()
@@ -717,6 +778,23 @@ fn paint(
         [0.95, 0.95, 0.95, 1.0],
         Z_PANEL + 3,
     );
+    // Why the last Start Game did nothing: the address it would have dialled is not one. The row
+    // sits between the field and the credentials, where the eye already is.
+    if settings.invalid {
+        text(
+            &mut quads,
+            "地址无效：写 IP 或域名，可带 :端口，例如 127.0.0.1",
+            Rect::new(
+                panel.min.x + 22.0,
+                panel.min.y + 108.0,
+                panel.max.x - 22.0,
+                panel.min.y + 128.0,
+            ),
+            15.0,
+            [0.95, 0.45, 0.42, 1.0],
+            Z_PANEL + 3,
+        );
+    }
     text(
         &mut quads,
         &acct_text,
@@ -724,8 +802,7 @@ fn paint(
         19.0,
         [0.95, 0.95, 0.95, 1.0],
         Z_PANEL + 3,
-    );
-    text(
+    );    text(
         &mut quads,
         &pass_text,
         inset(l.acct_pass[1], 6.0),
@@ -790,6 +867,22 @@ fn paint(
         l.hud_row.max.y,
     );
     text(&mut quads, "HUD monitor", inset(l.hud_row, 8.0), 20.0, [0.92, 0.92, 0.92, 1.0], Z_PANEL + 3);
+    // The pad mapping page: a row of its own rather than a step button, because it leaves the
+    // panel for a screen the client does not draw — the arrow says "this goes somewhere".
+    text(&mut quads, "Pad mapping", inset(l.mapping, 8.0), 20.0, [0.92, 0.92, 0.92, 1.0], Z_PANEL + 3);
+    text(
+        &mut quads,
+        "›",
+        Rect::new(
+            l.mapping.max.x - 30.0,
+            l.mapping.min.y,
+            l.mapping.max.x - 8.0,
+            l.mapping.max.y,
+        ),
+        22.0,
+        [0.92, 0.92, 0.92, 1.0],
+        Z_PANEL + 3,
+    );
     text(
         &mut quads,
         if prefs.hud_enabled { "On" } else { "Off" },
@@ -885,7 +978,7 @@ mod tests {
     #[test]
     fn the_layout_fits_the_panel_without_overlaps() {
         let w = win();
-        let l = layout(w);
+        let l = layout(w, 0.0);
         assert!(l.panel.contains(l.field.center()));
         assert!(l.panel.contains(l.history.center()));
         assert!(l.panel.contains(l.hud_row.center()));
@@ -931,7 +1024,7 @@ mod tests {
     #[test]
     fn the_dropdown_rows_map_to_indices() {
         let w = win();
-        let l = layout(w);
+        let l = layout(w, 0.0);
         let area = l.dropdown_area(3);
         let row = |i: usize| Vec2::new(area.center().x, area.min.y + i as f32 * (ROW_H + ROW_GAP) + ROW_H / 2.0);
         assert_eq!(l.dropdown_row_index(row(0), 3), Some(0));
@@ -955,13 +1048,16 @@ mod tests {
     #[test]
     fn the_scroll_follows_the_window_height() {
         let tall = Vec2::new(2366.0, 1156.0);
-        assert_eq!(max_scroll(tall), 0.0, "the whole column fits");
+        assert_eq!(max_scroll(tall, 0.0), 0.0, "the whole column fits");
         let short = Vec2::new(2366.0, 640.0);
-        assert!(max_scroll(short) > 20.0, "a short screen has rows below the fold");
+        assert!(
+            max_scroll(short, 0.0) > 20.0,
+            "a short screen has rows below the fold"
+        );
         // The clamp's ceiling is the scroll's upper bound and the bottom row stays reachable:
         // content top plus scroll reaches the column's full height within the clamp.
-        let bounds = max_scroll(short);
-        let panel = panel_rect(short);
+        let bounds = max_scroll(short, 0.0);
+        let panel = panel_rect(short, 0.0);
         assert!(panel.min.y + CONTENT_H - bounds <= panel.max.y + f32::EPSILON);
     }
 
@@ -969,7 +1065,7 @@ mod tests {
     #[test]
     fn the_size_buttons_map_to_steps() {
         let w = win();
-        let l = layout(w);
+        let l = layout(w, 0.0);
         for i in 0..3 {
             assert_eq!(l.size_index(l.size[i].center()), Some(i));
         }
@@ -982,7 +1078,7 @@ mod tests {
     #[test]
     fn the_render_buttons_map_to_steps() {
         let w = win();
-        let l = layout(w);
+        let l = layout(w, 0.0);
         for i in 0..4 {
             assert_eq!(l.render_index(l.render[i].center()), Some(i));
         }
@@ -994,7 +1090,7 @@ mod tests {
     #[test]
     fn only_the_buttons_own_their_taps() {
         let w = win();
-        let l = layout(w);
+        let l = layout(w, 0.0);
         assert!(l.start.contains(l.start.center()));
         assert!(l.cancel.contains(l.cancel.center()));
         assert!(!l.start.contains(l.field.center()));

@@ -364,6 +364,38 @@ inj --> lua
 @enduml
 ```
 
+### 映射编辑页（原生 Android 页面，2026-12-30）
+
+手柄映射的编辑不放在游戏内画的面板里，而是一个真正的 Android 页面——列表、下拉框、键盘都是系统控件。
+它只跟客户端通过一个文件说话：写 `$BENILLA_HOME/pad.txt`，客户端 1 秒 mtime 轮询自己热重载，所以
+改完按下保存就能在正在运行的游戏里直接见效。
+
+- `android/app/src/main/java/com/benilla/wotlk/MappingEditActivity.java`：页面本体（层选择、
+  映射列表、编辑对话框、摇杆与扳机、保存）。
+- `android/app/src/main/java/com/benilla/wotlk/PadProfile.java`：`pad.txt` 的解析与写回。
+  文件按行保存，只重写/删除某个槽位占用的行，注释和不认识的指令原样留下；同名槽位「后写覆盖」
+  与 `pad.rs` 的规则一致，所以这里写出的文件和客户端写出的文件含义完全相同。
+- 布局与样式：`res/layout/activity_mapping_edit.xml`、`res/layout/dialog_mapping_edit.xml`、
+  `res/values/styles.xml`、`res/drawable/bg_*.xml`；主题 `PadTheme`（`res/values/themes.xml`）。
+- 入口：游戏原生设置面板底部的 `Pad mapping` 行（`android_settings.rs` 的 `l.mapping`）→
+  `android_jni::open_mapping_page()` → JNI 调 `MainActivity.openMappingPage()` → 启动
+  `MappingEditActivity`。页面盖在正在运行的游戏上，返回即回到面板。应用图标的长按快捷方式
+  （`res/xml/shortcuts.xml`）只是另一个入口，不是必需的：同一个包注册两个
+  `MAIN`/`LAUNCHER` 会让裸 `ACTION_MAIN` 解析成选择器，桌面上点哪个图标都可能进游戏（实测），
+  所以那条路已经去掉了。
+- 动作集：`$BENILLA_HOME/pad-sets/<名字>.txt`，`active.txt` 记当前选中的一套；选中即复制成
+  `pad.txt`，保存时两边一起写。
+
+只改 Java/资源时不必重编 Rust：
+
+```powershell
+cd android
+.\gradlew.bat assembleDebug -PbenillaProfile=debug -x syncCargoLib
+adb -s <device> install -r app\build\outputs\apk\debug\app-debug.apk
+# 从桌面：长按 Benilla 图标 →「手柄映射」；调试时也可直接：
+adb -s <device> shell am start -n com.benilla.wotlk/.MappingEditActivity
+```
+
 ## 五、坑位清单（twow 注释里实测踩过的）
 
 1. `bevy_main` 的函数必须叫 `main`、无返回值；`ANDROID_APP` 在 `bevy::android` 不在

@@ -561,7 +561,8 @@ pub(crate) fn classify_touches(
                 // while held; its lift is the [`crate::android_settings::SettingsTap`], in the
                 // release pass below.
                 if let Some(settings) = settings.as_mut() {
-                    let bounds = crate::android_settings::max_scroll(Vec2::new(win_w, win_h));
+                    let ime = settings.ime;
+                    let bounds = crate::android_settings::max_scroll(Vec2::new(win_w, win_h), ime);
                     settings.scroll = (settings.scroll - (f.pos.y - f.last.y)).clamp(0.0, bounds);
                 }
             }
@@ -660,10 +661,15 @@ pub(crate) fn classify_touches(
                     }
                 }
                 Role::Settings => {
-                    // The modal panel's tap, resolved by the panel's own hit tests
+                    // The panel's tap, resolved by the panel's own hit tests
                     // ([`crate::android_settings::take_taps`]) — the same tap test keeps a
-                    // slide across the panel from landing on a button.
-                    if f.age <= tap_secs && f.travel <= cfg.tap_max_px {
+                    // slide across the panel from landing on a button. No time budget: a native
+                    // button fires when the finger lifts off it, however long the press lasted,
+                    // and a panel row that ignores a slow, deliberate press reads as broken (the
+                    // Start Game report). A slide is still a scroll, not a tap, and the panel's
+                    // hit test adds the scroll back, so a press that moved a few px keeps
+                    // resolving the row it started on.
+                    if f.travel <= cfg.tap_max_px * 1.5 {
                         settings_taps.write(crate::android_settings::SettingsTap { pos: f.pos });
                     }
                 }

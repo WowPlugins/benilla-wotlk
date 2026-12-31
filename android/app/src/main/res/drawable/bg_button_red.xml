@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A destructive action: delete a set, delete a layer, delete a mapping. -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_pressed="true">
+        <shape>
+            <solid android:color="#CCD32F2F" />
+            <corners android:radius="10dp" />
+        </shape>
+    </item>
+    <item>
+        <shape>
+            <solid android:color="#CCB71C1C" />
+            <corners android:radius="10dp" />
+        </shape>
+    </item>
+</selector>

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- One spinner row, as it stands in the closed control: white text on the page's own dark. -->
+<TextView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:ellipsize="end"
+    android:gravity="center_vertical"
+    android:minHeight="40dp"
+    android:paddingHorizontal="4dp"
+    android:paddingVertical="6dp"
+    android:singleLine="true"
+    android:textColor="#FFEEEEEE"
+    android:textSize="15sp" />

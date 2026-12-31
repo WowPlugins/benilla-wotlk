@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The hold half of the edit dialog: an orange edge against the tap half's green. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android">
+    <solid android:color="#332A2A2A" />
+    <stroke
+        android:width="1.5dp"
+        android:color="#FFFFA726" />
+    <corners android:radius="12dp" />
+</shape>

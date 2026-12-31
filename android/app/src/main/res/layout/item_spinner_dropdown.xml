@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The same row inside the opened list: a raised plate behind it, so it stands off the page. -->
+<TextView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:background="#FF2E2E2E"
+    android:ellipsize="end"
+    android:gravity="center_vertical"
+    android:minHeight="44dp"
+    android:paddingHorizontal="12dp"
+    android:paddingVertical="10dp"
+    android:singleLine="true"
+    android:textColor="#FFEEEEEE"
+    android:textSize="15sp" />

@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Text of the pad mapping page and its edit dialog. -->
+<resources>
+    <string name="pad_back">‹ 返回</string>
+    <string name="pad_title">手柄映射</string>
+
+    <string name="pad_sets_hint">动作集（切换时整套映射整体替换，选中的一套就是 pad.txt）</string>
+    <string name="pad_current">当前: </string>
+    <string name="pad_set_add">添加</string>
+    <string name="pad_set_copy">拷贝</string>
+    <string name="pad_set_rename">改名</string>
+    <string name="pad_set_delete">删除</string>
+
+    <string name="pad_layer_hint">操作层（按住切入键时这一层生效，松开回到基础层；扳机也能当切入键）</string>
+    <string name="pad_layer">层: </string>
+    <string name="pad_layer_add">新建层</string>
+    <string name="pad_layer_trigger">编辑触发</string>
+    <string name="pad_layer_delete">删除层</string>
+
+    <string name="pad_mappings_hint">按键映射（点一条编辑短按与长按）</string>
+    <string name="pad_mapping_add">＋ 添加映射</string>
+    <string name="pad_globals_hint">摇杆与扳机</string>
+    <string name="pad_save">保存并生效</string>
+
+    <string name="pad_tap_group">① 短按（未到长按阈值就松开）</string>
+    <string name="pad_tap_hint">按住未达长按阈值就松开时执行这里的动作</string>
+    <string name="pad_target_type">动作类型:</string>
+    <string name="pad_command">命令:</string>
+    <string name="pad_command_hint">也可直接写命令，如 JUMP</string>
+    <string name="pad_key">按键:</string>
+    <string name="pad_modifier">修饰键:</string>
+    <string name="pad_mouse">鼠标键:</string>
+    <string name="pad_mouse_hint">在指针位置单击，指针由「指针键」唤起</string>
+    <string name="pad_layer_target">目标层:</string>
+    <string name="pad_layer_key">按住时一并按下的键:</string>
+    <string name="pad_layer_hint_note">切层只在按住期间有效；「切层」只能写在基础层</string>
+    <string name="pad_global_note">环形菜单与 180° 转身在 pad.txt 里各是一整行（radial / turn180），对所有层都生效，所以只能写在基础层；分给它们的按键不再执行别的动作</string>
+
+    <string name="pad_long_group">② 长按（按住超过阈值后松开）</string>
+    <string name="pad_long_hint">按住超过阈值后改成执行这里的动作；不设则按住只是按住</string>
+    <string name="pad_long_secs">长按阈值(秒):</string>
+</resources>

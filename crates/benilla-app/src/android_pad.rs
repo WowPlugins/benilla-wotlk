@@ -69,9 +69,15 @@ mod imp {
         /// The right stick as `AXIS_RX`/`AXIS_RY`: some pads report the second stick there
         /// instead, so [`State::sample`] takes whichever pair last moved.
         right_alt: Vec2,
-        /// Trigger travel, `0..=1`, the largest of the axes a pad may carry it on.
+        /// Trigger travel, `0..=1`. A pad carries each trigger on one of two axes — the gamepad
+        /// pair or the flight stick's `GAS`/`BRAKE` — so the pair is kept apart and the frame reads
+        /// whichever is further in. A running maximum over both, what this did first, could never
+        /// come back down: one press left the trigger reading fully held for the rest of the
+        /// session, and every layer it switched stuck with it.
         lt: f32,
+        lt_alt: f32,
         rt: f32,
+        rt_alt: f32,
         /// The d-pad's hat axes.
         hat: Vec2,
         /// The buttons down right now, a key's and a hat direction's alike, so a pad that reports
@@ -91,7 +97,9 @@ mod imp {
                 right: Vec2::ZERO,
                 right_alt: Vec2::ZERO,
                 lt: 0.0,
+                lt_alt: 0.0,
                 rt: 0.0,
+                rt_alt: 0.0,
                 hat: Vec2::ZERO,
                 held: Vec::new(),
                 edges: Vec::new(),
@@ -122,8 +130,8 @@ mod imp {
                         self.right_alt.y
                     },
                 ),
-                lt: self.lt,
-                rt: self.rt,
+                lt: self.lt.max(self.lt_alt),
+                rt: self.rt.max(self.rt_alt),
                 pressed: Vec::new(),
                 released: Vec::new(),
             };
@@ -149,7 +157,9 @@ mod imp {
             self.right = Vec2::ZERO;
             self.right_alt = Vec2::ZERO;
             self.lt = 0.0;
+            self.lt_alt = 0.0;
             self.rt = 0.0;
+            self.rt_alt = 0.0;
             self.hat = Vec2::ZERO;
             for button in std::mem::take(&mut self.held) {
                 self.edges.push((button, false));
@@ -201,10 +211,12 @@ mod imp {
                 RZ => self.right.y = -value,
                 RX => self.right_alt.x = value,
                 RY => self.right_alt.y = -value,
-                // A pad carries a trigger on one of two axes and the other one reads 0, so the
-                // travel is the larger: a pad with the gamepad pair never sees `GAS`/`BRAKE` move.
-                LTRIGGER | BRAKE => self.lt = self.lt.max(value),
-                RTRIGGER | GAS => self.rt = self.rt.max(value),
+                // A pad carries a trigger on one of two axes and the other one reads 0: each is its
+                // own slot, and [`State::sample`] takes the larger of the two this frame.
+                LTRIGGER => self.lt = value,
+                BRAKE => self.lt_alt = value,
+                RTRIGGER => self.rt = value,
+                GAS => self.rt_alt = value,
                 HAT_X => {
                     self.hat.x = value;
                     self.hat_axis(GamepadButton::DPadLeft, GamepadButton::DPadRight, value);

@@ -48,10 +48,44 @@
                 android:name="android.app.lib_name"
                 android:value="benilla_android" />
 
+            <!-- Static shortcuts, so long-pressing this icon offers the pad mapping page. Its
+                 intent names the class outright, which is what makes it reliable: a second
+                 `MAIN`/`LAUNCHER` activity instead would leave the launcher resolving the bare
+                 action to a chooser (or to whichever entry it cached first), and the "mapping"
+                 icon would open the game. -->
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
+
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!--
+          The pad mapping page: a native Android screen that edits `pad.txt`.
+
+          It has no launcher entry of its own — the app icon's shortcut list is its way in — for one
+          reason and one symptom: the client's settings panel is drawn by the game, so a button
+          there would mean rebuilding the Rust half for a screen that never needs it, but a second
+          icon broke the single thing a launcher has to get right. Two `MAIN`/`LAUNCHER` activities
+          in one package make the bare `ACTION_MAIN` intent ambiguous: `resolve-activity` answers a
+          chooser, and a launcher that caches one entry opens the game from either icon. A shortcut
+          carries `targetClass`, so it cannot land anywhere else.
+
+          `exported` stays true because the shortcut's intent is dispatched by the launcher, which
+          is another app.
+
+          Its orientation is left to the system rather than pinned landscape like the game: a form
+          is read in whatever way the phone is held, and a build that pins it ends up letterboxed
+          on a device whose rotation is locked.
+        -->
+        <activity
+            android:name="com.benilla.wotlk.MappingEditActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|density|navigation"
+            android:exported="true"
+            android:label="@string/pad_title"
+            android:theme="@style/PadTheme" />
     </application>
 </manifest>

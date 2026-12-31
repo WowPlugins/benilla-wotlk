@@ -1,0 +1,233 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The pad mapping page.
+
+  It edits `$BENILLA_HOME/pad.txt`, the one file the client reads a pad's mapping from, so the
+  page and the client cannot disagree: a save rewrites the file and the client's watcher picks it
+  up a second later, with the game still running.
+
+  Layout, top to bottom: a fixed title bar, then a scrolling body holding the action sets, the
+  layer, that layer's mappings, the stick and trigger settings, and the save button. The body
+  scrolls because a pad's mapping is a long list and a phone held sideways has little height.
+-->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/bg_panel"
+    android:fitsSystemWindows="true"
+    android:orientation="vertical">
+
+    <!-- Title bar. Drawn here rather than taken from the system, which on a cutout screen in
+         landscape leaves the title inset from the edge. -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:padding="16dp"
+        android:paddingBottom="12dp">
+
+        <TextView
+            android:id="@+id/btn_back"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:background="@drawable/bg_button"
+            android:padding="10dp"
+            android:text="@string/pad_back"
+            android:textColor="#FFFFFFFF"
+            android:textSize="15sp" />
+
+        <TextView
+            android:id="@+id/tv_title"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="12dp"
+            android:layout_weight="1"
+            android:text="@string/pad_title"
+            android:textColor="#FFFFFFFF"
+            android:textSize="22sp"
+            android:textStyle="bold" />
+    </LinearLayout>
+
+    <ScrollView
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:fillViewport="true">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:paddingHorizontal="16dp"
+            android:paddingBottom="24dp">
+
+            <!-- ===== action sets ===== -->
+            <TextView
+                style="@style/PadSectionHint"
+                android:text="@string/pad_sets_hint" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_card"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="14dp"
+                android:paddingVertical="8dp">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/pad_current"
+                    android:textColor="#FFDDDDDD"
+                    android:textSize="15sp" />
+
+                <Spinner
+                    android:id="@+id/spinner_action_set"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:paddingHorizontal="8dp" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:baselineAligned="false"
+                android:orientation="horizontal"
+                android:paddingTop="8dp">
+
+                <Button
+                    android:id="@+id/btn_set_add"
+                    style="@style/PadButton"
+                    android:layout_marginEnd="6dp"
+                    android:text="@string/pad_set_add" />
+
+                <Button
+                    android:id="@+id/btn_set_copy"
+                    style="@style/PadButton"
+                    android:layout_marginEnd="6dp"
+                    android:text="@string/pad_set_copy" />
+
+                <Button
+                    android:id="@+id/btn_set_rename"
+                    style="@style/PadButton"
+                    android:layout_marginEnd="6dp"
+                    android:text="@string/pad_set_rename" />
+
+                <Button
+                    android:id="@+id/btn_set_delete"
+                    style="@style/PadButton"
+                    android:text="@string/pad_set_delete" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/tv_set_hint"
+                style="@style/PadNote"
+                android:paddingTop="6dp" />
+
+            <!-- ===== the layer ===== -->
+            <TextView
+                style="@style/PadSectionHint"
+                android:paddingTop="18dp"
+                android:text="@string/pad_layer_hint" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_card"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="14dp"
+                android:paddingVertical="8dp">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/pad_layer"
+                    android:textColor="#FFDDDDDD"
+                    android:textSize="15sp" />
+
+                <Spinner
+                    android:id="@+id/spinner_layer"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:paddingHorizontal="8dp" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:baselineAligned="false"
+                android:orientation="horizontal"
+                android:paddingTop="8dp">
+
+                <Button
+                    android:id="@+id/btn_layer_add"
+                    style="@style/PadButton"
+                    android:layout_marginEnd="6dp"
+                    android:text="@string/pad_layer_add" />
+
+                <Button
+                    android:id="@+id/btn_layer_trigger"
+                    style="@style/PadButton"
+                    android:layout_marginEnd="6dp"
+                    android:text="@string/pad_layer_trigger" />
+
+                <Button
+                    android:id="@+id/btn_layer_delete"
+                    style="@style/PadButton"
+                    android:text="@string/pad_layer_delete" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/tv_layer_summary"
+                style="@style/PadNote"
+                android:paddingTop="6dp" />
+
+            <!-- ===== this layer's mappings ===== -->
+            <TextView
+                style="@style/PadSectionHint"
+                android:paddingTop="18dp"
+                android:text="@string/pad_mappings_hint" />
+
+            <LinearLayout
+                android:id="@+id/layout_mappings"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical" />
+
+            <Button
+                android:id="@+id/btn_mapping_add"
+                style="@style/PadWideButton"
+                android:layout_marginTop="8dp"
+                android:text="@string/pad_mapping_add" />
+
+            <!-- ===== sticks and triggers ===== -->
+            <TextView
+                style="@style/PadSectionHint"
+                android:paddingTop="18dp"
+                android:text="@string/pad_globals_hint" />
+
+            <LinearLayout
+                android:id="@+id/layout_globals"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical" />
+
+            <!-- ===== save ===== -->
+            <Button
+                android:id="@+id/btn_save"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="24dp"
+                android:background="@drawable/bg_button_green"
+                android:padding="14dp"
+                android:text="@string/pad_save"
+                android:textColor="#FFFFFFFF"
+                android:textSize="16sp" />
+        </LinearLayout>
+    </ScrollView>
+</LinearLayout>

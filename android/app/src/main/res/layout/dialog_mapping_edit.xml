@@ -1,0 +1,338 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  One button's mapping: what it does on a tap, and what it does when held.
+
+  The two halves are `pad.txt`'s two shapes for a button — its own row, and its `long` row — and
+  they are drawn as two cards, green for the tap and orange for the hold, because the same button
+  can be both and the page must say which one is being edited.
+
+  A row's own line shows one half only: the other is hidden, since the two are different
+  directives and the dialog never sets both from one card.
+-->
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:background="@drawable/bg_panel">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="20dp">
+
+        <TextView
+            android:id="@+id/tv_button_name"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:paddingBottom="14dp"
+            android:textColor="#FFFFFFFF"
+            android:textSize="18sp"
+            android:textStyle="bold" />
+
+        <!-- ===== the tap ===== -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="12dp"
+            android:background="@drawable/bg_group_tap"
+            android:orientation="vertical"
+            android:padding="12dp">
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/pad_tap_group"
+                android:textColor="#FF66BB6A"
+                android:textSize="16sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:paddingBottom="10dp"
+                android:text="@string/pad_tap_hint"
+                android:textColor="#FF999999"
+                android:textSize="12sp" />
+
+            <TextView
+                style="@style/PadFieldLabel"
+                android:text="@string/pad_target_type" />
+
+            <Spinner
+                android:id="@+id/spinner_tap_type"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:paddingHorizontal="4dp" />
+
+            <!-- command -->
+            <LinearLayout
+                android:id="@+id/layout_tap_command"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
+
+                <TextView
+                    style="@style/PadFieldLabel"
+                    android:text="@string/pad_command" />
+
+                <Spinner
+                    android:id="@+id/spinner_tap_command"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:paddingHorizontal="4dp" />
+
+                <EditText
+                    android:id="@+id/et_tap_command"
+                    style="@style/PadInput"
+                    android:hint="@string/pad_command_hint"
+                    android:inputType="textVisiblePassword|textNoSuggestions" />
+
+                <TextView
+                    android:id="@+id/tv_tap_command_name"
+                    style="@style/PadNote" />
+            </LinearLayout>
+
+            <!-- keyboard key -->
+            <LinearLayout
+                android:id="@+id/layout_tap_key"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
+
+                <TextView
+                    style="@style/PadFieldLabel"
+                    android:text="@string/pad_key" />
+
+                <Spinner
+                    android:id="@+id/spinner_tap_key"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:paddingHorizontal="4dp" />
+
+                <TextView
+                    style="@style/PadFieldLabel"
+                    android:text="@string/pad_modifier" />
+
+                <Spinner
+                    android:id="@+id/spinner_tap_mod"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:paddingHorizontal="4dp" />
+
+                <TextView
+                    android:id="@+id/tv_tap_chord"
+                    style="@style/PadNote" />
+            </LinearLayout>
+
+            <!-- mouse -->
+            <LinearLayout
+                android:id="@+id/layout_tap_mouse"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
+
+                <TextView
+                    style="@style/PadFieldLabel"
+                    android:text="@string/pad_mouse" />
+
+                <Spinner
+                    android:id="@+id/spinner_tap_mouse"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:paddingHorizontal="4dp" />
+
+                <TextView
+                    style="@style/PadNote"
+                    android:text="@string/pad_mouse_hint" />
+            </LinearLayout>
+
+            <!-- hold a layer while the button is down -->
+            <LinearLayout
+                android:id="@+id/layout_tap_layer"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
+
+                <TextView
+                    style="@style/PadFieldLabel"
+                    android:text="@string/pad_layer_target" />
+
+                <Spinner
+                    android:id="@+id/spinner_tap_layer"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:paddingHorizontal="4dp" />
+
+                <TextView
+                    style="@style/PadFieldLabel"
+                    android:text="@string/pad_layer_key" />
+
+                <Spinner
+                    android:id="@+id/spinner_tap_layer_key"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:paddingHorizontal="4dp" />
+
+                <TextView
+                    style="@style/PadFieldLabel"
+                    android:text="@string/pad_modifier" />
+
+                <Spinner
+                    android:id="@+id/spinner_tap_layer_mod"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:paddingHorizontal="4dp" />
+
+                <TextView
+                    style="@style/PadNote"
+                    android:text="@string/pad_layer_hint_note" />
+            </LinearLayout>
+
+            <!-- the ring and the half-turn: one whole-file line, nothing to fill in -->
+            <LinearLayout
+                android:id="@+id/layout_tap_global"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <TextView
+                    style="@style/PadNote"
+                    android:text="@string/pad_global_note" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- ===== the hold ===== -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="@drawable/bg_group_hold"
+            android:orientation="vertical"
+            android:padding="12dp">
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/pad_long_group"
+                android:textColor="#FFFFB74D"
+                android:textSize="16sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tv_long_hint"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:paddingBottom="10dp"
+                android:text="@string/pad_long_hint"
+                android:textColor="#FF999999"
+                android:textSize="12sp" />
+
+            <TextView
+                style="@style/PadFieldLabel"
+                android:text="@string/pad_target_type" />
+
+            <Spinner
+                android:id="@+id/spinner_long_type"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:paddingHorizontal="4dp" />
+
+            <LinearLayout
+                android:id="@+id/layout_long_secs"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    style="@style/PadFieldLabel"
+                    android:layout_width="0dp"
+                    android:layout_weight="1"
+                    android:text="@string/pad_long_secs" />
+
+                <EditText
+                    android:id="@+id/et_long_secs"
+                    style="@style/PadInput"
+                    android:layout_width="100dp"
+                    android:hint="0.45"
+                    android:inputType="numberDecimal"
+                    android:maxLength="4" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/layout_long_command"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
+
+                <TextView
+                    style="@style/PadFieldLabel"
+                    android:text="@string/pad_command" />
+
+                <Spinner
+                    android:id="@+id/spinner_long_command"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:paddingHorizontal="4dp" />
+
+                <EditText
+                    android:id="@+id/et_long_command"
+                    style="@style/PadInput"
+                    android:hint="@string/pad_command_hint"
+                    android:inputType="textVisiblePassword|textNoSuggestions" />
+
+                <TextView
+                    android:id="@+id/tv_long_command_name"
+                    style="@style/PadNote" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/layout_long_key"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
+
+                <TextView
+                    style="@style/PadFieldLabel"
+                    android:text="@string/pad_key" />
+
+                <Spinner
+                    android:id="@+id/spinner_long_key"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:paddingHorizontal="4dp" />
+
+                <TextView
+                    style="@style/PadFieldLabel"
+                    android:text="@string/pad_modifier" />
+
+                <Spinner
+                    android:id="@+id/spinner_long_mod"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:paddingHorizontal="4dp" />
+
+                <TextView
+                    android:id="@+id/tv_long_chord"
+                    style="@style/PadNote" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/layout_long_mouse"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
+
+                <TextView
+                    style="@style/PadFieldLabel"
+                    android:text="@string/pad_mouse" />
+
+                <Spinner
+                    android:id="@+id/spinner_long_mouse"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:paddingHorizontal="4dp" />
+            </LinearLayout>
+        </LinearLayout>
+    </LinearLayout>
+</ScrollView>

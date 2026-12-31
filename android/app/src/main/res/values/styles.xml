@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The shapes the pad mapping page repeats: a section hint, a note, a row of equal buttons, a text
+  field and a field label. Kept as styles so the page and its dialog cannot drift apart.
+-->
+<resources>
+    <!-- The yellow line above a group: says what the group below is for. -->
+    <style name="PadSectionHint">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:paddingBottom">6dp</item>
+        <item name="android:textColor">#FFFFD54F</item>
+        <item name="android:textSize">14sp</item>
+    </style>
+
+    <!-- Explanatory grey: the smaller voice under a control or a section. -->
+    <style name="PadNote">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:paddingTop">4dp</item>
+        <item name="android:textColor">#FF999999</item>
+        <item name="android:textSize">12sp</item>
+    </style>
+
+    <!-- One of a row of equal-width buttons. -->
+    <style name="PadButton">
+        <item name="android:layout_width">0dp</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:layout_weight">1</item>
+        <item name="android:background">@drawable/bg_button</item>
+        <item name="android:minHeight">44dp</item>
+        <item name="android:minWidth">0dp</item>
+        <item name="android:paddingHorizontal">4dp</item>
+        <item name="android:textAllCaps">false</item>
+        <item name="android:textColor">#FFFFFFFF</item>
+        <item name="android:textSize">13sp</item>
+    </style>
+
+    <!-- The one full-width button in the body — the page's "add a mapping" row. Its own style,
+         because the equal-width one above is `0dp` wide for a horizontal row and would vanish in
+         a vertical one. -->
+    <style name="PadWideButton">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:background">@drawable/bg_button</item>
+        <item name="android:minHeight">44dp</item>
+        <item name="android:paddingHorizontal">8dp</item>
+        <item name="android:paddingVertical">10dp</item>
+        <item name="android:textAllCaps">false</item>
+        <item name="android:textColor">#FFFFFFFF</item>
+        <item name="android:textSize">14sp</item>
+    </style>
+
+    <!-- A label above a spinner or a field. -->
+    <style name="PadFieldLabel">        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:paddingTop">8dp</item>
+        <item name="android:textColor">#FFDDDDDD</item>
+        <item name="android:textSize">14sp</item>
+    </style>
+
+    <!-- A text field: dark plate, hairline edge. -->
+    <style name="PadInput">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:layout_marginTop">4dp</item>
+        <item name="android:background">@drawable/bg_input</item>
+        <item name="android:paddingHorizontal">12dp</item>
+        <item name="android:paddingVertical">10dp</item>
+        <item name="android:textColor">#FFFFFFFF</item>
+        <item name="android:textColorHint">#FF777777</item>
+        <item name="android:textSize">15sp</item>
+    </style>
+</resources>

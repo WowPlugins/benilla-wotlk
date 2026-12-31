@@ -47,6 +47,55 @@ impl Plugin for AndroidKeyboardPlugin {
                     .after(crate::ui_tradeskill::drain_trade_skill)
                     .before(crate::bindings::BindingSet),
             );
+        // The IME's text is only a surface Android has: a hardware keyboard's keys arrive as key
+        // events everywhere, but a phone's soft keyboard types through the input connection, which
+        // winit hands over as `Ime::Commit` (see [`ime_commit`]).
+        #[cfg(target_os = "android")]
+        app.add_message::<bevy::window::Ime>().add_systems(
+            Update,
+            ime_commit
+                .in_set(crate::ui_script::UiPress)
+                .before(crate::android_settings::take_typed)
+                .before(crate::bindings::BindingSet),
+        );
+    }
+}
+
+/// The IME's committed text, turned into the key press every text surface already reads.
+///
+/// A soft keyboard never sends key events for what it types: the IME composes in its own window
+/// and hands the finished text to the activity (`InputConnection.commitText`), which winit forwards
+/// as [`bevy::window::Ime::Commit`]. The client's text surfaces read `KeyboardInput.text` — the
+/// field winit fills for a hardware key — so without this turn a phone typed into silence: the chat
+/// box, the login fields and the settings panel all stayed empty whatever the keyboard showed,
+/// Chinese and English alike.
+///
+/// One message per commit, carrying the whole string: an IME commits a word, not a keystroke, and
+/// `char_input` takes a run of characters. Pre-edit text is the IME's own preview and is not
+/// inserted; the `Key::Character` arm with an unidentified key code is what a composition-only
+/// keyboard produces, and it carries no binding (no chord names it).
+#[cfg(target_os = "android")]
+fn ime_commit(
+    mut ime: MessageReader<bevy::window::Ime>,
+    mut keys: MessageWriter<bevy::input::keyboard::KeyboardInput>,
+) {
+    use bevy::input::keyboard::{Key, KeyCode, NativeKeyCode};
+    use bevy::input::ButtonState;
+    for event in ime.read() {
+        let bevy::window::Ime::Commit { window, value } = event else {
+            continue;
+        };
+        if value.is_empty() {
+            continue;
+        }
+        keys.write(bevy::input::keyboard::KeyboardInput {
+            key_code: KeyCode::Unidentified(NativeKeyCode::Unidentified),
+            logical_key: Key::Character(value.clone().into()),
+            state: ButtonState::Pressed,
+            text: Some(value.clone().into()),
+            repeat: false,
+            window: *window,
+        });
     }
 }
 

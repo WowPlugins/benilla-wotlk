@@ -1,5 +1,6 @@
 package com.benilla.wotlk;
 
+import android.content.Intent;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -7,7 +8,7 @@ import android.view.MotionEvent;
 import com.google.androidgamesdk.GameActivity;
 
 /**
- * The activity the APK starts — and the only Java in the client.
+ * The activity the APK starts: the game, and the way into the pad mapping page.
  *
  * <p>It exists for one reason: a gamepad. Android hands a pad's keys and axes to the focused
  * {@code Activity} as key and motion events, and the client's game loop runs in Rust on another
@@ -46,7 +47,6 @@ public class MainActivity extends GameActivity {
 
     /** One pad key event; {@code action} is {@code KeyEvent.ACTION_DOWN} or {@code ACTION_UP}. */
     private static native void nativePadKey(int keyCode, int action);
-
     /** One axis of one pad motion event, in Android's own units. */
     private static native void nativePadAxis(int axis, float value);
 
@@ -78,6 +78,18 @@ public class MainActivity extends GameActivity {
             return true;
         }
         return super.dispatchKeyEvent(event);
+    }
+
+    /**
+     * Opens the pad mapping page.
+     *
+     * <p>Called across JNI by {@code crates/benilla-app/src/android_jni.rs} when the settings
+     * panel's row is tapped, so it runs on the game thread and hands the launch to the UI thread.
+     * The page stands on top of a running client: it only rewrites `pad.txt`, and the pad's watcher
+     * re-reads that a second later, so a save is live without stopping the game.
+     */
+    public void openMappingPage() {
+        runOnUiThread(() -> startActivity(new Intent(this, MappingEditActivity.class)));
     }
 
     /**

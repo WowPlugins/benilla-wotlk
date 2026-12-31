@@ -1,11 +1,17 @@
-//! The HUD monitor pill: frame rate and battery draw, in one small translucent rectangle at
-//! the screen's top-left, toggled and dragged like the rest of the floating layer.
+//! The HUD monitor pill: frame rate, battery draw and the pad's current layer, in one small
+//! translucent rectangle at the screen's top-left, toggled and dragged like the rest of the
+//! floating layer.
 //!
 //! The numbers are the device's own surfaces: the FPS is a plain frame count over a half-second
 //! window (the [`crate::perf`] journal's per-second CSV answers deeper questions), and the
 //! watts read the battery driver's `current_now × voltage_now` (`/sys/class/power_supply/
 //! battery/`, µA × µV → 10⁻¹² W). A driver the device does not expose — a desktop box, a
 //! tablet without battery stats — shows only the FPS rather than a fake reading.
+//!
+//! The layer is the pad's own: the top of the stack [`crate::pad`] resolved this frame
+//! (`base` until a `switch` row holds another one up), which is the piece of state a player
+//! cannot see anywhere else — a hold layer that failed to release looks exactly like a key
+//! that stopped working.
 //!
 //! The pill is a floating control: it claims its finger through the touch arbiter
 //! ([`crate::touch`], a drag on it repositions [`crate::android_prefs::UiPrefs::hud`]), and
@@ -56,8 +62,11 @@ const SAMPLE_SECS: f32 = 0.5;
 /// buttons win a corner even if the pill is dragged onto one.
 const PILL_Z: u64 = u64::MAX - 10;
 
-/// The pill's unfloated height, logical px, at scale 1.0; the width fits the longest label.
+/// The pill's unfloated height, logical px, at scale 1.0; the width fits the longest label —
+/// the FPS, the watts and a two-character layer's name.
 const PILL_H: f32 = 34.0;
+/// The pill's unfloated width, logical px, at scale 1.0 — room for `61 fps  1.2 W  战斗层`.
+const PILL_W: f32 = 200.0;
 /// The pill's inset from the top-left corner at scale 1.0 — the corner the right thumb never
 /// steers through and the overlay column doesn't own.
 const MARGIN: f32 = 14.0;
@@ -88,7 +97,7 @@ impl Default for HudMonitor {
 /// offset, sized by the shared scale. A pure function so the arbiter's drag claim and the
 /// paint agree on the body.
 pub(crate) fn pill_rect(_win: Vec2, prefs: &UiPrefs) -> Rect {
-    let size = Vec2::new(172.0 * prefs.scale, PILL_H * prefs.scale);
+    let size = Vec2::new(PILL_W * prefs.scale, PILL_H * prefs.scale);
     let default = Vec2::new(MARGIN + size.x / 2.0, MARGIN + size.y / 2.0);
     Rect::from_center_size(default + prefs.hud, size)
 }
@@ -98,12 +107,18 @@ pub(crate) fn hit(pos: Vec2, win: Vec2, prefs: &UiPrefs) -> bool {
     pill_rect(win, prefs).contains(pos)
 }
 
-/// The label the pill carries: the FPS always, the watts when the driver reports them.
-fn label(hud: &HudMonitor) -> String {
-    match hud.watts {
+/// The label the pill carries: the FPS always, the watts when the driver reports them, and the
+/// pad's layer when a pad is connected.
+fn label(hud: &HudMonitor, layer: Option<&str>) -> String {
+    let mut out = match hud.watts {
         Some(w) => format!("{:.0} fps  {:.1} W", hud.fps, w),
         None => format!("{:.0} fps", hud.fps),
+    };
+    if let Some(layer) = layer {
+        out.push_str("  ");
+        out.push_str(layer);
     }
+    out
 }
 
 /// The frame counter and, once a window, the battery read. Gated on [`UiPrefs::hud_enabled`]:
@@ -156,6 +171,8 @@ fn paint(
     // An `Option` like the overlay paint's: while the settings panel is open the pill hides —
     // the modal owns the screen, and the pill would float above its wash.
     settings: Option<Res<crate::android_settings::AndroidSettings>>,
+    // The pad's last snapshot, for the layer name; absent in an app without the pad plugin.
+    pad: Option<Res<crate::pad::PadUi>>,
     atlas: Option<Res<UiFontAtlas>>,
     window: Query<&Window, With<PrimaryWindow>>,
     mut quads: ResMut<UiQuads>,
@@ -177,10 +194,11 @@ fn paint(
     let Some(atlas) = atlas else {
         return;
     };
+    let layer = pad.as_deref().and_then(crate::pad::PadUi::layer);
     let mut e = atlas.lock();
     let glyphs = layout_text_quads(
         &mut e,
-        &label(&hud),
+        &label(&hud, layer),
         Rect::new(
             pill.min.x + 8.0,
             pill.min.y + 2.0,
@@ -242,17 +260,20 @@ mod tests {
         assert!(!hit(Vec2::new(win.x * 0.5, win.y * 0.5), win, &p));
     }
 
-    /// The label: watts when the driver reports them, FPS alone when it does not.
+    /// The label: watts when the driver reports them, FPS alone when it does not, and the pad's
+    /// layer riding along when a pad is connected.
     #[test]
-    fn the_label_shows_the_watts_only_when_reported() {
+    fn the_label_shows_the_watts_and_the_pads_layer() {
         let mut hud = HudMonitor {
             fps: 61.4,
             watts: Some(1.23),
             ..default()
         };
-        assert_eq!(label(&hud), "61 fps  1.2 W");
+        assert_eq!(label(&hud, None), "61 fps  1.2 W");
+        assert_eq!(label(&hud, Some("L2层")), "61 fps  1.2 W  L2层");
         hud.watts = None;
-        assert_eq!(label(&hud), "61 fps");
+        assert_eq!(label(&hud, None), "61 fps");
+        assert_eq!(label(&hud, Some("base")), "61 fps  base");
     }
 
     /// The watts conversion: µA × µV / 10¹² — one amp at one volt is one watt.

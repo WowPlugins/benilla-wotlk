@@ -123,8 +123,65 @@ mod imp {
         .flatten()
     }
 
-    pub fn set_cutout_short_edges() {
-        let _ = with_activity_env(|env, activity| {
+    /// The soft keyboard's height in logical px, `None` when it cannot be read — below API 30, or
+    /// before the window has insets. The panel lays itself out above the keyboard with it: the IME
+    /// covers the game's window without resizing it, so a row inside that band looks live and
+    /// answers nothing, because the system's own window takes the tap first.
+    pub fn ime_height() -> Option<f32> {
+        with_activity_env(|env, activity| {
+            let sdk = env
+                .get_static_field("android/os/Build$VERSION", "SDK_INT", "I")?
+                .i()?;
+            if sdk < 30 {
+                return Ok(None);
+            }
+            let window = activity_window(env, activity)?;
+            let decor = env
+                .call_method(&window, "getDecorView", "()Landroid/view/View;", &[])?
+                .l()?;
+            let insets = env
+                .call_method(
+                    &decor,
+                    "getRootWindowInsets",
+                    "()Landroid/view/WindowInsets;",
+                    &[],
+                )?
+                .l()?;
+            if insets.is_null() {
+                return Ok(None);
+            }
+            let ime = env
+                .call_static_method("android/view/WindowInsets$Type", "ime", "()I", &[])?
+                .i()?;
+            let bottom = env
+                .call_method(
+                    &insets,
+                    "getInsets",
+                    "(I)Landroid/graphics/Insets;",
+                    &[JValue::Int(ime)],
+                )?
+                .l()?;
+            let px = env.get_field(&bottom, "bottom", "I")?.i()?;
+            // The game's logical pixels are density-scaled ones (`Window::height` is physical over
+            // the same factor), so the inset is priced the same way.
+            let resources = env
+                .call_method(activity, "getResources", "()Landroid/content/res/Resources;", &[])?
+                .l()?;
+            let metrics = env
+                .call_method(
+                    &resources,
+                    "getDisplayMetrics",
+                    "()Landroid/util/DisplayMetrics;",
+                    &[],
+                )?
+                .l()?;
+            let density = env.get_field(&metrics, "density", "F")?.f()?;
+            Ok(Some(px as f32 / density.max(0.1)))
+        })
+        .flatten()
+    }
+
+    pub fn set_cutout_short_edges() {        let _ = with_activity_env(|env, activity| {
             let sdk = env.get_static_field("android/os/Build$VERSION", "SDK_INT", "I")?.i()?;
             if sdk < 28 {
                 // `layoutInDisplayCutoutMode` joined at 28; below it there is no cutout policy
@@ -153,6 +210,21 @@ mod imp {
                 "(Landroid/view/WindowManager$LayoutParams;)V",
                 &[JValue::Object(&attrs)],
             )?;
+            Ok(())
+        });
+    }
+
+    /// Opens the pad mapping page: the settings panel's one jump out of the game and into a screen
+    /// Java draws.
+    ///
+    /// <p>The page lives in `android/app/src/main/java/com/benilla/wotlk/MappingEditActivity.java`
+    /// and edits `$BENILLA_HOME/pad.txt` only, so nothing here has to be told about the mapping —
+    /// the pad's file watcher picks the save up a second later. A failure (no activity handle yet,
+    /// or the binding missing on an older APK) is logged and dropped: a panel row that does nothing
+    /// is better than one that kills the client.
+    pub fn open_mapping_page() {
+        let _ = with_activity_env(|env, activity| {
+            env.call_method(activity, "openMappingPage", "()V", &[])?;
             Ok(())
         });
     }
@@ -324,9 +396,17 @@ mod imp {
 
     pub fn set_cutout_short_edges() {}
 
+    /// Nothing to measure off Android: the panel's window is not covered by a keyboard there.
+    pub fn ime_height() -> Option<f32> {
+        None
+    }
+
     pub fn battery_watts() -> Option<f32> {
         None
     }
+
+    /// Nothing to open off Android: the settings panel that calls this is Android's own.
+    pub fn open_mapping_page() {}
 }
 
 pub use imp::*;

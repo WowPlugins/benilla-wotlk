@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- One row of the page: a list row, a select, a settings line. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android">
+    <solid android:color="#F22A2A2A" />
+    <corners android:radius="14dp" />
+</shape>

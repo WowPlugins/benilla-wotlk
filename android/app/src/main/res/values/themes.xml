@@ -14,4 +14,19 @@
         <item name="android:windowNoTitle">true</item>
         <item name="android:windowBackground">@android:color/black</item>
     </style>
+
+    <!--
+      The pad mapping page. Not fullscreen and not the game's theme: this page carries its own
+      title bar and its own dark background, and it wants the system bars out of the way rather
+      than absent, so a phone's gesture bar does not cut into the last row.
+
+      Dark (`Theme.AppCompat`, not `Light`) because the page is drawn on near-black — the scheme
+      every other surface of the client uses.
+    -->
+    <style name="PadTheme" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">@drawable/bg_panel</item>
+        <item name="android:statusBarColor">#F21C1C1C</item>
+        <item name="android:navigationBarColor">#F21C1C1C</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
 </resources>

@@ -15,15 +15,21 @@
 //!
 //! # The layers
 //!
-//! The triggers are modifiers, not actions. Holding LT, RT or both switches the face and d-pad
-//! buttons to another layer, so four times the bindings are in reach without letting go of the
-//! sticks. A button resolves **once, at its press**: letting go of the trigger before the button
+//! Every layer is the player's own: a `switch` row holds one for as long as its button is down,
+//! and the most recently activated layer wins — `steamlike`'s rule, where a profile holds a
+//! shoulder, a d-pad direction or a trigger to reach a set of bindings. `base` is the fallback and
+//! the only name the client makes up; everything else is a name a `switch` row spells, and one no
+//! row holds up is simply not in reach.
+//!
+//! A trigger is a button like any other: its travel past `trigger` is its press and its fall back
+//! under that the release, so `switch ltrigger L2层` holds `L2层` while LT is squeezed. That is
+//! what makes a phone's pad work — it reports the trigger on an axis (`AXIS_L2`) and often sends no
+//! key event at all, so the travel *is* the button's edge there, and a pad that sends both sees one
+//! edge because the sample's list is deduplicated.
+//!
+//! A button resolves **once, at its press**: letting go of the layer's button before the button
 //! still releases the layer's binding, never the base one, and a button a layer does not remap
 //! keeps its base binding.
-//!
-//! A layer may also be a name of the player's own, held by a `switch` row: while that button is
-//! down its layer is active, and the most recently activated layer wins — `steamlike`'s own rule,
-//! where a profile holds a trigger, a shoulder or a d-pad direction to reach a set of bindings.
 //!
 //! # The ring
 //!
@@ -45,21 +51,23 @@
 //! ```text
 //! stick 0.18                    the left stick's dead zone, a fraction of full travel
 //! turn 0.18                     the right stick's
-//! trigger 0.35                  the trigger travel that counts as held, for a layer
+//! trigger 0.35                  the trigger travel that counts as its press
 //! bind south JUMP               a button's command, by its `Bindings.xml` name
-//! bind lt south ACTIONBUTTON1   a button's command in a layer (`base`, `lt`, `rt`, `both`, or a
-//!                               name of the player's own, held by a `switch` row)
+//! bind L2层 south ACTIONBUTTON1  a button's command in a layer (`base`, or a name a `switch`
+//!                               row holds up)
 //! key north f1                  a button's keyboard key: the key itself, not a command
 //! key north ctrl-3              a chord, held in the order written and let go in reverse
 //! mouse west left               a button's mouse click, at the pointer
 //! switch dpadup Layer1          hold the button for that layer (a `steamlike` layer switch)
+//! switch ltrigger L2层          the same on a trigger: past its travel, up until it comes back
 //! switch dpadup Layer1 ctrl-1   the same, with the chord held for as long as the layer is
 //! pointer rightthumb            toggle the pad's own pointer: the right stick aims it, south
 //!                               clicks left and east right
 //! radial start                  the button that opens the ring
 //! turn180 start                 the button that half-turns the character
+//! smart select                  the button that acts on the scene: nearest npc, corpse or enemy
 //! long 0.45 south 9             hold `south` that long to run `9` instead of its own binding
-//! long lt 0.45 south ctrl       the same hold only in the `lt` layer, so a layer's own hold
+//! long L2层 0.45 south ctrl     the same hold only in the `L2层` layer, so a layer's own hold
 //!                               takes over its short press (a layer naming none keeps base's)
 //! ```
 //!
@@ -209,6 +217,9 @@ pub(crate) struct PadProfile {
     pub(crate) pointer_button: Option<GamepadButton>,
     /// The button that turns the character around, if the player gives one.
     pub(crate) turn180_button: Option<GamepadButton>,
+    /// The button that runs the smart action ([`SMART_ACTION`]): talk to the nearest NPC, loot the
+    /// corpse at hand, or swing at the nearest enemy, whichever the scene offers.
+    pub(crate) smart_button: Option<GamepadButton>,
     /// The buttons whose hold means something else, by layer and button.
     pub(crate) longs: Vec<LongRow>,
     /// How many times the file has been read: `profileRevision()` in `Benilla.gp` compares it to
@@ -241,10 +252,13 @@ impl Default for PadProfile {
             rows,
             // The face and menu buttons are all spoken for, so the ring is the player's to place.
             radial_button: None,
-            // The pointer is the right stick's click: pressing the stick a player is turning with
-            // is a small cost, and a cursor no button raises is a feature nobody finds.
-            pointer_button: Some(GamepadButton::RightThumb),
+            // And so is the pointer. It used to default to the right stick's click, but that click
+            // is a button like any other — a player who maps it to the world map found the pointer
+            // coming up instead, with no way to tell why. A `pointer <button>` row is the only way
+            // to raise it now; the hint in [`Self::to_text`] shows where the row goes.
+            pointer_button: None,
             turn180_button: None,
+            smart_button: None,
             longs: Vec::new(),
             // No file read yet; [`load_profile`] counts the first.
             revision: 0,
@@ -347,6 +361,12 @@ impl PadProfile {
                     self.turn180_button = Some(button);
                 }
             }
+            // `smart <button>`: the one button that asks the scene what to do — see [`SMART_ACTION`].
+            "smart" => {
+                if let Some(button) = pad_button(rest.trim()) {
+                    self.smart_button = Some(button);
+                }
+            }
             // `long [<layer>] <secs> <button> <COMMAND|key <chord>|mouse <left|right|middle>>`: the
             // hold that means something else, taken on a shorter press by the button's own binding.
             // The layer leads, as it does on `bind`, `key` and `mouse`; left out, the row is base's.
@@ -403,12 +423,9 @@ impl PadProfile {
     }
 
     /// The layers a press resolves in, highest priority first: the held `switch` rows, the most
-    /// recently activated one ahead of the rest, then the trigger modifier, then [`BASE_LAYER`].
-    fn layers(&self, held: &[(GamepadButton, String)], triggers: Option<&str>) -> Vec<String> {
+    /// recently activated one ahead of the rest, then [`BASE_LAYER`].
+    fn layers(&self, held: &[(GamepadButton, String)]) -> Vec<String> {
         let mut out: Vec<String> = held.iter().rev().map(|(_, l)| l.clone()).collect();
-        if let Some(t) = triggers {
-            out.push(t.to_string());
-        }
         out.push(BASE_LAYER.to_string());
         out
     }
@@ -452,6 +469,8 @@ impl PadProfile {
              # `switch <button> <layer> [<chord>]` holds a layer while the button is down;\n\
              # `radial <button>` opens the ring and `pointer <button>` the pad's pointer;\n\
              # `turn180 <button>` half-turns the character, and\n\
+             # `smart <button>` talks to the nearest npc, loots the corpse at hand, or attacks the\n\
+             # nearest enemy, whichever the scene offers, and\n\
              # `long [<layer>] <secs> <button> <COMMAND|key <chord>|mouse <left|right|middle>>`\n\
              # runs another target when the button is held that long in that layer.\n",
         );
@@ -469,6 +488,10 @@ impl PadProfile {
         }
         if let Some(name) = self.turn180_button.and_then(button_name) {
             out.push_str(&format!("turn180 {name}\n"));
+        }
+        match self.smart_button.and_then(button_name) {
+            Some(name) => out.push_str(&format!("smart {name}\n")),
+            None => out.push_str("# smart select\n"),
         }
         for layer in self.layer_names() {
             let mut seated = false;
@@ -869,6 +892,8 @@ struct PadFrame {
     taps: Vec<Target>,
     /// The left stick's deflection, dead zone applied, `-1..=1` with `+y` forward.
     analog: Option<Vec2>,
+    /// A press the smart button's ([`SMART_ACTION`]) asked for this frame.
+    smart: bool,
     /// The right stick as camera look, in the logical pixels a swipe would have moved
     /// ([`crate::touch::TouchLook`]'s unit): `+x` turns right, `+y` looks down.
     ///
@@ -922,6 +947,9 @@ pub(crate) struct PadMapper {
     consumed: std::collections::HashSet<GamepadButton>,
     /// The presses still deciding whether they are long ones.
     pending: Vec<PendingLong>,
+    /// Whether each trigger (`lt`, `rt`) was past its dead zone last frame, so its travel's
+    /// crossing is the button edge [`Self::poll`] hands the rows.
+    triggers: [bool; 2],
 }
 
 impl PadMapper {
@@ -934,9 +962,9 @@ impl PadMapper {
     }
 
     /// The layers a press resolves in this frame, highest priority first: the held `switch` rows,
-    /// the triggers' layer, then [`BASE_LAYER`]. `Benilla.gp`'s `layer()` answers the first and
-    /// `bindings()` resolves every button against the list.
-    fn layer_stack(&self, profile: &PadProfile, lt: f32, rt: f32) -> Vec<String> {
+    /// then [`BASE_LAYER`]. `Benilla.gp`'s `layer()` answers the first and `bindings()` resolves
+    /// every button against the list.
+    fn layer_stack(&self, profile: &PadProfile) -> Vec<String> {
         let held: Vec<(GamepadButton, String)> = self
             .latched
             .iter()
@@ -945,16 +973,7 @@ impl PadMapper {
                 _ => None,
             })
             .collect();
-        let trigger = match (
-            lt >= profile.trigger_dead_zone,
-            rt >= profile.trigger_dead_zone,
-        ) {
-            (true, true) => Some("both"),
-            (true, false) => Some("lt"),
-            (false, true) => Some("rt"),
-            (false, false) => None,
-        };
-        profile.layers(&held, trigger)
+        profile.layers(&held)
     }
 
     /// The ring's highlight while it is up, for `Benilla.gp`'s `radial()` and the wheel's paint
@@ -965,6 +984,33 @@ impl PadMapper {
 
     /// Advance one frame. `dt` is the frame time in seconds.
     fn poll(&mut self, sample: &PadSample, profile: &PadProfile, dt: f32) -> PadFrame {
+        // A trigger's press is its travel: a pad that reports the trigger on an axis alone — the
+        // Android sampler folds `AXIS_L2` into `lt` and need not send the button at all — would
+        // otherwise latch no `switch ltrigger <layer>` row, while the same row on a shoulder button
+        // held and released as expected. Crossing the dead zone is the press, falling back under it
+        // the release, so holding a trigger holds a layer exactly as a shoulder button does, and a
+        // pad that sends the key edge too sees one edge: the list is the sample's, deduplicated.
+        let mut sample = sample.clone();
+        for (side, button, travel) in [
+            (0usize, GamepadButton::LeftTrigger, sample.lt),
+            (1, GamepadButton::RightTrigger, sample.rt),
+        ] {
+            let engaged = travel >= profile.trigger_dead_zone;
+            if engaged != self.triggers[side] {
+                self.triggers[side] = engaged;
+                let edges = if engaged {
+                    &mut sample.pressed
+                } else {
+                    &mut sample.released
+                };
+                if !edges.contains(&button) {
+                    // At the front: the trigger was already squeezed when the frame's other
+                    // presses happened, so its layer is in force for them.
+                    edges.insert(0, button);
+                }
+            }
+        }
+        let sample = &sample;
         let mut out = PadFrame::default();
         let left = crate::synth::dead_zone_rescale(sample.left, profile.stick_dead_zone);
         if left != Vec2::ZERO {
@@ -1014,15 +1060,6 @@ impl PadMapper {
                 true
             }
         });
-        let trigger = match (
-            sample.lt >= profile.trigger_dead_zone,
-            sample.rt >= profile.trigger_dead_zone,
-        ) {
-            (true, true) => Some("both"),
-            (true, false) => Some("lt"),
-            (false, true) => Some("rt"),
-            (false, false) => None,
-        };
         for button in &sample.pressed {
             // The add-on owns this button: its press is the add-on's to read from the events, and
             // the pad runs none of its bindings.
@@ -1042,6 +1079,14 @@ impl PadMapper {
                 self.pending.clear();
                 return out;
             }
+            // The smart action is the press's whole meaning: nothing of the button's own rows runs,
+            // and a hold that was running is let go, exactly as the ring's press does it.
+            if profile.smart_button == Some(*button) {
+                out.smart = true;
+                self.latched.clear();
+                self.pending.clear();
+                continue;
+            }
             // The layer stack is read fresh per press, so a switch pressed earlier in this frame
             // is already in force for a button pressed after it.
             let held: Vec<(GamepadButton, String)> = self
@@ -1052,7 +1097,7 @@ impl PadMapper {
                     _ => None,
                 })
                 .collect();
-            let layers = profile.layers(&held, trigger);
+            let layers = profile.layers(&held);
             let Some(target) = profile.binding(&layers, *button) else {
                 continue;
             };
@@ -1234,6 +1279,18 @@ pub(crate) struct PadUi {
     /// A turn-around was asked for this frame (`turn180 <button>`): [`publish_pad`] spends it as
     /// one 180° step on the camera's yaw, where the speed law is known.
     turn: bool,
+    /// The smart action was asked for this frame (`smart <button>`): [`publish_pad`] runs it as
+    /// [`SMART_ACTION`], a script of the reference's own verbs — the selection decides what a
+    /// right-click would do, and an empty selection picks the nearest thing to do it to.
+    smart: bool,
+}
+
+impl PadUi {
+    /// The layer the pad is standing in — the top of the stack the last poll resolved — for the
+    /// HUD pill ([`crate::android_hud`]); `None` with no pad, where the pill shows no layer.
+    pub(crate) fn layer(&self) -> Option<&str> {
+        self.last.connected.then_some(self.last.layer.as_str())
+    }
 }
 
 /// What a row's target is called in `bindings()`: the command's own name, its chord, or the
@@ -1297,7 +1354,7 @@ fn snapshot_pad(
         ),
         None => (Vec2::ZERO, Vec2::ZERO, Vec2::ZERO, Vec2::ZERO, 0.0, 0.0),
     };
-    let stack = mapper.layer_stack(profile, lt, rt);
+    let stack = mapper.layer_stack(profile);
     let layer = stack.first().cloned().unwrap_or_else(|| BASE_LAYER.to_string());
     let bindings = BUTTON_NAMES
         .iter()
@@ -1509,6 +1566,9 @@ fn poll_pad(
         return;
     }
     let frame = mapper.poll(&sample, &profile, time.delta_secs());
+    if frame.smart {
+        ui.smart = true;
+    }
     if let Some(v) = frame.analog {
         synth.analog(v);
     }
@@ -1590,6 +1650,13 @@ pub(crate) fn publish_pad(world: &mut World) {
     {
         turn_around(world);
     }
+    if world
+        .get_resource_mut::<PadUi>()
+        .map(|mut ui| std::mem::take(&mut ui.smart))
+        .unwrap_or(false)
+    {
+        run_smart(world);
+    }
     let Some((view, edges)) = world
         .get_resource_mut::<PadUi>()
         .and_then(|mut ui| ui.outgoing.take())
@@ -1602,6 +1669,40 @@ pub(crate) fn publish_pad(world: &mut World) {
         }
         script.set_gamepad(view);
     });
+}
+
+/// The smart action: one button, and the scene decides what a right-click on it would do.
+///
+/// Every step is one of the reference's own verbs, so nothing here invents gameplay: `AttackTarget`
+/// is the attack validator (which itself falls back to `TargetNearestEnemy` when the selection is
+/// empty or friendly), `InteractUnit` is the world right-click — the NPC's greeting, the corpse's
+/// loot window, the game object's use — and `TargetNearestFriend` is the TAB scan's friendly side,
+/// which reaches the neutral NPCs standing in front of you. The selection is asked first and the
+/// scan second: what you are looking at is what you meant.
+///
+/// A game object (a chest, a herb node) is the one thing no scan reaches for — the reference picks
+/// those with the mouse — so those stay the pointer's job (`mouse <button> right`).
+const SMART_ACTION: &str = "\
+if UnitExists(\"target\") then
+  if UnitCanAttack(\"player\", \"target\") then AttackTarget() else InteractUnit(\"target\") end
+else
+  ClearTarget()
+  TargetNearestFriend()
+  if UnitExists(\"target\") and not UnitCanAttack(\"player\", \"target\") then
+    InteractUnit(\"target\")
+  else
+    AttackTarget()
+  end
+end";
+
+/// Runs [`SMART_ACTION`] in the VM. A failure is the script's report and nothing else: the button
+/// then does nothing this press, which is what every other refused action does.
+fn run_smart(world: &mut World) {
+    let error = crate::ui_script::safe_world::lend(world, |script| script.run(SMART_ACTION).err())
+        .flatten();
+    if let Some(error) = error {
+        warn!("pad: smart action: {error}");
+    }
 }
 
 /// One 180° step on the look channel: `π / yaw_rate` logical pixels, the unit
@@ -1889,8 +1990,7 @@ mod tests {
         assert_eq!(edges[0].0, "GAMEPAD_TRIGGER");
     }
 
-    /// What `layer()` answers is the press's own stack: a held `switch` first, the trigger's layer
-    /// under it, `base` last.
+    /// What `layer()` answers is the press's own stack: the held `switch` first, `base` last.
     #[test]
     fn the_layer_stack_is_what_gp_answers() {
         let mut profile = PadProfile::default();
@@ -1900,21 +2000,38 @@ mod tests {
         pressed.pressed.push(GamepadButton::DPadUp);
         mapper.poll(&pressed, &profile, 0.016);
         assert_eq!(
-            mapper.layer_stack(&profile, 0.0, 0.0),
+            mapper.layer_stack(&profile),
             vec!["layerone".to_string(), BASE_LAYER.to_string()]
-        );
-        assert_eq!(
-            mapper.layer_stack(&profile, 0.9, 0.0),
-            vec![
-                "layerone".to_string(),
-                "lt".to_string(),
-                BASE_LAYER.to_string()
-            ]
         );
         let mut released = sample();
         released.released.push(GamepadButton::DPadUp);
         mapper.poll(&released, &profile, 0.016);
-        assert_eq!(mapper.layer_stack(&profile, 0.0, 0.0), base());
+        assert_eq!(mapper.layer_stack(&profile), base());
+    }
+
+    /// A trigger's travel is its press: `switch ltrigger <layer>` holds the layer while the trigger
+    /// is past its dead zone and lets it go when the trigger comes back up — on a pad that sends no
+    /// key event for the trigger at all, which is what a phone's own pad does.
+    #[test]
+    fn a_trigger_holds_its_switch_layer_by_its_travel() {
+        let mut profile = PadProfile::default();
+        profile.apply_line("switch ltrigger L2层");
+        let mut mapper = PadMapper::default();
+        mapper.poll(&sample(), &profile, 0.016);
+        assert_eq!(mapper.layer_stack(&profile), base());
+        // Pulled past the dead zone with no button edge in the sample: the switch latches.
+        let pulled = PadSample {
+            lt: 0.8,
+            ..sample()
+        };
+        mapper.poll(&pulled, &profile, 0.016);
+        assert_eq!(
+            mapper.layer_stack(&profile),
+            vec!["L2层".to_string(), BASE_LAYER.to_string()]
+        );
+        // Let go: the travel falls back under the dead zone and base is the top again.
+        mapper.poll(&sample(), &profile, 0.016);
+        assert_eq!(mapper.layer_stack(&profile), base());
     }
 
     /// An add-on's `Benilla.gp.pointer(true)` raises the pointer, and the pad button's absence
@@ -2074,13 +2191,14 @@ mod tests {
         assert_eq!(back.longs, profile.longs);
     }
 
-    /// A hold resolves in the layers its press did: holding `lt` makes `south`'s hold the layer's
-    /// target, not base's.
+    /// The triggers select no layer of their own any more: the same hold, on a trigger the profile
+    /// gives a `switch`, is a layer like any other — held by travel, released by it.
     #[test]
     fn a_layer_long_press_takes_over_its_hold() {
         let mut profile = PadProfile::default();
         profile.apply_line("long 0.1 south TOGGLEAUTORUN");
-        profile.apply_line("long lt 0.1 south key ctrl");
+        profile.apply_line("long L2层 0.1 south key ctrl");
+        profile.apply_line("switch ltrigger L2层");
         let mut mapper = PadMapper::default();
         let pressed = PadSample {
             lt: 1.0,
@@ -2102,7 +2220,7 @@ mod tests {
         assert_eq!(
             fired,
             vec![Target::Keys(vec![KeyCode::ControlLeft])],
-            "past the threshold the lt layer's hold fires, not base's"
+            "past the threshold the L2层 hold fires, not base's"
         );
     }
 
@@ -2150,9 +2268,8 @@ mod tests {
         assert_eq!(profile.binding(&base(), GamepadButton::DPadUp), None);
         assert_eq!(profile.radial_button, None);
         assert_eq!(
-            profile.pointer_button,
-            Some(GamepadButton::RightThumb),
-            "the pointer is a click of the right stick, which nothing else uses"
+            profile.pointer_button, None,
+            "the pointer is opt-in: the right stick's click belongs to whatever the player binds"
         );
     }
 
@@ -2197,37 +2314,40 @@ mod tests {
     #[test]
     fn a_layered_bind_leaves_the_other_layers_alone() {
         let mut profile = PadProfile::default();
-        profile.apply_line("bind lt west MULTIACTIONBAR1BUTTON3");
+        profile.apply_line("bind L2层 west MULTIACTIONBAR1BUTTON3");
         profile.apply_line("radial start");
+        let l2 = profile.layers(&[(GamepadButton::LeftTrigger, "L2层".to_string())]);
         assert_eq!(
-            profile.binding(&profile.layers(&[], Some("lt")), GamepadButton::West),
+            profile.binding(&l2, GamepadButton::West),
             Some(&cmd("MULTIACTIONBAR1BUTTON3"))
         );
         assert_eq!(
             profile.binding(&base(), GamepadButton::West),
             Some(&cmd("SITORSTAND"))
         );
+        let other = profile.layers(&[(GamepadButton::LeftTrigger, "other".to_string())]);
         assert_eq!(
-            profile.binding(&profile.layers(&[], Some("both")), GamepadButton::West),
+            profile.binding(&other, GamepadButton::West),
             Some(&cmd("SITORSTAND")),
             "an unremapped layer falls back to base"
         );
         assert_eq!(profile.radial_button, Some(GamepadButton::Start));
     }
 
-    /// `key` rows take a key or a chord, `mouse` rows a button, and a layer of the player's own is
-    /// as good as a built-in one.
+    /// `key` rows take a key or a chord, `mouse` rows a button, and a layer is whatever name a
+    /// `switch` row holds up.
     #[test]
     fn key_mouse_and_named_layers_parse() {
         let mut profile = PadProfile::default();
         for line in [
             "key north f1",
-            "key lt north ctrl-shift-3",
+            "key L2层 north ctrl-shift-3",
             "mouse west left",
-            "mouse lt west right",
+            "mouse L2层 west right",
             "pointer rightthumb",
             // A name of the player's own, seated by a switch.
             "switch dpadup Layer1",
+            "switch ltrigger L2层",
             "key Layer1 south num1",
         ] {
             profile.apply_line(line);
@@ -2236,11 +2356,9 @@ mod tests {
             profile.binding(&base(), GamepadButton::North),
             Some(&Target::Keys(vec![KeyCode::F1]))
         );
+        let l2 = profile.layers(&[(GamepadButton::LeftTrigger, "L2层".to_string())]);
         assert_eq!(
-            profile.binding(
-                &profile.layers(&[], Some("lt")),
-                GamepadButton::North
-            ),
+            profile.binding(&l2, GamepadButton::North),
             Some(&Target::Keys(vec![
                 KeyCode::ControlLeft,
                 KeyCode::ShiftLeft,
@@ -2252,7 +2370,7 @@ mod tests {
             Some(&Target::Mouse(MouseButton::Left))
         );
         assert_eq!(profile.pointer_button, Some(GamepadButton::RightThumb));
-        let switched = profile.layers(&[(GamepadButton::DPadUp, "Layer1".to_string())], None);
+        let switched = profile.layers(&[(GamepadButton::DPadUp, "Layer1".to_string())]);
         assert_eq!(switched, vec!["Layer1".to_string(), BASE_LAYER.to_string()]);
         assert_eq!(
             profile.binding(&switched, GamepadButton::South),
@@ -2334,30 +2452,21 @@ mod tests {
         assert_eq!(back.pointer_button, defaults.pointer_button);
     }
 
-    /// The triggers select a layer under whatever `switch` rows hold, base always last; the ring's
-    /// wedges run clockwise from the top.
+    /// The `switch` rows are the layers, base always last and the most recently activated first;
+    /// the ring's wedges run clockwise from the top.
     #[test]
     fn layers_and_wedges_follow_the_pad() {
         let profile = PadProfile::default();
-        assert_eq!(profile.layers(&[], None), base());
+        assert_eq!(profile.layers(&[]), base());
+        // The most recently activated layer is resolved first.
         assert_eq!(
-            profile.layers(&[], Some("lt")),
-            vec!["lt".to_string(), BASE_LAYER.to_string()]
-        );
-        // The most recently activated layer is resolved first: a switch pressed under a trigger
-        // wins over the trigger's own layer.
-        assert_eq!(
-            profile.layers(
-                &[
-                    (GamepadButton::DPadUp, "Layer1".to_string()),
-                    (GamepadButton::DPadLeft, "Layer2".to_string()),
-                ],
-                Some("rt")
-            ),
+            profile.layers(&[
+                (GamepadButton::DPadUp, "Layer1".to_string()),
+                (GamepadButton::DPadLeft, "Layer2".to_string()),
+            ]),
             vec![
                 "Layer2".to_string(),
                 "Layer1".to_string(),
-                "rt".to_string(),
                 BASE_LAYER.to_string()
             ]
         );
@@ -2399,13 +2508,18 @@ mod tests {
     #[test]
     fn a_press_keeps_the_layer_it_resolved_in() {
         let mut profile = PadProfile::default();
-        profile.apply_line("bind lt west MULTIACTIONBAR1BUTTON3");
+        profile.apply_line("bind L2层 west MULTIACTIONBAR1BUTTON3");
+        profile.apply_line("switch ltrigger L2层");
         let mut mapper = PadMapper::default();
         let mut s = sample();
         s.lt = 0.9;
         s.pressed.push(GamepadButton::West);
         let frame = poll(&mut mapper, &profile, &s);
-        assert_eq!(frame.held, vec![cmd("MULTIACTIONBAR1BUTTON3")]);
+        assert_eq!(
+            frame.held,
+            vec![cmd("MULTIACTIONBAR1BUTTON3")],
+            "the trigger's travel is its press, so its layer is up before west's"
+        );
         s.lt = 0.0;
         s.pressed.clear();
         let frame = poll(&mut mapper, &profile, &s);
