@@ -547,6 +547,17 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             })?,
         )?;
     }
+    // `TargetNearestInteractable()`: the pad's interaction key, a client addition beside the seven
+    // shims. It reads no argument and runs no macro bookkeeping: every press asks the scene what is
+    // in reach and in front of the character, so a press after walking somewhere answers about
+    // where the player stands now.
+    g.set(
+        "TargetNearestInteractable",
+        lua.create_function(|lua, ()| {
+            push_call(lua, ScriptCall::TargetInteractable);
+            Ok(())
+        })?,
+    )?;
     // `TargetDirectionEnemy(facing [, cone])` (`0x525c30`) and `TargetDirectionFriend(facing [,
     // cone])` (`0x525cd0`): require a numeric facing, consume the macro once-per-run nearest bit,
     // gate on protected-call taint (`0x5252d9`), and run the cone walk (`0x5252d0`).

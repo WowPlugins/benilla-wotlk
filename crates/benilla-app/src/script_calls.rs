@@ -1129,6 +1129,7 @@ fn apply_one(
             ScriptCall::TargetNearest { mode, reverse } => {
                 appliers.p0().target_nearest(mode, reverse, ui.0);
             }
+            ScriptCall::TargetInteractable => appliers.p0().target_interactable(ui.0),
             ScriptCall::TargetDirection {
                 facing,
                 cone,

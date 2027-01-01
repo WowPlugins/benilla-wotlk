@@ -1,6 +1,5 @@
 package com.benilla.wotlk;
 
-import android.content.Intent;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -53,6 +52,9 @@ public class MainActivity extends GameActivity {
     /** Let go of everything: centred sticks, triggers up, every held button released. */
     private static native void nativePadReset();
 
+    /** The pad mapping page while it is up, so a second tap raises nothing new; `null` otherwise. */
+    private MappingEditDialog mappingDialog;
+
     /**
      * Whether an input source is a pad. A pad's d-pad arrives as {@code KEYCODE_DPAD_*} with the
      * {@code DPAD} bit set, its face buttons as {@code KEYCODE_BUTTON_*} with the {@code GAMEPAD}
@@ -87,9 +89,20 @@ public class MainActivity extends GameActivity {
      * panel's row is tapped, so it runs on the game thread and hands the launch to the UI thread.
      * The page stands on top of a running client: it only rewrites `pad.txt`, and the pad's watcher
      * re-reads that a second later, so a save is live without stopping the game.
+     *
+     * <p>A dialog rather than an activity: an activity would pause this one, the client's update
+     * loop would stop, and the server would drop the world session a minute later. Only one is ever
+     * open — a second tap while the page is up is not a second page.
      */
     public void openMappingPage() {
-        runOnUiThread(() -> startActivity(new Intent(this, MappingEditActivity.class)));
+        runOnUiThread(() -> {
+            if (mappingDialog != null && mappingDialog.isShowing()) {
+                return;
+            }
+            mappingDialog = new MappingEditDialog(this);
+            mappingDialog.setOnDismissListener(dialog -> mappingDialog = null);
+            mappingDialog.show();
+        });
     }
 
     /**

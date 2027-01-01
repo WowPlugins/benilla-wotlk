@@ -184,6 +184,20 @@ impl ScriptSelect<'_, '_> {
         );
     }
 
+    /// `TargetNearestInteractable()`: the pad's interaction key. Keeps the selection while it is
+    /// still in reach and usable, else takes the nearest unit in front of the character — see
+    /// [`scan::interact_pick`] for why its rules are not the TAB cycler's.
+    pub(crate) fn target_interactable(&mut self, ui: &mut UiEvents) {
+        let engaged = self.commit.engaged();
+        scan::interact_pick(
+            &self.scan,
+            self.commit.selection.as_mut(),
+            &mut self.commit.seam,
+            engaged,
+            ui,
+        );
+    }
+
     /// `TargetDirectionEnemy` / `TargetDirectionFriend` (`0x5252d0`, callback `0x518f40`).
     pub(crate) fn target_direction(
         &mut self,

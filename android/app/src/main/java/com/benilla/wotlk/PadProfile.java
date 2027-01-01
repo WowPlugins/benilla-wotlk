@@ -125,10 +125,23 @@ final class PadProfile {
         static Target smart() {
             return new Target(SMART, "smart", "");
         }
+    }
 
-        /** Whether this target is one of the whole-file directives. */
-        boolean global() {
-            return type == RADIAL || type == TURN180 || type == SMART;
+    /**
+     * `radial`, `turn180` and `smart` in a row's tail: the client's own three actions, which a
+     * `bind` row spells instead of a `Bindings.xml` command, so they answer in any layer and on a
+     * hold like a command does.
+     */
+    private static Target actionTarget(String word) {
+        switch (lower(word)) {
+            case "radial":
+                return Target.radial();
+            case "turn180":
+                return Target.turnAround();
+            case "smart":
+                return Target.smart();
+            default:
+                return null;
         }
     }
 
@@ -271,6 +284,21 @@ final class PadProfile {
         return null;
     }
 
+    /**
+     * The layer's holds, in the file's order. A button may own one of these with no short-press row
+     * at all — the file says `long 0.45 west radial` and nothing else — so the page's list cannot be
+     * built from the rows alone or that button has no way back into its dialog.
+     */
+    List<LongRow> longsIn(String layer) {
+        List<LongRow> out = new ArrayList<>();
+        for (LongRow row : longs) {
+            if (same(row.layer, layer)) {
+                out.add(row);
+            }
+        }
+        return out;
+    }
+
     /** The buttons whose hold brings `layer` up. */
     List<String> buttonsHolding(String layer) {
         List<String> out = new ArrayList<>();
@@ -290,16 +318,9 @@ final class PadProfile {
         // cannot be the one it is written in.
         String seat = target.type == Target.HELD ? BASE_LAYER : layer;
         rebuild();
-        if (target.global()) {
-            // The ring and the half-turn are whole-file directives, not rows: the press they own
-            // runs nothing else, so the row the page was standing on gives way to the line.
-            delete(slotLines(seat, button));
-            rebuild();
-            setGlobalButton(target.value, button);
-            return;
-        }
-        // And the other way round: a real action on a button the ring or the half-turn owns takes
-        // the directive away, so the file says what the page shows.
+        // A button given a row keeps no whole-file directive: `radial start` outranks the row in the
+        // client's own read, so the directive goes when a row takes the button. The same three
+        // actions are rows now (`bind <slot> radial`), which a layer and a hold can each have.
         for (String head : GLOBAL_HEADS) {
             if (button != null && button.equalsIgnoreCase(globalButton(head))) {
                 setGlobalButton(head, null);
@@ -494,7 +515,9 @@ final class PadProfile {
             } else if ("bind".equals(head)) {
                 Slot slot = slot(parts, 1);
                 if (slot != null && slot.tail < parts.length) {
-                    rows.add(new Row(i, slot.layer, slot.button, Target.command(parts[slot.tail])));
+                    Target action = actionTarget(parts[slot.tail]);
+                    rows.add(new Row(i, slot.layer, slot.button,
+                            action != null ? action : Target.command(parts[slot.tail])));
                 }
             } else if ("key".equals(head)) {
                 Slot slot = slot(parts, 1);
@@ -565,7 +588,8 @@ final class PadProfile {
             String name = lower(parts[at + 1]);
             return MOUSE_BUTTONS.contains(name) ? Target.mouse(name) : null;
         }
-        return Target.command(parts[at]);
+        Target action = actionTarget(parts[at]);
+        return action != null ? action : Target.command(parts[at]);
     }
 
     /**
@@ -589,6 +613,12 @@ final class PadProfile {
         String slot = same(layer, BASE_LAYER) ? button : layer + " " + button;
         switch (target.type) {
             case Target.COMMAND:
+                return "bind " + slot + " " + target.value;
+            // The three actions are the same row as a command, spelled by word (`pad.rs`'s
+            // `action_target`): `bind <slot> radial`, `… turn180`, `… smart`.
+            case Target.RADIAL:
+            case Target.TURN180:
+            case Target.SMART:
                 return "bind " + slot + " " + target.value;
             case Target.KEYS:
                 return "key " + slot + " " + target.value;

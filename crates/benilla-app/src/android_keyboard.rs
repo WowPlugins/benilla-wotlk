@@ -64,11 +64,14 @@ impl Plugin for AndroidKeyboardPlugin {
 /// The IME's committed text, turned into the key press every text surface already reads.
 ///
 /// A soft keyboard never sends key events for what it types: the IME composes in its own window
-/// and hands the finished text to the activity (`InputConnection.commitText`), which winit forwards
-/// as [`bevy::window::Ime::Commit`]. The client's text surfaces read `KeyboardInput.text` — the
-/// field winit fills for a hardware key — so without this turn a phone typed into silence: the chat
-/// box, the login fields and the settings panel all stayed empty whatever the keyboard showed,
-/// Chinese and English alike.
+/// and hands the finished text to the activity (`InputConnection.commitText`). On Android winit
+/// raises no [`bevy::window::Ime`] at all — its `set_ime_allowed` only shows or hides the keyboard
+/// — so the text is read off the activity's own `TextInputState`
+/// ([`crate::android_jni::ime_text`]); the `Ime` reader stays for the desktops that do send it.
+///
+/// The client's text surfaces read `KeyboardInput.text` — the field winit fills for a hardware key
+/// — so without this turn a phone typed into silence: the chat box, the login fields and the
+/// settings panel all stayed empty whatever the keyboard showed, Chinese and English alike.
 ///
 /// One message per commit, carrying the whole string: an IME commits a word, not a keystroke, and
 /// `char_input` takes a run of characters. Pre-edit text is the IME's own preview and is not
@@ -78,9 +81,21 @@ impl Plugin for AndroidKeyboardPlugin {
 fn ime_commit(
     mut ime: MessageReader<bevy::window::Ime>,
     mut keys: MessageWriter<bevy::input::keyboard::KeyboardInput>,
+    visible: Res<SoftKeyboardVisible>,
+    window: Query<Entity, With<bevy::window::PrimaryWindow>>,
 ) {
     use bevy::input::keyboard::{Key, KeyCode, NativeKeyCode};
     use bevy::input::ButtonState;
+    let mut commit = |window: Entity, value: &str| {
+        keys.write(bevy::input::keyboard::KeyboardInput {
+            key_code: KeyCode::Unidentified(NativeKeyCode::Unidentified),
+            logical_key: Key::Character(value.into()),
+            state: ButtonState::Pressed,
+            text: Some(value.into()),
+            repeat: false,
+            window,
+        });
+    };
     for event in ime.read() {
         let bevy::window::Ime::Commit { window, value } = event else {
             continue;
@@ -88,14 +103,17 @@ fn ime_commit(
         if value.is_empty() {
             continue;
         }
-        keys.write(bevy::input::keyboard::KeyboardInput {
-            key_code: KeyCode::Unidentified(NativeKeyCode::Unidentified),
-            logical_key: Key::Character(value.clone().into()),
-            state: ButtonState::Pressed,
-            text: Some(value.clone().into()),
-            repeat: false,
-            window: *window,
-        });
+        commit(*window, value);
+    }
+    // The activity's input connection, read only while the player has the keyboard up: whether the
+    // IME is present is the player's decision ([`SoftKeyboardVisible`]), and a keyboard that is
+    // not up cannot have committed anything.
+    if visible.0 {
+        if let Some(value) = crate::android_jni::ime_text() {
+            if let Some(window) = window.iter().next() {
+                commit(window, &value);
+            }
+        }
     }
 }
 

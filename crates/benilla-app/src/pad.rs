@@ -1,7 +1,10 @@
 //! Gamepad: the desktop pad as a producer on the command layer ([`crate::synth`]).
 //!
 //! 3.3.5a has no pad support, as it has no touch support (deviation, like [`crate::touch`]): the
-//! left stick drives the same movement bits a thumb's does, and a button presses either the command
+//! left stick walks the character with the keyboard's own **W/A/S/D** — real key edges, not the
+//! movement bits a touch stick writes — so a binding's `Start`/`Stop` body and every reader of the
+//! keyboard see the pad, and a rebind carries the stick with it exactly as it carries a key. A
+//! button presses either the command
 //! a key's press runs — so a rebind or a profile applies to both — or, with `key`/`mouse`, the
 //! keyboard key and mouse button a `steamlike` profile injects into the reference client. The
 //! second form is the reason the pad can carry a mapping made for the Windows client: those
@@ -55,6 +58,8 @@
 //! bind south JUMP               a button's command, by its `Bindings.xml` name
 //! bind L2层 south ACTIONBUTTON1  a button's command in a layer (`base`, or a name a `switch`
 //!                               row holds up)
+//! bind L2层 north radial        one of the client's own three actions instead of a command:
+//!                               `radial` (the ring), `turn180`, `smart` (see below)
 //! key north f1                  a button's keyboard key: the key itself, not a command
 //! key north ctrl-3              a chord, held in the order written and let go in reverse
 //! mouse west left               a button's mouse click, at the pointer
@@ -67,8 +72,10 @@
 //! turn180 start                 the button that half-turns the character
 //! smart select                  the button that acts on the scene: nearest npc, corpse or enemy
 //! long 0.45 south 9             hold `south` that long to run `9` instead of its own binding
-//! long L2层 0.45 south ctrl     the same hold only in the `L2层` layer, so a layer's own hold
-//!                               takes over its short press (a layer naming none keeps base's)
+//! long L2层 0.45 south ctrl     the same hold only in the `L2层` layer: a hold belongs to the
+//!                               layer the press was made in, and a layer that names none simply
+//!                               has none — it never borrows base's
+//! long 0.45 east smart          a hold may name any target a `bind` row can, the actions too
 //! ```
 //!
 //! # The pointer
@@ -98,27 +105,29 @@ use crate::synth::Synth;
 const FILE_NAME: &str = "pad.txt";
 
 /// How far the aiming stick must lean before the ring's highlight follows it, past the dead zone.
-const RADIAL_AIM: f32 = 0.5;
+const RADIAL_AIM: f32 = 0.45;
 
 /// Hold time under which the ring button's release is a tap (a ring that stays up) rather than a
 /// pick.
 const RADIAL_TAP_SECS: f32 = 0.25;
 
 /// The ring's entries, clockwise from the top: every window a desktop player reaches by key, by
-/// its label and its `Bindings.xml` command.
+/// its label and its `Bindings.xml` command. The labels are the client's own words for those
+/// windows — the wheel is read at a glance under a thumb, and a translated name is the one the
+/// rest of the interface uses.
 pub(crate) const RADIAL_ITEMS: &[(&str, &str)] = &[
-    ("Character", "TOGGLECHARACTER0"),
-    ("Bags", "OPENALLBAGS"),
-    ("Spellbook", "TOGGLESPELLBOOK"),
-    ("Talents", "TOGGLETALENTS"),
-    ("Quest log", "TOGGLEQUESTLOG"),
-    ("Map", "TOGGLEWORLDMAP"),
-    ("Social", "TOGGLESOCIAL"),
-    ("Chat", "OPENCHAT"),
-    ("Reputation", "TOGGLECHARACTER2"),
-    ("Skills", "TOGGLECHARACTER1"),
-    ("Pet", "TOGGLECHARACTER3"),
-    ("Game menu", "TOGGLEGAMEMENU"),
+    ("角色", "TOGGLECHARACTER0"),
+    ("背包", "OPENALLBAGS"),
+    ("法术", "TOGGLESPELLBOOK"),
+    ("天赋", "TOGGLETALENTS"),
+    ("任务", "TOGGLEQUESTLOG"),
+    ("地图", "TOGGLEWORLDMAP"),
+    ("社交", "TOGGLESOCIAL"),
+    ("聊天", "OPENCHAT"),
+    ("声望", "TOGGLECHARACTER2"),
+    ("技能", "TOGGLECHARACTER1"),
+    ("宠物", "TOGGLECHARACTER3"),
+    ("菜单", "TOGGLEGAMEMENU"),
 ];
 
 pub(crate) struct PadPlugin;
@@ -170,12 +179,32 @@ enum Target {
     Keys(Vec<KeyCode>),
     /// A mouse button, clicked at the pointer.
     Mouse(MouseButton),
+    /// The ring ([`crate::ui_radial`]): the press opens it and nothing else of the button's runs.
+    /// A `bind` row spells it `radial`, so it answers in any layer and on a hold like any other.
+    Radial,
+    /// Half a turn on the camera, spent where the speed law lives (one `turn180` row's meaning).
+    Turn180,
+    /// The scene's own action ([`SMART_ACTION`]): talk to the nearest npc, loot the corpse at hand,
+    /// or swing at the nearest enemy. A `bind`/`long` row spells it `smart`.
+    Smart,
     /// A layer held for as long as the button is, with a chord held alongside it — `steamlike`'s
     /// `SwitchLayer`/`SwitchLayerAndKey`, the state the layer's own rows are resolved in.
     Held {
         layer: String,
         keys: Vec<KeyCode>,
     },
+}
+
+/// The three actions a row names by word rather than by a `Bindings.xml` command: `radial`,
+/// `turn180` and `smart`. They are not commands the game has, and spelling one in a `bind` or a
+/// `long` row is how a button gets it — in a layer, and on a hold, as any command can be.
+fn action_target(name: &str) -> Option<Target> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "radial" => Some(Target::Radial),
+        "turn180" => Some(Target::Turn180),
+        "smart" => Some(Target::Smart),
+        _ => None,
+    }
 }
 
 /// One row of the mapping: in `layer`, `button` does `target`.
@@ -188,8 +217,7 @@ pub(crate) struct PadRow {
 
 /// One `long` row: holding `button` past `secs` in `layer` runs `target` instead of the button's
 /// own binding. A button may hold in more than one layer, as a `bind`/`key` row can: the press
-/// resolves its hold in the layer it was pressed in, and a layer that names no hold falls back to
-/// base.
+/// resolves its hold in the layer it was pressed in, and no other layer's hold answers it.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LongRow {
     /// The layer the hold resolves in; [`BASE_LAYER`] when the row names none.
@@ -298,7 +326,13 @@ impl PadProfile {
                 let Some(command) = tail.first() else {
                     return;
                 };
-                self.set(layer, button, Target::Command(command.to_ascii_uppercase()));
+                // `radial`, `turn180` and `smart` are the three actions the client adds on top of
+                // the game's commands, so a `bind` row can put any of them on any button.
+                let target = match action_target(command) {
+                    Some(target) => target,
+                    None => Target::Command(command.to_ascii_uppercase()),
+                };
+                self.set(layer, button, target);
             }
             // `key <button> <key|chord>`, or `key <layer> <button> <key|chord>`.
             "key" => {
@@ -431,14 +465,15 @@ impl PadProfile {
     }
 
     /// The long press `button` answers in `layers` (highest priority first, [`BASE_LAYER`] last):
-    /// the layer stack's first row for it, so a hold a layer names is that layer's, and one it
-    /// does not falls back to base's.
+    /// the top layer's own row for it, never one inherited from below. A hold is the layer's own
+    /// meaning for the button — a layer that names none does not borrow base's, it simply has no
+    /// long press, and the button runs its short one on release. Base is not special here: a press
+    /// made on the base layer *is* the base layer's, and base's holds answer it.
     fn long_press(&self, layers: &[String], button: GamepadButton) -> Option<&LongRow> {
-        layers.iter().find_map(|l| {
-            self.longs
-                .iter()
-                .find(|row| row.layer.eq_ignore_ascii_case(l) && row.button == button)
-        })
+        let layer = layers.first()?;
+        self.longs
+            .iter()
+            .find(|row| row.layer.eq_ignore_ascii_case(layer) && row.button == button)
     }
 
     /// Replace a base-layer button's command for the rest of the session
@@ -471,8 +506,9 @@ impl PadProfile {
              # `turn180 <button>` half-turns the character, and\n\
              # `smart <button>` talks to the nearest npc, loots the corpse at hand, or attacks the\n\
              # nearest enemy, whichever the scene offers, and\n\
-             # `long [<layer>] <secs> <button> <COMMAND|key <chord>|mouse <left|right|middle>>`\n\
-             # runs another target when the button is held that long in that layer.\n",
+             # `long [<layer>] <secs> <button> <COMMAND|key <chord>|mouse <left|right|middle>|radial|turn180|smart>`\n\
+             # runs another target when the button is held that long in that layer — never one\n\
+             # borrowed from the layer below it.\n",
         );
         out.push_str(&format!("stick {:.2}\n", self.stick_dead_zone));
         out.push_str(&format!("turn {:.2}\n", self.turn_dead_zone));
@@ -531,6 +567,10 @@ impl PadProfile {
                             false => out.push_str(&format!("switch {button} {layer} {chord}\n")),
                         }
                     }
+                    // The three actions print as the words they are read back by, in any layer.
+                    Target::Radial => out.push_str(&format!("bind {slot} radial\n")),
+                    Target::Turn180 => out.push_str(&format!("bind {slot} turn180\n")),
+                    Target::Smart => out.push_str(&format!("bind {slot} smart\n")),
                 }
             }
         }
@@ -542,6 +582,10 @@ impl PadProfile {
                 Target::Command(command) => command.clone(),
                 Target::Keys(keys) => format!("key {}", chord_text(keys)),
                 Target::Mouse(button) => format!("mouse {}", mouse_name(*button)),
+                // The three actions, by the word a `bind` row spells them with too.
+                Target::Radial => "radial".to_string(),
+                Target::Turn180 => "turn180".to_string(),
+                Target::Smart => "smart".to_string(),
                 Target::Held { .. } => continue,
             };
             // The layer leads when it is not base's, the head the parser reads back.
@@ -630,7 +674,10 @@ fn long_target(tail: &[&str]) -> Option<Target> {
             (!keys.is_empty()).then_some(Target::Keys(keys))
         }
         ["mouse", rest @ ..] => mouse_target(&rest.join(" ")),
-        [command, ..] => Some(Target::Command(command.to_ascii_uppercase())),
+        [word, ..] => match action_target(word) {
+            Some(target) => Some(target),
+            None => Some(Target::Command(word.to_ascii_uppercase())),
+        },
         [] => None,
     }
 }
@@ -890,10 +937,13 @@ struct PadFrame {
     /// What goes down and up inside one frame: a button pressed and released between two frames,
     /// and a ring's pick.
     taps: Vec<Target>,
-    /// The left stick's deflection, dead zone applied, `-1..=1` with `+y` forward.
+    /// The left stick's deflection, dead zone applied, `-1..=1` with `+y` forward. Spent as the
+    /// keyboard's own W/A/S/D edges ([`apply_stick`]), not as the touch stick's movement bits.
     analog: Option<Vec2>,
     /// A press the smart button's ([`SMART_ACTION`]) asked for this frame.
     smart: bool,
+    /// A half-turn was asked for this frame (`turn180`, or a `bind`/`long` row naming it).
+    turn: bool,
     /// The right stick as camera look, in the logical pixels a swipe would have moved
     /// ([`crate::touch::TouchLook`]'s unit): `+x` turns right, `+y` looks down.
     ///
@@ -941,6 +991,10 @@ pub(crate) struct PadMapper {
     /// The keys the pad holds down this frame, last frame's, in the order the rows wrote them, so
     /// a chord's keys go down in that order and come up in the reverse.
     keys: Vec<KeyCode>,
+    /// The direction keys the left stick holds this frame, last frame's. Kept apart from [`Self::
+    /// keys`] — the stick restates itself every frame while a row holds what its press resolved to
+    /// — and both sets end in the same [`key_edge`] calls.
+    stick_keys: Vec<KeyCode>,
     radial: Option<Radial>,
     /// The buttons an add-on owns this frame (`Benilla.gp.consume`): their presses resolve to
     /// nothing, and a hold already running is let go as the add-on takes them.
@@ -955,8 +1009,12 @@ pub(crate) struct PadMapper {
 impl PadMapper {
     /// Let go of everything held: something else took the pad (the ring, the pointer), and the
     /// holds a button was standing for are over.
+    ///
+    /// A held `switch` is not one of them: it is the layer the player put themselves in by pressing
+    /// that button, not a binding the pad is running, and taking the pad away must not drop the
+    /// player back to `base` while their finger is still on the switch.
     fn let_go(&mut self) {
-        self.latched.clear();
+        self.latched.retain(|(_, target)| matches!(target, Target::Held { .. }));
         self.radial = None;
         self.pending.clear();
     }
@@ -980,6 +1038,12 @@ impl PadMapper {
     /// ([`crate::ui_radial`]).
     pub(crate) fn radial_state(&self) -> Option<Option<usize>> {
         self.radial.as_ref().map(|r| r.selected)
+    }
+
+    /// Drops the ring without picking anything: the keyboard's Escape, which a player reaches for
+    /// when a wheel is in the way and they would rather not choose from it.
+    pub(crate) fn cancel_radial(&mut self) {
+        self.radial = None;
     }
 
     /// Advance one frame. `dt` is the frame time in seconds.
@@ -1021,7 +1085,7 @@ impl PadMapper {
         // The ring owns the sticks and the buttons while it is up; movement keeps working under it,
         // so a player can walk the ring.
         if self.radial.is_some() {
-            self.step_radial(left, right, sample, profile, dt, &mut out);
+            self.step_radial(left, sample, profile, dt, &mut out);
             return out;
         }
 
@@ -1043,11 +1107,30 @@ impl PadMapper {
         }
         // The long presses: a hold that reaches its threshold fires its own target once, and a
         // release before it runs the button's own binding instead.
+        let mut fired_long = Vec::new();
         for p in &mut self.pending {
             p.held += dt;
             if !p.fired && p.held >= p.secs {
-                out.taps.push(p.long.clone());
+                fired_long.push(p.long.clone());
                 p.fired = true;
+            }
+        }
+        // A hold may name any of the three actions, exactly as a short press can; each is spent
+        // here rather than in the taps, where a target means "a command to run".
+        for target in fired_long {
+            match target {
+                Target::Turn180 => out.turn = true,
+                Target::Smart => out.smart = true,
+                Target::Radial => {
+                    self.radial = Some(Radial {
+                        button: None,
+                        held_for: 0.0,
+                        selected: None,
+                        moved: false,
+                    });
+                    self.pending.clear();
+                }
+                target => out.taps.push(target),
             }
         }
         self.pending.retain(|p| {
@@ -1073,17 +1156,17 @@ impl PadMapper {
                     selected: None,
                     moved: false,
                 });
-                // The press that opens the ring is the ring's, not a binding's, and a hold that was
-                // running is let go as the ring takes the pad.
-                self.latched.clear();
+                // The press that opens the ring is the ring's, not a binding's, and a hold still
+                // waiting for its threshold is let go — but a held `switch` is not: the ring's
+                // picks run in the layer the player is holding.
                 self.pending.clear();
                 return out;
             }
             // The smart action is the press's whole meaning: nothing of the button's own rows runs,
-            // and a hold that was running is let go, exactly as the ring's press does it.
+            // and a hold still waiting for its threshold is let go, exactly as the ring's press
+            // does it. The held layers stay: a `switch` under the press is the layer it acts in.
             if profile.smart_button == Some(*button) {
                 out.smart = true;
-                self.latched.clear();
                 self.pending.clear();
                 continue;
             }
@@ -1106,8 +1189,8 @@ impl PadMapper {
             // the frame it was pressed, as the reference's mouse button click is.
             let target = target.clone();
             // A `long` row holds the button's own binding until the hold is decided: the release
-            // runs it, unless the threshold fires the long target first. The hold resolves in the
-            // layers the press resolves in, so a layer's own long press takes over its short one.
+            // runs it, unless the threshold fires the long target first. The hold is the layer's
+            // own — a layer that names none has no hold, and never borrows base's.
             if let Some(long) = profile.long_press(&layers, *button) {
                 self.pending.push(PendingLong {
                     button: *button,
@@ -1118,6 +1201,38 @@ impl PadMapper {
                     fired: false,
                 });
                 continue;
+            }
+            // The three actions the client adds on top of the game's commands, whether a row names
+            // them or a whole-file directive does: each is the press's whole meaning, so none of
+            // them outlives the frame as a held target.
+            match target {
+                Target::Radial => {
+                    // The ring takes the sticks and the buttons, not the player's holds: a `switch`
+                    // still held is the layer the ring's picks run in, and clearing the latches
+                    // here dropped it to `base` the moment the ring opened.
+                    self.radial = Some(Radial {
+                        button: Some(*button),
+                        held_for: 0.0,
+                        selected: None,
+                        moved: false,
+                    });
+                    self.pending.clear();
+                    return out;
+                }
+                // A half-turn leaves the holds running: it moves the camera, not the pad.
+                Target::Turn180 => {
+                    out.turn = true;
+                    continue;
+                }
+                // The smart action leaves the holds alone: it presses a verb, it does not take the
+                // pad. Clearing the latches here dropped a held `switch` with it, so a player
+                // holding L2 while pressing the smart button fell back to `base` mid-hold and the
+                // next press of the same button resolved in the wrong layer.
+                Target::Smart => {
+                    out.smart = true;
+                    continue;
+                }
+                _ => {}
             }
             match target {
                 Target::Mouse(_) => out.taps.push(target),
@@ -1139,6 +1254,8 @@ impl PadMapper {
                 // but the layer it already is.
                 Target::Held { keys, .. } if keys.is_empty() => {}
                 Target::Held { keys, .. } => out.held.push(Target::Keys(keys.clone())),
+                // The three actions are spent at the press, never held.
+                Target::Radial | Target::Turn180 | Target::Smart => {}
                 other => out.held.push(other.clone()),
             }
         }
@@ -1149,7 +1266,6 @@ impl PadMapper {
     fn step_radial(
         &mut self,
         left: Vec2,
-        right: Vec2,
         sample: &PadSample,
         profile: &PadProfile,
         dt: f32,
@@ -1158,11 +1274,17 @@ impl PadMapper {
         let Some(radial) = self.radial.as_mut() else {
             return;
         };
+        // The character stands still while the ring is up: the left stick is aiming the wheel, and
+        // a ring that also walked the player crossed the camp one press at a time. This frame's
+        // movement is dropped here rather than never read, so the stick resumes the moment the
+        // ring closes (the same sample carries the release).
+        out.analog = None;
         radial.held_for += dt;
-        // Either stick aims the ring: the right one normally, the left when it is the moving one.
-        let pointer = if right != Vec2::ZERO { right } else { left };
-        if pointer.length() > RADIAL_AIM {
-            radial.selected = Some(radial_index(pointer, RADIAL_ITEMS.len()));
+        // Only the left stick aims the ring. The right one is the camera, and a wheel that also
+        // answered it swung its highlight every time the player glanced around — the ring is read
+        // while the world keeps moving, so the hand that turns the camera must not steer the pick.
+        if left.length() > RADIAL_AIM {
+            radial.selected = Some(radial_aim(left, RADIAL_ITEMS.len(), radial.selected));
             radial.moved = true;
         }
         // The d-pad steps the highlight, for a player who would rather not aim a stick.
@@ -1225,6 +1347,36 @@ fn radial_index(v: Vec2, n: usize) -> usize {
     }
     let wedge = std::f32::consts::TAU / n as f32;
     (((a + wedge / 2.0) / wedge) as usize) % n
+}
+
+/// How far past a wedge's own edge the stick must go before the highlight leaves it, radians.
+/// A wedge is 30° of the ring with twelve entries, so eight degrees of slack still lets a player
+/// reach the neighbour, and holds the highlight still while a thumb rests near a boundary.
+const RADIAL_HYSTERESIS: f32 = 0.14;
+
+/// [`radial_index`], but keeping the wedge already under the highlight until the stick is
+/// `RADIAL_HYSTERESIS` outside it — the difference between a wheel that snaps and one whose
+/// highlight flickers between two entries while the thumb sits on their border.
+fn radial_aim(v: Vec2, n: usize, current: Option<usize>) -> usize {
+    let n = n.max(1);
+    let Some(prev) = current.filter(|&p| p < n) else {
+        return radial_index(v, n);
+    };
+    let wedge = std::f32::consts::TAU / n as f32;
+    let mut a = v.x.atan2(v.y);
+    if a < 0.0 {
+        a += std::f32::consts::TAU;
+    }
+    // The held wedge's centre, and how far the stick is from it the short way round.
+    let centre = (prev as f32 + 0.5) * wedge;
+    let mut delta = (a - centre).abs();
+    if delta > std::f32::consts::TAU - delta {
+        delta = std::f32::consts::TAU - delta;
+    }
+    if delta <= wedge / 2.0 + RADIAL_HYSTERESIS {
+        return prev;
+    }
+    radial_index(v, n)
 }
 
 /// How far a stick or a trigger must move between frames before `GAMEPAD_STICK`/`GAMEPAD_TRIGGER`
@@ -1300,6 +1452,9 @@ fn target_text(target: &Target) -> String {
         Target::Command(command) => command.clone(),
         Target::Keys(keys) => chord_text(keys),
         Target::Mouse(button) => format!("mouse:{}", mouse_name(*button)),
+        Target::Radial => "radial".to_string(),
+        Target::Turn180 => "turn180".to_string(),
+        Target::Smart => "smart".to_string(),
         Target::Held { layer, .. } => format!("layer:{layer}"),
     }
 }
@@ -1524,6 +1679,10 @@ fn poll_pad(
         desktop_sample(axis.as_deref(), buttons.as_deref())
     };
     let Some(mut sample) = sample else {
+        // No pad this frame — unplugged, or the phone's bridge reporting nothing: the stick's keys
+        // are let go exactly as a centred stick's are, so a pad torn out mid-run does not leave
+        // the character walking.
+        apply_stick(&mut mapper, Vec2::ZERO, &mut keys, &mut key_events);
         ui.outgoing = Some(snapshot_pad(&profile, &mapper, None, &mut ui));
         return;
     };
@@ -1559,18 +1718,30 @@ fn poll_pad(
         }
         mapper.let_go();
         let left = crate::synth::dead_zone_rescale(sample.left, profile.stick_dead_zone);
-        if left != Vec2::ZERO {
-            synth.analog(left);
-        }
+        apply_stick(&mut mapper, left, &mut keys, &mut key_events);
         ui.outgoing = Some(snapshot_pad(&profile, &mapper, Some(&sample), &mut ui));
         return;
+    }
+    // The keyboard's Escape drops the ring. The pad's own exits are the east button and the ring's
+    // own button pressed again, and neither is where a hand at a keyboard goes; the escape is
+    // read here, not in `PadMapper`, because the ring is the pad's state and the keyboard is not —
+    // one comparison, and the ring stays the pad's to own.
+    if keys.just_pressed(KeyCode::Escape) {
+        mapper.cancel_radial();
     }
     let frame = mapper.poll(&sample, &profile, time.delta_secs());
     if frame.smart {
         ui.smart = true;
     }
+    if frame.turn {
+        ui.turn = true;
+    }
     if let Some(v) = frame.analog {
-        synth.analog(v);
+        apply_stick(&mut mapper, v, &mut keys, &mut key_events);
+    } else {
+        // A centred stick is still a frame of the diff: skipping the call here left the last
+        // direction key held and the character running on after the stick came back.
+        apply_stick(&mut mapper, Vec2::ZERO, &mut keys, &mut key_events);
     }
     // The right stick's look joins the same channel a swipe feeds. This pass runs after the touch
     // arbiter that clears the channel each frame and before the pass that spends it, so the write
@@ -1590,7 +1761,7 @@ fn poll_pad(
             Target::Command(command) => synth.hold(command),
             Target::Keys(keys) => now.extend(keys.iter().copied()),
             Target::Held { keys, .. } => now.extend(keys.iter().copied()),
-            Target::Mouse(_) => {}
+            Target::Mouse(_) | Target::Radial | Target::Turn180 | Target::Smart => {}
         }
     }
     for target in &frame.taps {
@@ -1611,6 +1782,8 @@ fn poll_pad(
                     vm.tap(at, *button);
                 }
             }
+            // Spent at the press (or at the hold's threshold), never left in the taps.
+            Target::Radial | Target::Turn180 | Target::Smart => {}
         }
     }
     // The held keys' edges: what the pad let go of this frame comes up (in the reverse of the
@@ -1673,22 +1846,30 @@ pub(crate) fn publish_pad(world: &mut World) {
 
 /// The smart action: one button, and the scene decides what a right-click on it would do.
 ///
+/// The selection is re-read on every press, not carried: `TargetNearestInteractable()` keeps the
+/// current target only while it is still in reach and usable, and otherwise takes the nearest unit
+/// in front of the character. The old script asked "is anything selected?" alone, so a player who
+/// walked away from a quest giver and pressed the button got `InteractUnit` on the unit behind them
+/// and nothing happened — the button looked dead instead of picking the NPC at their feet.
+///
 /// Every step is one of the reference's own verbs, so nothing here invents gameplay: `AttackTarget`
 /// is the attack validator (which itself falls back to `TargetNearestEnemy` when the selection is
 /// empty or friendly), `InteractUnit` is the world right-click — the NPC's greeting, the corpse's
-/// loot window, the game object's use — and `TargetNearestFriend` is the TAB scan's friendly side,
-/// which reaches the neutral NPCs standing in front of you. The selection is asked first and the
-/// scan second: what you are looking at is what you meant.
+/// loot window, the game object's use — and `TargetNearestInteractable` is this client's own
+/// nearest-unusable-target pick ([`crate::target::scan`]'s `interact_pick`), which owns the ranges,
+/// the facing and the friendly/enemy order.
+///
+/// A dead selection is asked for the corpse's loot before the attack check: `UnitCanAttack` is the
+/// reputation/at-war question and says nothing about health, so a freshly killed mob was sent to
+/// `AttackTarget` and the body could never be looted with this button.
 ///
 /// A game object (a chest, a herb node) is the one thing no scan reaches for — the reference picks
-/// those with the mouse — so those stay the pointer's job (`mouse <button> right`).
+/// those with the mouse — so a chest with nothing else around still needs the pointer
+/// (`mouse <button> right`); one the player has already selected is used by the first branch.
 const SMART_ACTION: &str = "\
+TargetNearestInteractable()
 if UnitExists(\"target\") then
-  if UnitCanAttack(\"player\", \"target\") then AttackTarget() else InteractUnit(\"target\") end
-else
-  ClearTarget()
-  TargetNearestFriend()
-  if UnitExists(\"target\") and not UnitCanAttack(\"player\", \"target\") then
+  if UnitIsDead(\"target\") or not UnitCanAttack(\"player\", \"target\") then
     InteractUnit(\"target\")
   else
     AttackTarget()
@@ -1722,6 +1903,59 @@ fn turn_around(world: &mut World) {
         look.active = true;
         look.finger_count = look.finger_count.max(1);
     }
+}
+
+/// The keys a stick deflection stands for: the keyboard's own W/A/S/D, one per direction
+/// [`crate::synth::directions`] lights. Pressed as key edges rather than written into
+/// [`crate::touch::TouchMove`], because the movement bits are silent to everything except the
+/// mover — a binding's `Start`/`Stop` body and the rest of the keyboard's readers never saw the
+/// stick walk.
+fn stick_keys(v: Vec2) -> Vec<KeyCode> {
+    let d = crate::synth::directions(v);
+    let mut out = Vec::new();
+    if d.forward {
+        out.push(KeyCode::KeyW);
+    }
+    if d.backward {
+        out.push(KeyCode::KeyS);
+    }
+    if d.strafe_left {
+        out.push(KeyCode::KeyA);
+    }
+    if d.strafe_right {
+        out.push(KeyCode::KeyD);
+    }
+    out
+}
+
+/// Holds the keys the deflection names and lets go of the ones it stopped naming, as a `key` row's
+/// set is diffed. A centred stick (`Vec2::ZERO`) releases everything.
+fn apply_stick(
+    mapper: &mut PadMapper,
+    v: Vec2,
+    keys: &mut ButtonInput<KeyCode>,
+    events: &mut MessageWriter<KeyboardInput>,
+) {
+    let now = stick_keys(v);
+    for key in mapper
+        .stick_keys
+        .iter()
+        .rev()
+        .filter(|k| !now.contains(k))
+        .copied()
+        .collect::<Vec<_>>()
+    {
+        key_edge(key, false, keys, events);
+    }
+    for key in now
+        .iter()
+        .filter(|k| !mapper.stick_keys.contains(*k))
+        .copied()
+        .collect::<Vec<_>>()
+    {
+        key_edge(key, true, keys, events);
+    }
+    mapper.stick_keys = now;
 }
 
 /// One keyboard key's edge, as the OS would send it: the [`KeyboardInput`] message the binding
@@ -2141,7 +2375,8 @@ mod tests {
     }
 
     /// A `long` row names the layer it holds in: the same button may hold differently per layer,
-    /// and a layer that names none keeps the base hold. One row per (layer, button).
+    /// and a layer that names no hold has none — it does not borrow base's. One row per (layer,
+    /// button).
     #[test]
     fn a_long_row_names_the_layer_it_holds_in() {
         let mut profile = PadProfile::default();
@@ -2163,8 +2398,8 @@ mod tests {
         );
         assert_eq!(
             held(&profile, &with("rt")),
-            Some(cmd("TOGGLEAUTORUN")),
-            "a layer naming no hold keeps base's"
+            None,
+            "a layer naming no hold has none: base's is not inherited"
         );
 
         // A later row for the same slot wins, and the other layer's stays as it was.
@@ -2222,6 +2457,70 @@ mod tests {
             vec![Target::Keys(vec![KeyCode::ControlLeft])],
             "past the threshold the L2层 hold fires, not base's"
         );
+    }
+
+    /// `radial`, `turn180` and `smart` are targets a row may name, like a command: a `bind` row in
+    /// any layer, a `long` row on its hold, and the file writes each back as the word it reads.
+    #[test]
+    fn a_row_may_name_the_three_actions() {
+        let mut profile = PadProfile::default();
+        profile.apply_line("bind L2层 north radial");
+        profile.apply_line("bind east turn180");
+        profile.apply_line("long 0.3 west smart");
+        assert_eq!(
+            profile.binding(
+                &profile.layers(&[(GamepadButton::DPadUp, "L2层".to_string())]),
+                GamepadButton::North
+            ),
+            Some(&Target::Radial)
+        );
+        assert_eq!(
+            profile.binding(&base(), GamepadButton::East),
+            Some(&Target::Turn180)
+        );
+        assert_eq!(
+            profile
+                .long_press(&base(), GamepadButton::West)
+                .map(|row| &row.target),
+            Some(&Target::Smart)
+        );
+        let text = profile.to_text();
+        for line in ["bind L2层 north radial", "bind east turn180", "long 0.30 west smart"] {
+            assert!(text.contains(line), "{line} is missing from:\n{text}");
+        }
+        let mut back = PadProfile::default();
+        for line in text.lines() {
+            back.apply_line(line);
+        }
+        assert_eq!(back.to_text(), text, "the actions round-trip as words");
+    }
+
+    /// A hold that names an action spends it where the short press would: `smart` in the frame the
+    /// threshold passes, `turn180` as one half-turn — and neither leaves a command in the taps.
+    #[test]
+    fn a_hold_may_name_an_action() {
+        let mut profile = PadProfile::default();
+        profile.apply_line("long 0.1 south smart");
+        profile.apply_line("long 0.1 east turn180");
+        let mut mapper = PadMapper::default();
+        let mut pressed = sample();
+        pressed.pressed.push(GamepadButton::South);
+        pressed.pressed.push(GamepadButton::East);
+        let frame = poll(&mut mapper, &profile, &pressed);
+        assert!(
+            !frame.smart && !frame.turn,
+            "a hold waits for its threshold before it means anything"
+        );
+        let mut smart = false;
+        let mut turn = false;
+        for _ in 0..10 {
+            let frame = poll(&mut mapper, &profile, &sample());
+            smart |= frame.smart;
+            turn |= frame.turn;
+            assert!(frame.taps.is_empty(), "an action is no command: {:?}", frame.taps);
+        }
+        assert!(smart, "the south hold runs the smart action");
+        assert!(turn, "the east hold half-turns the character");
     }
 
     /// `turn180 <button>` names the button, and the profile writes it back.
@@ -2548,7 +2847,7 @@ mod tests {
     }
 
     /// Holding the ring button and pointing picks the pointed entry when the button comes up, and
-    /// the aim is the ring's, not the camera's, while it is up.
+    /// the aim is the left stick's alone: the right one is the camera and never steers the ring.
     #[test]
     fn holding_the_ring_button_and_pointing_picks_on_release() {
         let mut profile = PadProfile::default();
@@ -2559,11 +2858,17 @@ mod tests {
         let frame = poll(&mut mapper, &profile, &s);
         assert!(frame.held.is_empty(), "the ring's button presses nothing");
         s.pressed.clear();
-        s.right = Vec2::new(1.0, 0.0);
-        s.left = Vec2::new(0.0, 1.0);
+        // The camera stick swung the highlight on every glance around, so it is not read here: a
+        // ring held open while the world keeps moving must not answer the look stick.
+        s.right = Vec2::new(-1.0, 0.0);
         let frame = poll(&mut mapper, &profile, &s);
-        assert_eq!(frame.analog, Some(Vec2::new(0.0, 1.0)), "movement still runs");
-        assert!(frame.held.is_empty(), "the right stick aims, it does not turn");
+        assert!(frame.taps.is_empty(), "the right stick picks nothing");
+        assert_eq!(frame.look, Vec2::ZERO, "and the ring's frame turns no camera");
+        s.right = Vec2::ZERO;
+        s.left = Vec2::new(1.0, 0.0);
+        let frame = poll(&mut mapper, &profile, &s);
+        assert_eq!(frame.analog, Some(Vec2::new(1.0, 0.0)), "movement still runs");
+        assert!(frame.held.is_empty(), "the ring owns the sticks, it presses nothing");
         s.right = Vec2::ZERO;
         s.left = Vec2::ZERO;
         s.released.push(GamepadButton::Start);

@@ -214,6 +214,42 @@ mod imp {
         });
     }
 
+    /// The text the soft keyboard has committed since the last call, taken from the activity's own
+    /// `TextInputState` — the surface an Android IME types into.
+    ///
+    /// winit's Android backend raises no `Ime` events at all (its `set_ime_allowed` only shows or
+    /// hides the keyboard), so a phone's keyboard had nowhere to hand its characters to: the chat
+    /// box, the login fields and the settings panel all stayed empty, Chinese and English alike.
+    /// This is the missing read.
+    ///
+    /// The composition region is left out: while a pinyin syllable is under way that span holds the
+    /// IME's preview, not text the player accepted. The field is emptied after each read, so every
+    /// commit arrives as its own string instead of piling onto the one before, and the IME's own
+    /// buffer cannot grow without bound across a session.
+    pub fn ime_text() -> Option<String> {
+        let app = bevy::android::ANDROID_APP.get()?;
+        let state = app.text_input_state();
+        let chars: Vec<char> = state.text.chars().collect();
+        let committed: String = match state.compose_region {
+            Some(span) => {
+                let start = span.start.min(chars.len());
+                let end = span.end.min(chars.len()).max(start);
+                chars[..start].iter().chain(chars[end..].iter()).collect()
+            }
+            None => state.text.clone(),
+        };
+        if committed.is_empty() {
+            return None;
+        }
+        use bevy::android::android_activity::input::{TextInputState, TextSpan};
+        app.set_text_input_state(TextInputState {
+            text: String::new(),
+            selection: TextSpan { start: 0, end: 0 },
+            compose_region: None,
+        });
+        Some(committed)
+    }
+
     /// Opens the pad mapping page: the settings panel's one jump out of the game and into a screen
     /// Java draws.
     ///
@@ -234,12 +270,12 @@ mod imp {
     /// root-only. Either half missing (an emulator without battery stats) is `None`.
     pub fn battery_watts() -> Option<f32> {
         let read = with_activity_env(|env, activity| {
-            let battery_service = env.new_string("battery")?;
+            // `Context.BATTERY_SERVICE` is `"batterymanager"`. This used to ask for `"battery"`,
+            // which is the *system's* internal service (BatteryService's registration, gated on
+            // BATTERY_STATS): an untrusted app gets null for it with no exception behind it, and the
+            // pill spent every discharge with no watts because the manager was always `None`.
+            let battery_service = env.new_string("batterymanager")?;
             const SERVICE_SIG: &str = "(Ljava/lang/String;)Ljava/lang/Object;";
-            // The service map answered null on the device (MIUI 14, Android 14) — the activity's
-            // context and the application's alike, with no exception behind it: the vendor hides
-            // the battery service from an untrusted app outright. The manager is then `None` and
-            // the watts come from the sticky broadcast alone ([`charge_diff_ua`]).
             let manager = {
                 let m = env.call_method(
                     activity,
@@ -267,28 +303,44 @@ mod imp {
                     if m.is_null() {
                         // A pending exception poisons every later call on the thread; report and
                         // clear it, so the log says whether a refusal was thrown and not just
-                        // that the map answered null.
+                        // that the map answered null. Logged once: this runs every half second.
                         let thrown = env
                             .exception_occurred()
                             .map(|e| !e.is_null())
                             .unwrap_or(false);
                         let _ = env.exception_clear();
-                        eprintln!(
-                            "android-jni: battery: no BatteryManager service from either context (exception thrown: {thrown}) — falling back to the broadcast's charge counter"
-                        );
+                        static LOGGED: std::sync::Once = std::sync::Once::new();
+                        LOGGED.call_once(|| {
+                            eprintln!(
+                                "android-jni: battery: no BatteryManager service from either context (exception thrown: {thrown}) — falling back to the broadcast's charge counter"
+                            );
+                        });
                         None
                     } else {
                         Some(m)
                     }
                 }
             };
-            // BatteryManager.BATTERY_PROPERTY_CURRENT_NOW == 1 (µA; charging is positive).
-            let current_ua = match &manager {
-                Some(m) => env
-                    .call_method(m, "getIntProperty", "(I)I", &[JValue::Int(1)])?
-                    .i()?,
-                None => 0,
+            // BatteryManager.BATTERY_PROPERTY_CURRENT_NOW == 1 (µA; charging is positive), and
+            // CURRENT_AVERAGE == 2 — a skin that refuses the first usually still answers the second.
+            // Both are read, not just the fallback: the diagnostic line needs to say what the ROM
+            // actually answered, which is the one thing no document states, and the two disagree
+            // far more than the names suggest.
+            let (now_ua, avg_ua) = match &manager {
+                Some(m) => (
+                    env.call_method(m, "getIntProperty", "(I)I", &[JValue::Int(1)])?
+                        .i()?,
+                    env.call_method(m, "getIntProperty", "(I)I", &[JValue::Int(2)])?
+                        .i()?,
+                ),
+                None => (0, 0),
             };
+            // The platform's own average first, its instant only as the fallback: this MIUI ROM
+            // answers `CURRENT_NOW` with 4 984 000 µA — a 5 A rail's ceiling, left behind by the
+            // last fast charge — while `CURRENT_AVERAGE` tracks what the phone is actually
+            // spending (1.8 A on this game, ≈ 7.7 W at 4.2 V). Pricing the instant made the pill
+            // read 22.5 W on a phone that spends a few.
+            let current_ua = if avg_ua != 0 { avg_ua } else { now_ua };
             // The sticky broadcast needs no receiver registration: `null` as the receiver
             // returns the last `ACTION_BATTERY_CHANGED` intent, whose `voltage` extra is mV.
             let action = env.new_string("android.intent.action.BATTERY_CHANGED")?;
@@ -327,23 +379,78 @@ mod imp {
                     &[JValue::Object(&label), JValue::Int(0)],
                 )?
                 .i()?;
-            eprintln!("android-jni: battery: {current_ua} µA, {voltage_mv} mV, counter {charge_uah} µAh");
+            let label = env.new_string("status")?;
+            let status = env
+                .call_method(
+                    &intent,
+                    "getIntExtra",
+                    "(Ljava/lang/String;I)I",
+                    &[JValue::Object(&label), JValue::Int(-1)],
+                )?
+                .i()?;
+            // `plugged` is `BatteryManager.BATTERY_PLUGGED_*`: on the cable at all, whatever the
+            // status line says. It is the signal a skin cannot get wrong.
+            let label = env.new_string("plugged")?;
+            let plugged = env
+                .call_method(
+                    &intent,
+                    "getIntExtra",
+                    "(Ljava/lang/String;I)I",
+                    &[JValue::Object(&label), JValue::Int(0)],
+                )?
+                .i()?;
+            // What the platform answered and what the pill will show, on one line every tenth poll
+            // (the pill samples every half second, so every five seconds). Logged on purpose: a
+            // ROM's battery surface is undocumented — this device once reported 22.5 W on a 5 A
+            // charge — and the numbers have to be read off the device, not guessed at.
+            let diag = |watts: Option<f32>, why: &str| {
+                use std::sync::atomic::{AtomicU32, Ordering};
+                static POLLS: AtomicU32 = AtomicU32::new(0);
+                if POLLS.fetch_add(1, Ordering::Relaxed) % 10 == 0 {
+                    eprintln!(
+                        "battery-diag: manager={} now={now_ua}uA avg={avg_ua}uA voltage={voltage_mv}mV \
+                         plugged={plugged} status={status} charge={charge_uah}uAh current={current_ua}uA \
+                         -> {} ({why})",
+                        manager.is_some(),
+                        match watts {
+                            Some(w) => format!("{w:.2} W"),
+                            None => "none".to_string(),
+                        }
+                    );
+                }
+                watts
+            };
             if voltage_mv <= 0 {
-                return Ok(None);
+                return Ok(diag(None, "no voltage"));
             }
-            // The service's own µA when the skin permits it; else the charge counter's two
-            // samples a half-second apart — its drain over the gap, priced against the voltage.
+            // Status 2 is `BATTERY_STATUS_CHARGING`, 5 `BATTERY_STATUS_FULL`, and any `plugged`
+            // value is a cable: the current the service reports is then the charge going *in*,
+            // and pricing it against the voltage shows the charger's watts — this pill read a
+            // 5 A fast charge as 22.5 W, several times what the whole phone spends. A connected
+            // phone has no draw worth a pill row, so it says nothing rather than a large wrong
+            // number.
+            if plugged != 0 || status == 2 || status == 5 {
+                return Ok(diag(None, "on a charger"));
+            }
+            // The service's own µA when the skin permits it; else the charge counter's samples ten
+            // seconds apart — its drain over the gap, priced against the voltage.
             let current_ua = if current_ua != 0 {
                 current_ua
             } else {
                 match charge_diff_ua(charge_uah as i64) {
                     Some(a) => a as i32,
                     // No two samples to price yet (or charging): the watts wait for the next.
-                    None => return Ok(None),
+                    None => return Ok(diag(None, "no current yet")),
                 }
             };
             let watts = (current_ua.abs() as f64 * voltage_mv as f64) / 1e9;
-            Ok(Some(watts as f32))
+            // A phone drawing for a demanding game spends a few watts; a laptop's worth is a
+            // reading gone wrong, not a spike on the pill — the counter is quantised to a
+            // milliamp-hour a step, and a pair priced across a short gap turns one step into amps.
+            if !(0.05..=12.0).contains(&watts) {
+                return Ok(diag(None, "out of the plausible band"));
+            }
+            Ok(diag(Some(watts as f32), "draw"))
         });
         match read {
             Some(value) => Some(value).flatten(),
@@ -352,27 +459,79 @@ mod imp {
         }
     }
 
+    /// Whether the phone is on a charger (`BATTERY_STATUS_CHARGING` or `_FULL`), read off the same
+    /// sticky broadcast [`battery_watts`] prices. `None` when the broadcast will not answer.
+    ///
+    /// The pill shows this instead of a wattage: plugged in, the current the service reports is the
+    /// charge going *in*, and a draw priced from it would be the charger's watts, not the game's.
+    pub fn battery_charging() -> Option<bool> {
+        with_activity_env(|env, activity| {
+            let action = env.new_string("android.intent.action.BATTERY_CHANGED")?;
+            let filter = env.new_object(
+                "android/content/IntentFilter",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&action)],
+            )?;
+            let intent = env
+                .call_method(
+                    activity,
+                    "registerReceiver",
+                    "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;)Landroid/content/Intent;",
+                    &[JValue::Object(&JObject::null()), JValue::Object(&filter)],
+                )?
+                .l()?;
+            if intent.is_null() {
+                return Ok(None);
+            }
+            let label = env.new_string("status")?;
+            let status = env
+                .call_method(
+                    &intent,
+                    "getIntExtra",
+                    "(Ljava/lang/String;I)I",
+                    &[JValue::Object(&label), JValue::Int(-1)],
+                )?
+                .i()?;
+            Ok(Some(status == 2 || status == 5))
+        })
+        .flatten()
+    }
+
     /// The sticky broadcast's `charge_counter` (µAh remaining), sampled each `battery_watts`
     /// call. The drain across two samples prices the draw where the service's own µA is
     /// unavailable.
     static LAST_CHARGE_UAH: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
     static LAST_CHARGE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+    /// The shortest gap two `charge_counter` samples are priced across. The counter moves in whole
+    /// milliamp-hours on most phones, so a pair a half-second apart turns one step into amps — the
+    /// occasional fanciful wattage on the pill — while ten seconds later the same step is a sane
+    /// fraction of an amp.
+    const CHARGE_SPAN_MS: u64 = 10_000;
+
     /// The current the two last charge-counter samples imply, in µA, or `None` while the samples
-    /// span nothing (the first call, a counter that did not move, or a counter that went *up* —
-    /// charging, which is a full battery's problem, not a draw's).
+    /// span nothing (the first call, a gap too short to price, a counter that did not move, or a
+    /// counter that went *up* — charging, which is a full battery's problem, not a draw's).
     fn charge_diff_ua(charge_uah: i64) -> Option<f64> {
         use std::sync::atomic::Ordering;
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()?
             .as_millis() as u64;
-        let last_uah = LAST_CHARGE_UAH.swap(charge_uah, Ordering::Relaxed);
-        let last_ms = LAST_CHARGE_MS.swap(now_ms, Ordering::Relaxed);
-        let dt_ms = now_ms.checked_sub(last_ms)?;
-        if dt_ms < 100 || last_uah == 0 {
+        let last_uah = LAST_CHARGE_UAH.load(Ordering::Relaxed);
+        let last_ms = LAST_CHARGE_MS.load(Ordering::Relaxed);
+        let dt_ms = now_ms.checked_sub(last_ms).unwrap_or(0);
+        if last_uah == 0 || dt_ms < CHARGE_SPAN_MS {
+            // Nothing to price yet. The seat moves only when there is no sample at all, so the gap
+            // keeps growing from a real reading rather than restarting on every half-second poll.
+            if last_uah == 0 {
+                LAST_CHARGE_UAH.store(charge_uah, Ordering::Relaxed);
+                LAST_CHARGE_MS.store(now_ms, Ordering::Relaxed);
+            }
             return None;
         }
+        LAST_CHARGE_UAH.store(charge_uah, Ordering::Relaxed);
+        LAST_CHARGE_MS.store(now_ms, Ordering::Relaxed);
         // µAh over the gap → µA: 1 µAh spent in 1 s is 3.6 mA; charging (a rising counter) reads
         // negative here and answers nothing — the draw is only priced on a drain.
         let drain_uah = last_uah.checked_sub(charge_uah)?;
@@ -402,6 +561,16 @@ mod imp {
     }
 
     pub fn battery_watts() -> Option<f32> {
+        None
+    }
+
+    /// Always `None` off Android: there is no activity-owned text input to read.
+    pub fn ime_text() -> Option<String> {
+        None
+    }
+
+    /// Always `None` off Android: a desktop box has no battery status broadcast.
+    pub fn battery_charging() -> Option<bool> {
         None
     }
 

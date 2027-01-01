@@ -3,10 +3,11 @@
 //! floating layer.
 //!
 //! The numbers are the device's own surfaces: the FPS is a plain frame count over a half-second
-//! window (the [`crate::perf`] journal's per-second CSV answers deeper questions), and the
-//! watts read the battery driver's `current_now × voltage_now` (`/sys/class/power_supply/
-//! battery/`, µA × µV → 10⁻¹² W). A driver the device does not expose — a desktop box, a
-//! tablet without battery stats — shows only the FPS rather than a fake reading.
+//! window (the [`crate::perf`] journal's per-second CSV answers deeper questions), and the watts
+//! come from the platform's `BatteryManager` ([`crate::android_jni::battery_watts`], µA × mV →
+//! 10⁻⁹ W), with the sysfs nodes as the fallback for devices that still expose them. A device
+//! that reports neither — a desktop box, a tablet without battery stats, a phone on a cable —
+//! shows the FPS and the layer alone rather than a fake reading.
 //!
 //! The layer is the pad's own: the top of the stack [`crate::pad`] resolved this frame
 //! (`base` until a `switch` row holds another one up), which is the piece of state a player
@@ -62,20 +63,47 @@ const SAMPLE_SECS: f32 = 0.5;
 /// buttons win a corner even if the pill is dragged onto one.
 const PILL_Z: u64 = u64::MAX - 10;
 
-/// The pill's unfloated height, logical px, at scale 1.0; the width fits the longest label —
-/// the FPS, the watts and a two-character layer's name.
+/// The pill's unfloated height, logical px, at scale 1.0; the width fits the gauge, the readout
+/// and a two-character layer's name in one row.
 const PILL_H: f32 = 34.0;
-/// The pill's unfloated width, logical px, at scale 1.0 — room for `61 fps  1.2 W  战斗层`.
-const PILL_W: f32 = 200.0;
+/// The pill's unfloated width, logical px, at scale 1.0 — room for `▮▮▮ 61 fps | ▭ 1.2 W | • L2层`.
+const PILL_W: f32 = 236.0;
 /// The pill's inset from the top-left corner at scale 1.0 — the corner the right thumb never
 /// steers through and the overlay column doesn't own.
 const MARGIN: f32 = 14.0;
 
-/// The monitor's rolling numbers. A `None` watts is "the device does not say", not zero.
+/// The body: near-black at half transparency, so the world still reads through it.
+const BODY: [f32; 4] = [0.0, 0.0, 0.0, 0.45];
+/// The hairline around the body — the game's own gold at a trim's alpha, not a frame.
+const TRIM: [f32; 4] = [1.0, 0.82, 0.0, 0.30];
+/// The rules between the pill's blocks, a shade of the trim's weight.
+const RULE: [f32; 4] = [1.0, 1.0, 1.0, 0.12];
+/// A label that is read: the numbers.
+const TEXT: [f32; 4] = [0.95, 0.95, 0.95, 0.95];
+/// A label that is only a unit or a caption.
+const TEXT_DIM: [f32; 4] = [0.64, 0.64, 0.64, 0.90];
+/// The pad layer's pip: the wheel's own selection gold.
+const GOLD: [f32; 4] = [1.0, 0.82, 0.0, 0.85];
+
+/// The frame-rate gauge's segments, rising to the right: one per band.
+const GAUGE_SEGMENTS: usize = 3;
+/// A segment the count has not reached keeps its band's hue at a whisper of its alpha.
+const GAUGE_OFF: f32 = 0.20;
+/// The bands the gauge reads: a smooth frame rate, one that holds, and a slideshow.
+const GAUGE_GOOD: [f32; 4] = [0.55, 0.85, 0.45, 0.95];
+const GAUGE_FAIR: [f32; 4] = [1.0, 0.82, 0.0, 0.95];
+const GAUGE_POOR: [f32; 4] = [0.92, 0.42, 0.38, 0.95];
+/// The charger's word and its cell: green, the one colour a charging phone reads as.
+const CHARGE: [f32; 4] = [0.50, 0.86, 0.45, 0.95];
+
+/// The monitor's rolling numbers. A `None` watts is "the device does not say", not zero; on a
+/// charger it says `charging` instead, because the current a plugged-in phone reports is the
+/// charge going in and pricing it would show the charger's watts.
 #[derive(Resource, Debug)]
 pub(crate) struct HudMonitor {
     fps: f32,
     watts: Option<f32>,
+    charging: bool,
     frames: u32,
     window_start: f32,
     started: bool,
@@ -86,6 +114,7 @@ impl Default for HudMonitor {
         Self {
             fps: 0.0,
             watts: None,
+            charging: false,
             frames: 0,
             window_start: 0.0,
             started: false,
@@ -107,18 +136,39 @@ pub(crate) fn hit(pos: Vec2, win: Vec2, prefs: &UiPrefs) -> bool {
     pill_rect(win, prefs).contains(pos)
 }
 
-/// The label the pill carries: the FPS always, the watts when the driver reports them, and the
-/// pad's layer when a pad is connected.
-fn label(hud: &HudMonitor, layer: Option<&str>) -> String {
-    let mut out = match hud.watts {
-        Some(w) => format!("{:.0} fps  {:.1} W", hud.fps, w),
-        None => format!("{:.0} fps", hud.fps),
-    };
-    if let Some(layer) = layer {
-        out.push_str("  ");
-        out.push_str(layer);
+/// The gauge's reading: how many of its segments a frame rate lights, and the band's colour. The
+/// bands are the ones a player feels — a smooth sixty, a rate that holds, and a slideshow.
+fn gauge(fps: f32) -> (usize, [f32; 4]) {
+    if fps >= 50.0 {
+        (3, GAUGE_GOOD)
+    } else if fps >= 30.0 {
+        (2, GAUGE_FAIR)
+    } else {
+        (1, GAUGE_POOR)
     }
-    out
+}
+
+/// What the battery block says: the draw in watts, the word for a charger (whose current is the
+/// charge going in, not a draw), or nothing at all when the device reports neither — a pill with
+/// no reading makes no claim rather than inventing one.
+fn battery_text(hud: &HudMonitor) -> Option<String> {
+    match (hud.watts, hud.charging) {
+        (Some(w), _) => Some(format!("{w:.1} W")),
+        (None, true) => Some("充电中".to_string()),
+        (None, false) => None,
+    }
+}
+
+/// The battery cell's colour: the charger's green, a white cell with a draw to report, and a dim
+/// grey one for a device that says nothing (a desktop box, a phone whose driver is closed).
+fn battery_colour(hud: &HudMonitor) -> [f32; 4] {
+    if hud.charging {
+        CHARGE
+    } else if hud.watts.is_some() {
+        [0.90, 0.90, 0.90, 0.80]
+    } else {
+        [0.60, 0.60, 0.60, 0.35]
+    }
 }
 
 /// The frame counter and, once a window, the battery read. Gated on [`UiPrefs::hud_enabled`]:
@@ -139,7 +189,20 @@ fn sample(mut hud: ResMut<HudMonitor>, time: Res<Time>, prefs: Res<UiPrefs>) {
         hud.fps = hud.frames as f32 / elapsed;
         hud.frames = 0;
         hud.window_start = t;
-        hud.watts = battery_watts();
+        // A read that fails — no driver, a counter with nothing to price across yet — keeps the
+        // reading before it: the pill is a gauge, and one that blanks between samples reads worse
+        // than a tenth of a watt a little stale. A charger is the one exception: its current is
+        // not a draw, so the wattage gives way to the word and the stale figure is dropped.
+        match battery_watts() {
+            Some(watts) => {
+                hud.watts = Some(watts);
+                hud.charging = false;
+            }
+            None => {
+                hud.watts = None;
+                hud.charging = crate::android_jni::battery_charging().unwrap_or(false);
+            }
+        }
     }
 }
 
@@ -162,9 +225,13 @@ fn battery_watts() -> Option<f32> {
     Some(((cur.abs() * vol.abs()) / 1e12) as f32)
 }
 
-/// The pill's paint: one translucent body and its label, every frame like every overlay quad.
-/// With no font atlas (headless, or the fonts not yet read) the body paints and the label
-/// waits a frame — the same shape [`crate::android_settings::paint`] uses.
+/// The pill's paint: a hairline-trimmed body, a frame-rate gauge, the count, the battery's cell
+/// and the pad's layer — one row, every frame like every overlay quad.
+///
+/// Every icon is a handful of geometry quads (the text engine owns the words, not the marks):
+/// three rising bars for the gauge, a cell with a nub and a charger's fill, a gold pip for the
+/// layer. With no font atlas (headless, or the fonts not yet read) the marks paint and the words
+/// wait a frame — the same shape [`crate::android_settings::paint`] uses.
 fn paint(
     hud: Res<HudMonitor>,
     prefs: Res<UiPrefs>,
@@ -185,44 +252,175 @@ fn paint(
     };
     let win = Vec2::new(window.width(), window.height());
     let pill = pill_rect(win, &prefs);
+    let s = prefs.scale;
+
     quads.overlays.push(UiQuad {
         rect: pill,
         z_key: PILL_Z,
-        color: [0.0, 0.0, 0.0, 0.45],
+        color: BODY,
         ..default()
     });
+    // The trim, four hairlines: a quad carries one colour and no border of its own.
+    let edge = s;
+    for r in [
+        Rect::new(pill.min.x, pill.min.y, pill.max.x, pill.min.y + edge),
+        Rect::new(pill.min.x, pill.max.y - edge, pill.max.x, pill.max.y),
+        Rect::new(pill.min.x, pill.min.y, pill.min.x + edge, pill.max.y),
+        Rect::new(pill.max.x - edge, pill.min.y, pill.max.x, pill.max.y),
+    ] {
+        quads.overlays.push(quad(r, PILL_Z + 1, TRIM));
+    }
+
+    // The gauge: three segments rising to the right, lit up to the band the count is in, the rest
+    // held at a whisper so the block keeps its width as the rate moves.
+    let (lit, band) = gauge(hud.fps);
+    let bottom = pill.center().y + 5.0 * s;
+    for i in 0..GAUGE_SEGMENTS {
+        let h = (4.0 + i as f32 * 3.0) * s;
+        let x = pill.min.x + (8.0 + i as f32 * 4.0) * s;
+        let color = if i < lit {
+            band
+        } else {
+            [band[0], band[1], band[2], GAUGE_OFF]
+        };
+        quads
+            .overlays
+            .push(quad(Rect::new(x, bottom - h, x + 2.0 * s, bottom), PILL_Z + 1, color));
+    }
+
+    // The battery: a hairline cell with its nub on the right, green on the charger, filled while
+    // charging — a phone on a cable is the reading, not a draw of nothing.
+    let cell = Rect::new(
+        pill.min.x + 80.0 * s,
+        pill.center().y - 4.0 * s,
+        pill.min.x + 96.0 * s,
+        pill.center().y + 4.0 * s,
+    );
+    let cell_color = battery_colour(&hud);
+    for r in [
+        Rect::new(cell.min.x, cell.min.y, cell.max.x, cell.min.y + s),
+        Rect::new(cell.min.x, cell.max.y - s, cell.max.x, cell.max.y),
+        Rect::new(cell.min.x, cell.min.y, cell.min.x + s, cell.max.y),
+        Rect::new(cell.max.x - s, cell.min.y, cell.max.x, cell.max.y),
+        Rect::new(
+            cell.max.x,
+            pill.center().y - 2.0 * s,
+            cell.max.x + 2.0 * s,
+            pill.center().y + 2.0 * s,
+        ),
+    ] {
+        quads.overlays.push(quad(r, PILL_Z + 1, cell_color));
+    }
+    if hud.charging {
+        quads.overlays.push(quad(
+            Rect::new(
+                cell.min.x + 2.0 * s,
+                cell.min.y + 2.0 * s,
+                cell.max.x - 2.0 * s,
+                cell.max.y - 2.0 * s,
+            ),
+            PILL_Z + 1,
+            [CHARGE[0], CHARGE[1], CHARGE[2], 0.55],
+        ));
+    }
+
+    // The pad's layer: the wheel's gold pip, then its name.
+    let layer = pad.as_deref().and_then(crate::pad::PadUi::layer);
+    if layer.is_some() {
+        quads.overlays.push(UiQuad {
+            rect: Rect::from_center_size(
+                Vec2::new(pill.min.x + 180.0 * s, pill.center().y),
+                Vec2::splat(5.0 * s),
+            ),
+            z_key: PILL_Z + 1,
+            color: GOLD,
+            circular: true,
+            ..default()
+        });
+    }
+
+    // The two rules that cut the row into its three blocks.
+    for x in [74.0, 170.0] {
+        quads.overlays.push(quad(
+            Rect::new(
+                pill.min.x + x * s,
+                pill.min.y + 9.0 * s,
+                pill.min.x + x * s + s,
+                pill.max.y - 9.0 * s,
+            ),
+            PILL_Z + 1,
+            RULE,
+        ));
+    }
+
     let Some(atlas) = atlas else {
         return;
     };
-    let layer = pad.as_deref().and_then(crate::pad::PadUi::layer);
-    let mut e = atlas.lock();
-    let glyphs = layout_text_quads(
-        &mut e,
-        &label(&hud, layer),
-        Rect::new(
-            pill.min.x + 8.0,
-            pill.min.y + 2.0,
-            pill.max.x - 8.0,
-            pill.max.y - 2.0,
-        ),
-        [0.92, 0.92, 0.92, 0.95],
-        Justify {
-            h: JustifyH::Left,
-            v: JustifyV::Middle,
-        },
-        PILL_Z + 1,
-        FontSpec {
-            path: None,
-            height: Some(17.0 * prefs.scale),
-            outline: Outline::None,
-            alpha_gradient: None,
-            spacing: 0.0,
-            wrap: benilla_ui::script::TextWrap::default(),
-        },
-        crate::ui_text::TextSeat::Exact,
-    );
-    drop(e);
-    quads.overlays.extend(glyphs);
+    {
+        let mut e = atlas.lock();
+        // One block's words, left-aligned in its slot and never wrapped: the pill is one
+        // fixed-height row, and a label that folds the moment the watts arrive or a longer layer
+        // is held up reads as one line, then two, then one again. Too wide is cut, as
+        // `SetWordWrap(false)` cuts.
+        let mut segment = |quads: &mut UiQuads,
+                           text: &str,
+                           from: f32,
+                           to: f32,
+                           height: f32,
+                           color: [f32; 4]| {
+            if text.is_empty() {
+                return;
+            }
+            let glyphs = layout_text_quads(
+                &mut e,
+                text,
+                Rect::new(
+                    pill.min.x + from * s,
+                    pill.min.y + 2.0 * s,
+                    pill.min.x + to * s,
+                    pill.max.y - 2.0 * s,
+                ),
+                color,
+                Justify {
+                    h: JustifyH::Left,
+                    v: JustifyV::Middle,
+                },
+                PILL_Z + 2,
+                FontSpec {
+                    path: None,
+                    height: Some(height * s),
+                    outline: Outline::None,
+                    alpha_gradient: None,
+                    spacing: 0.0,
+                    wrap: benilla_ui::script::TextWrap {
+                        word_wrap: false,
+                        ..default()
+                    },
+                },
+                crate::ui_text::TextSeat::Exact,
+            );
+            quads.overlays.extend(glyphs);
+        };
+        segment(&mut quads, &format!("{:.0}", hud.fps), 24.0, 52.0, 17.0, TEXT);
+        segment(&mut quads, "fps", 52.0, 70.0, 10.5, TEXT_DIM);
+        if let Some(watts) = battery_text(&hud) {
+            let color = if hud.charging { CHARGE } else { TEXT };
+            segment(&mut quads, &watts, 102.0, 168.0, 13.0, color);
+        }
+        if let Some(layer) = layer {
+            segment(&mut quads, layer, 186.0, 228.0, 13.0, TEXT);
+        }
+    }
+}
+
+/// One flat quad in the pill's lane — the marks the icons and the rules are drawn from.
+fn quad(rect: Rect, z_key: u64, color: [f32; 4]) -> UiQuad {
+    UiQuad {
+        rect,
+        z_key,
+        color,
+        ..default()
+    }
 }
 
 #[cfg(test)]
@@ -260,20 +458,38 @@ mod tests {
         assert!(!hit(Vec2::new(win.x * 0.5, win.y * 0.5), win, &p));
     }
 
-    /// The label: watts when the driver reports them, FPS alone when it does not, and the pad's
-    /// layer riding along when a pad is connected.
+    /// The battery block: the draw when the driver reports one, the word for a charger (whose
+    /// current is the charge going in, not a draw), and nothing at all when the device is silent.
     #[test]
-    fn the_label_shows_the_watts_and_the_pads_layer() {
+    fn the_battery_block_says_what_the_device_reports() {
         let mut hud = HudMonitor {
             fps: 61.4,
             watts: Some(1.23),
             ..default()
         };
-        assert_eq!(label(&hud, None), "61 fps  1.2 W");
-        assert_eq!(label(&hud, Some("L2层")), "61 fps  1.2 W  L2层");
+        assert_eq!(battery_text(&hud).as_deref(), Some("1.2 W"));
+        assert_eq!(battery_colour(&hud), [0.90, 0.90, 0.90, 0.80]);
+        // A charger has no draw to price, and the pill says so rather than showing the charger's.
         hud.watts = None;
-        assert_eq!(label(&hud, None), "61 fps");
-        assert_eq!(label(&hud, Some("base")), "61 fps  base");
+        hud.charging = true;
+        assert_eq!(battery_text(&hud).as_deref(), Some("充电中"));
+        assert_eq!(battery_colour(&hud), CHARGE);
+        // Nothing reported (a desktop box, a phone whose driver is closed): no claim, dim cell.
+        hud.charging = false;
+        assert_eq!(battery_text(&hud), None);
+        assert_eq!(battery_colour(&hud), [0.60, 0.60, 0.60, 0.35]);
+    }
+
+    /// The gauge's bands: three segments at sixty, two while a rate holds, one in a slideshow —
+    /// and the colour a glance reads without the number.
+    #[test]
+    fn the_gauge_lights_one_segment_per_band() {
+        assert_eq!(gauge(61.0), (3, GAUGE_GOOD));
+        assert_eq!(gauge(50.0), (3, GAUGE_GOOD));
+        assert_eq!(gauge(49.9), (2, GAUGE_FAIR));
+        assert_eq!(gauge(30.0), (2, GAUGE_FAIR));
+        assert_eq!(gauge(29.9), (1, GAUGE_POOR));
+        assert_eq!(gauge(0.0), (1, GAUGE_POOR));
     }
 
     /// The watts conversion: µA × µV / 10¹² — one amp at one volt is one watt.

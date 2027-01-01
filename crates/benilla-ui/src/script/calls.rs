@@ -224,6 +224,10 @@ pub enum ScriptCall {
     /// `TargetNearestFriendPlayer`, `TargetNearestPartyMember` and `TargetNearestRaidMember`: one
     /// TAB cycle, `(reverse, mode)`.
     TargetNearest { mode: NearestMode, reverse: bool },
+    /// `TargetNearestInteractable()`: the pad's interaction key. Not a reference verb — the
+    /// reference has no interact button — so it is spelled as an addition beside the seven, and the
+    /// host picks the nearest unit the player could act on ([`crate::script`]'s `interact_pick`).
+    TargetInteractable,
     /// `TargetDirectionEnemy(facing [, cone])` (`0x525c30`) and `TargetDirectionFriend(facing [,
     /// cone])` (`0x525cd0`): directional cone search (`0x5252d0`), mode 1 (`enemy = true`) or 3.
     TargetDirection { facing: f32, cone: f32, enemy: bool },

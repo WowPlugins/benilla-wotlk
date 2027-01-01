@@ -99,8 +99,7 @@ impl Plugin for AndroidSettingsPlugin {
 /// read; `buffer` is the address field's text, seeded from the current realmlist on open;
 /// `account`/`password` the credentials the player types, seeded from the saved ones — the
 /// password's only show is as dots, never back; `focus` is which field the keyboard is typing
-/// into; `entry` is the startup posture (no Cancel row — the way out is Start Game);
-/// `dropdown_open` is the history dropdown.
+/// into; `dropdown_open` is the history dropdown.
 #[derive(Resource, Default)]
 pub(crate) struct AndroidSettings {
     pub(crate) open: bool,
@@ -108,7 +107,6 @@ pub(crate) struct AndroidSettings {
     account: String,
     password: String,
     focus: Field,
-    entry: bool,
     dropdown_open: bool,
     /// The column's scroll, in content px from the top: the rows live in content coordinates and
     /// the paint draws them `scroll` higher, so a short panel's viewport moves down the column.
@@ -180,8 +178,7 @@ pub(crate) struct SettingsTap {
 }
 
 impl AndroidSettings {
-    /// Opens the panel (no keyboard — the field's tap raises it) without touching the entry
-    /// posture; the overlay button's path.
+    /// Opens the panel (no keyboard — the field's tap raises it); the overlay button's path.
     fn open_as_overlay(&mut self) {
         self.open = true;
         self.dropdown_open = false;
@@ -211,7 +208,6 @@ fn open_as_entry(
         settings.account = user;
         settings.password = pass;
     }
-    settings.entry = true;
     settings.open = true;
 }
 
@@ -412,7 +408,6 @@ fn take_taps(
                         auto.0 = Some((settings.account.clone(), settings.password.clone()));
                     }
                 }
-                settings.entry = false;
                 settings.invalid = false;
                 settings.close(&mut requests);
             } else {
@@ -421,7 +416,11 @@ fn take_taps(
                 // that does not work.
                 settings.invalid = true;
             }
-        } else if !settings.entry && l.cancel.contains(at) {
+        } else if l.cancel.contains(at) {
+            // Cancel stands on the entry page too: the panel is not the login screen, it is a
+            // sheet over it, and a sheet a player cannot put down is a trap. What lies under it
+            // is the stock glue login, and the overlay column's settings button — hidden while
+            // the panel covers the corner — comes back to raise it again.
             settings.close(&mut requests);
         } else if l.mapping.contains(at) {
             // Out of the panel and into Java's own screen. The panel stays as it is underneath —
@@ -437,7 +436,9 @@ fn take_taps(
 /// One row's height and the gap the dropdown rows leave between themselves.
 const ROW_H: f32 = 40.0;
 const ROW_GAP: f32 = 4.0;
-/// The two command buttons' height: Start Game and Cancel stand the same, as do their labels.
+/// The command buttons' height: Start Game, Cancel and the pad mapping row stand the same, as do
+/// their labels — a column whose last row is a different height reads as a different kind of
+/// control, and the mapping row is a button like the two above it.
 const BUTTON_H: f32 = 48.0;
 
 /// The render-scale steps the panel offers: the world renders at window × step while the
@@ -447,7 +448,7 @@ const RENDER_STEPS: [f32; 4] = [1.0, 0.8, 0.65, 0.5];
 
 /// The column's content height: the last row's bottom plus the bottom margin. The panel shows
 /// this much through its viewport; the rest scrolls ([`max_scroll`]).
-const CONTENT_H: f32 = 790.0;
+const CONTENT_H: f32 = 800.0;
 
 /// The panel's viewport: centred in what the soft keyboard leaves, its height at most 88% of that
 /// and never past it — the `430` floor is a phone-landscape reading, and a shorter window (a small
@@ -508,36 +509,39 @@ fn layout(win: Vec2, ime: f32) -> Layout {
             })
             .collect()
     };
-    let size: [Rect; 3] = n_way(3, 334.0, 12.0).try_into().unwrap();
-    let ui_scale: [Rect; 5] = n_way(5, 410.0, 8.0).try_into().unwrap();
-    let render: [Rect; 4] = n_way(4, 486.0, 8.0).try_into().unwrap();
-    let dialog: [Rect; 3] = n_way(3, 562.0, 12.0).try_into().unwrap();
+    let size: [Rect; 3] = n_way(3, 544.0, 12.0).try_into().unwrap();
+    let ui_scale: [Rect; 5] = n_way(5, 620.0, 8.0).try_into().unwrap();
+    let render: [Rect; 4] = n_way(4, 696.0, 8.0).try_into().unwrap();
+    let dialog: [Rect; 3] = n_way(3, 772.0, 12.0).try_into().unwrap();
     let acct_pass: [Rect; 2] = {
         let bw = (w - 12.0) / 2.0;
         [
             Rect::from_center_size(
-                Vec2::new(panel.min.x + 22.0 + bw / 2.0, panel.min.y + 150.0),
+                Vec2::new(panel.min.x + 22.0 + bw / 2.0, panel.min.y + 356.0),
                 Vec2::new(bw, ROW_H),
             ),
             Rect::from_center_size(
-                Vec2::new(panel.min.x + 22.0 + bw * 1.5 + 12.0, panel.min.y + 150.0),
+                Vec2::new(panel.min.x + 22.0 + bw * 1.5 + 12.0, panel.min.y + 356.0),
                 Vec2::new(bw, ROW_H),
             ),
         ]
     };
     Layout {
         panel,
-        field: row(84.0, 44.0),
+        // The three command buttons lead the column: Start Game, Cancel and the pad mapping row
+        // are what a player opens the panel for, and having them at the bottom meant scrolling
+        // past every setting before the first tap of a session.
+        field: row(276.0, 44.0),
         acct_pass,
-        history: row(214.0, ROW_H),
-        hud_row: row(266.0, ROW_H),
+        history: row(424.0, ROW_H),
+        hud_row: row(476.0, ROW_H),
         size,
         ui_scale,
         render,
         dialog,
-        mapping: row(756.0, ROW_H),
-        start: row(634.0, BUTTON_H),
-        cancel: row(694.0, BUTTON_H),
+        mapping: row(204.0, BUTTON_H),
+        start: row(84.0, BUTTON_H),
+        cancel: row(144.0, BUTTON_H),
     }
 }
 
@@ -714,14 +718,12 @@ fn paint(
         color: [0.22, 0.30, 0.20, 0.92],
         ..default()
     }));
-    if !settings.entry {
-        quads.overlays.push(view(UiQuad {
-            rect: l.cancel,
-            z_key: Z_PANEL + 2,
-            color: [0.28, 0.28, 0.30, 0.92],
-            ..default()
-        }));
-    }
+    quads.overlays.push(view(UiQuad {
+        rect: l.cancel,
+        z_key: Z_PANEL + 2,
+        color: [0.28, 0.28, 0.30, 0.92],
+        ..default()
+    }));
 
     let Some(atlas) = atlas else {
         return;
@@ -786,9 +788,9 @@ fn paint(
             "地址无效：写 IP 或域名，可带 :端口，例如 127.0.0.1",
             Rect::new(
                 panel.min.x + 22.0,
-                panel.min.y + 108.0,
+                panel.min.y + 302.0,
                 panel.max.x - 22.0,
-                panel.min.y + 128.0,
+                panel.min.y + 320.0,
             ),
             15.0,
             [0.95, 0.45, 0.42, 1.0],
@@ -960,9 +962,14 @@ fn paint(
         [0.92, 0.95, 0.92, 1.0],
         Z_PANEL + 3,
     );
-    if !settings.entry {
-        text(&mut quads, "Cancel", inset(l.cancel, 8.0), 22.0, [0.92, 0.92, 0.92, 1.0], Z_PANEL + 3);
-    }
+    text(
+        &mut quads,
+        "Cancel",
+        inset(l.cancel, 8.0),
+        22.0,
+        [0.92, 0.92, 0.92, 1.0],
+        Z_PANEL + 3,
+    );
 }
 
 #[cfg(test)]
@@ -1007,9 +1014,14 @@ mod tests {
             assert!(l.render.iter().all(|u| u.intersect(*r).area() <= 0.0));
             assert!(l.start.intersect(*r).area() <= 0.0);
         }
-        // The two command buttons stand the same height, and a caption's band clears the row
-        // above it (the caption sits `24..2` above its row's top).
+        // The command buttons stand the same height — Start Game, Cancel and the mapping row, so
+        // the column reads as one control run — and a caption's band clears the row above it (the
+        // caption sits `24..2` above its row's top).
         assert_eq!(l.start.height(), l.cancel.height());
+        assert_eq!(l.start.height(), l.mapping.height());
+        assert!(l.panel.contains(l.mapping.center()));
+        assert!(l.start.intersect(l.mapping).area() <= 0.0);
+        assert!(l.cancel.intersect(l.mapping).area() <= 0.0);
         for (above, label_row) in [(&l.field, l.acct_pass[0]), (&l.hud_row, l.size[0])] {
             assert!(above.max.y <= label_row.min.y - 24.0 + f32::EPSILON);
         }

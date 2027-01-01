@@ -808,6 +808,143 @@ pub(super) fn commit_at(
     }
 }
 
+/// What the interaction key treats a unit as: something to walk up to and use, or something to
+/// attack. Nothing else is a candidate at all.
+const RANK_INTERACT: u8 = 0;
+const RANK_ENEMY: u8 = 1;
+
+/// How close an NPC or a body must be for the interaction key to reach it: the reference's own
+/// interact distance (5 yd) with a step of slack for the client's and the server's rounding.
+const INTERACT_RANGE: f32 = 5.5;
+
+/// A unit behind the character costs this much distance: in front is preferred, but a body at your
+/// feet still beats an NPC ten yards ahead.
+const BEHIND_COST: f32 = 1.8;
+
+/// An enemy costs this much extra distance, so a friendly or a body in reach wins over a mob the
+/// same distance away — the attack that follows would walk the player away from what they meant.
+const ENEMY_COST: f32 = 4.0;
+
+/// The interaction key's pick: the nearest thing in front of the character that can be used.
+///
+/// Two questions, in this order. Is the current selection still usable — in reach, and a thing this
+/// button acts on? Then keep it: a player mid-conversation must not have the button swap the unit
+/// under them. Otherwise scan the world again and take the nearest, which is what makes a press
+/// after walking somewhere do the obvious thing instead of acting on a stale target across the
+/// camp.
+///
+/// The rules are the interact ones, not TAB's ([`cycle`]):
+///
+/// * **Nearest, not most central.** TAB's score exists to keep picking the unit under the
+///   crosshair. A press of this button means "the closest thing I can act on", so distance orders
+///   the pool and the screen position is never read.
+/// * **In reach.** An NPC or a body is only interactable at five yards, so a quest giver thirty
+///   yards away is not a candidate at all — the old scan's 41 yards made the button act on units
+///   it could not reach, which reads as "the button does nothing".
+/// * **In front of the character.** `Transform::forward()` is the body's own facing (the meshes are
+///   baked facing −Z), not the camera's: the button acts as the character, so a unit behind it is
+///   penalised rather than preferred.
+/// * **No history.** TAB skips what it picked four seconds ago because it cycles; a press here
+///   aims at the same unit twice in a row, which is what a player standing at an NPC expects.
+pub(super) fn interact_pick(
+    scan: &TargetScan,
+    selection: &mut Selection,
+    seam: &mut crate::creature_anim::AttackSeam,
+    engaged: bool,
+    sink: &mut dyn crate::ui_action::signals::SignalSink,
+) {
+    let Ok((self_entity, self_tf, self_store, self_guid)) = scan.self_q.single() else {
+        return;
+    };
+    let me = self_guid.map(|g| g.0);
+    let origin = self_tf.translation;
+    let ahead = {
+        let f = self_tf.forward();
+        Vec2::new(f.x, f.z).normalize_or_zero()
+    };
+    // A body (health 0) and a living NPC are both "walk up and use"; an enemy is "attack"; the
+    // player's own party, pets and everything else answer nothing here.
+    let rank_of = |guid: u64, store: Option<&ObjectStore>| -> Option<u8> {
+        let store = store?;
+        if Some(guid) == me {
+            return None;
+        }
+        let f = &store.0;
+        if (f.unit_health().unwrap_or(0) as i32) <= 0 || f.unit_npc_flags() != 0 {
+            return Some(RANK_INTERACT);
+        }
+        scan.is_valid(ScanSide::Enemy, guid, Some(store), self_store)
+            .then_some(RANK_ENEMY)
+    };
+    // Lower is better: distance, with a penalty for what stands behind the character and for what
+    // would be attacked rather than used.
+    let cost = |at: Vec3, rank: u8| -> Option<f32> {
+        let dist = (at - origin).length();
+        let reach = if rank == RANK_ENEMY {
+            TAB_RANGE
+        } else {
+            INTERACT_RANGE
+        };
+        if dist > reach {
+            return None;
+        }
+        let mut cost = dist;
+        let side = Vec2::new(at.x - origin.x, at.z - origin.z).normalize_or_zero();
+        if side.dot(ahead) < 0.0 {
+            cost *= BEHIND_COST;
+        }
+        if rank == RANK_ENEMY {
+            cost += ENEMY_COST;
+        }
+        Some(cost)
+    };
+    // The selection first: still in reach and still a thing this button acts on, it stands.
+    if let Some(current) = selection.target {
+        if let Ok((entity, net, guid_c, tf, store)) = scan.units.get(current) {
+            if entity != self_entity
+                && matches!(net.kind, EntityKind::Unit | EntityKind::Player)
+                && rank_of(guid_c.0, store).and_then(|r| cost(tf.translation, r)).is_some()
+            {
+                return;
+            }
+        }
+    }
+    let mut best: Option<(f32, Entity, u64, u8)> = None;
+    for (entity, net, guid_c, tf, store) in &scan.units {
+        if entity == self_entity || !matches!(net.kind, EntityKind::Unit | EntityKind::Player) {
+            continue;
+        }
+        let Some(rank) = rank_of(guid_c.0, store) else {
+            continue;
+        };
+        let Some(c) = cost(tf.translation, rank) else {
+            continue;
+        };
+        match &best {
+            Some((b, ..)) if *b <= c => {}
+            _ => best = Some((c, entity, guid_c.0, rank)),
+        }
+    }
+    let Some((_, entity, guid, rank)) = best else {
+        return;
+    };
+    if selection.guid == Some(guid) {
+        return;
+    }
+    let outcome = commit(
+        selection,
+        seam,
+        entity,
+        guid,
+        scan.store_at(entity),
+        engaged,
+        scan.setter.head(me),
+        rank == RANK_ENEMY,
+        sink,
+    );
+    let _ = outcome;
+}
+
 /// One press on either side, as every `TargetNearest*` shim shares: score the live world, pool by
 /// tier, walk the history forward or back, and [`commit`].
 pub(super) fn cycle(
