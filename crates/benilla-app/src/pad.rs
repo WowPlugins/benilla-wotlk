@@ -2867,7 +2867,10 @@ mod tests {
         s.right = Vec2::ZERO;
         s.left = Vec2::new(1.0, 0.0);
         let frame = poll(&mut mapper, &profile, &s);
-        assert_eq!(frame.analog, Some(Vec2::new(1.0, 0.0)), "movement still runs");
+        assert_eq!(
+            frame.analog, None,
+            "the character stands still while the ring is up"
+        );
         assert!(frame.held.is_empty(), "the ring owns the sticks, it presses nothing");
         s.right = Vec2::ZERO;
         s.left = Vec2::ZERO;
