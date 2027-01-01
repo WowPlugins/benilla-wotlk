@@ -813,6 +813,13 @@ pub(super) fn commit_at(
 const RANK_INTERACT: u8 = 0;
 const RANK_ENEMY: u8 = 1;
 
+/// `UNIT_DYNFLAG_DEAD` (`UNIT_FIELD_DYNAMIC_FLAGS` bit 5): the server's own word that a unit is a
+/// body, which outlives its health field.
+const DYNAMIC_FLAG_DEAD: u32 = 0x20;
+
+/// The older `UNIT_FLAG_DEAD` (`UNIT_FIELD_FLAGS` bit 14), which 3.3.5a still sets on a corpse.
+const UNIT_FLAG_DEAD: u32 = 0x4000;
+
 /// How close an NPC or a body must be for the interaction key to reach it: the reference's own
 /// interact distance (5 yd) with a step of slack for the client's and the server's rounding.
 const INTERACT_RANGE: f32 = 5.5;
@@ -862,54 +869,55 @@ pub(super) fn interact_pick(
         let f = self_tf.forward();
         Vec2::new(f.x, f.z).normalize_or_zero()
     };
-    // A body (health 0) and a living NPC are both "walk up and use"; an enemy is "attack"; the
-    // player's own party, pets and everything else answer nothing here.
+    // A corpse and a living NPC are both "walk up and use"; an enemy is "attack"; the player's own
+    // party, pets and everything else answer nothing here.
+    //
+    // Death is asked of the flags as well as the health: a body's `UNIT_FIELD_HEALTH` is not
+    // reliably rewritten to zero when it dies (some servers keep the last point), and a corpse that
+    // reads as alive is neither a body to loot nor — since `can_attack` is false — an enemy, so it
+    // fell out of the pool entirely and the button picked a neighbour over the kill at the player's
+    // feet.
+    let is_corpse = |store: Option<&ObjectStore>| -> bool {
+        let Some(store) = store else {
+            return false;
+        };
+        let f = &store.0;
+        (f.unit_health().unwrap_or(0) as i32) <= 0
+            || f.unit_dynamic_flags() & DYNAMIC_FLAG_DEAD != 0
+            || f.unit_flags() & UNIT_FLAG_DEAD != 0
+    };
     let rank_of = |guid: u64, store: Option<&ObjectStore>| -> Option<u8> {
         let store = store?;
         if Some(guid) == me {
             return None;
         }
-        let f = &store.0;
-        if (f.unit_health().unwrap_or(0) as i32) <= 0 || f.unit_npc_flags() != 0 {
+        if is_corpse(Some(store)) || store.0.unit_npc_flags() != 0 {
             return Some(RANK_INTERACT);
         }
         scan.is_valid(ScanSide::Enemy, guid, Some(store), self_store)
             .then_some(RANK_ENEMY)
     };
-    // Lower is better: distance, with a penalty for what stands behind the character and for what
-    // would be attacked rather than used.
-    let cost = |at: Vec3, rank: u8| -> Option<f32> {
-        let dist = (at - origin).length();
-        let reach = if rank == RANK_ENEMY {
-            TAB_RANGE
-        } else {
-            INTERACT_RANGE
-        };
-        if dist > reach {
-            return None;
-        }
-        let mut cost = dist;
-        let side = Vec2::new(at.x - origin.x, at.z - origin.z).normalize_or_zero();
-        if side.dot(ahead) < 0.0 {
-            cost *= BEHIND_COST;
-        }
-        if rank == RANK_ENEMY {
-            cost += ENEMY_COST;
-        }
-        Some(cost)
-    };
-    // The selection first: still in reach and still a thing this button acts on, it stands.
+    // The selection first. A corpse the player is already on stands however far it slid: the press
+    // after a kill means "loot that", and a mob's death animation carries its body a yard or two out
+    // of interact range — the old five-yard test dropped it there and took whatever stood next,
+    // which is exactly the "it picked the other one and left the body" the button used to do. An
+    // NPC or an enemy must still be in reach to be kept.
     if let Some(current) = selection.target {
         if let Ok((entity, net, guid_c, tf, store)) = scan.units.get(current) {
-            if entity != self_entity
-                && matches!(net.kind, EntityKind::Unit | EntityKind::Player)
-                && rank_of(guid_c.0, store).and_then(|r| cost(tf.translation, r)).is_some()
-            {
-                return;
+            if entity != self_entity && matches!(net.kind, EntityKind::Unit | EntityKind::Player) {
+                if is_corpse(store) {
+                    return;
+                }
+                if rank_of(guid_c.0, store)
+                    .and_then(|rank| interact_cost(origin, ahead, tf.translation, rank))
+                    .is_some()
+                {
+                    return;
+                }
             }
         }
     }
-    let mut best: Option<(f32, Entity, u64, u8)> = None;
+    let mut cands: Vec<(Entity, u64, Vec3, u8)> = Vec::new();
     for (entity, net, guid_c, tf, store) in &scan.units {
         if entity == self_entity || !matches!(net.kind, EntityKind::Unit | EntityKind::Player) {
             continue;
@@ -917,15 +925,9 @@ pub(super) fn interact_pick(
         let Some(rank) = rank_of(guid_c.0, store) else {
             continue;
         };
-        let Some(c) = cost(tf.translation, rank) else {
-            continue;
-        };
-        match &best {
-            Some((b, ..)) if *b <= c => {}
-            _ => best = Some((c, entity, guid_c.0, rank)),
-        }
+        cands.push((entity, guid_c.0, tf.translation, rank));
     }
-    let Some((_, entity, guid, rank)) = best else {
+    let Some((entity, guid, rank)) = best_interact(origin, ahead, &cands) else {
         return;
     };
     if selection.guid == Some(guid) {
@@ -943,6 +945,51 @@ pub(super) fn interact_pick(
         sink,
     );
     let _ = outcome;
+}
+
+/// What one candidate costs the interaction key: its distance, times [`BEHIND_COST`] when it
+/// stands behind the character, plus [`ENEMY_COST`] when it would be attacked rather than used.
+/// `None` when it is beyond the reach its kind allows — [`INTERACT_RANGE`] for a body or an NPC,
+/// TAB's range for an enemy, whose attack walks the player in.
+fn interact_cost(origin: Vec3, ahead: Vec2, at: Vec3, rank: u8) -> Option<f32> {
+    let dist = (at - origin).length();
+    let reach = if rank == RANK_ENEMY {
+        TAB_RANGE
+    } else {
+        INTERACT_RANGE
+    };
+    if dist > reach {
+        return None;
+    }
+    let mut cost = dist;
+    let side = Vec2::new(at.x - origin.x, at.z - origin.z).normalize_or_zero();
+    if side.dot(ahead) < 0.0 {
+        cost *= BEHIND_COST;
+    }
+    if rank == RANK_ENEMY {
+        cost += ENEMY_COST;
+    }
+    Some(cost)
+}
+
+/// The cheapest candidate, or `None` when every one of them is out of reach. Kept apart from the
+/// world so a test can hand it a scene and read back the pick.
+fn best_interact(
+    origin: Vec3,
+    ahead: Vec2,
+    cands: &[(Entity, u64, Vec3, u8)],
+) -> Option<(Entity, u64, u8)> {
+    let mut best: Option<(f32, Entity, u64, u8)> = None;
+    for &(entity, guid, at, rank) in cands {
+        let Some(cost) = interact_cost(origin, ahead, at, rank) else {
+            continue;
+        };
+        match &best {
+            Some((b, ..)) if *b <= cost => {}
+            _ => best = Some((cost, entity, guid, rank)),
+        }
+    }
+    best.map(|(_, entity, guid, rank)| (entity, guid, rank))
 }
 
 /// One press on either side, as every `TargetNearest*` shim shares: score the live world, pool by
@@ -1583,6 +1630,71 @@ fn select_round_attacker_step(
 mod tests {
     use super::*;
     use crate::net::NetCommands;
+
+    /// The interaction key takes the nearest thing in front, not the most central thing on screen:
+    /// the body at the player's feet wins over an enemy four yards ahead and over an NPC behind.
+    #[test]
+    fn the_interaction_pick_takes_the_body_in_front() {
+        let ahead = Vec2::new(0.0, -1.0); // Bevy's −Z is the way the character faces.
+        let body = (
+            Entity::PLACEHOLDER,
+            0xB0D7,
+            Vec3::new(0.0, 0.0, -2.0),
+            RANK_INTERACT,
+        );
+        let enemy = (
+            Entity::PLACEHOLDER,
+            0xE0E1,
+            Vec3::new(0.0, 0.0, -4.0),
+            RANK_ENEMY,
+        );
+        let npc_behind = (
+            Entity::PLACEHOLDER,
+            0x09C,
+            Vec3::new(0.0, 0.0, 1.5),
+            RANK_INTERACT,
+        );
+        let pick = best_interact(Vec3::ZERO, ahead, &[enemy, npc_behind, body]);
+        assert_eq!(pick.map(|(_, guid, _)| guid), Some(0xB0D7));
+    }
+
+    /// A body behind the character still beats an enemy ahead: after a kill the corpse can end up
+    /// under the player's heel, and the press means "loot that".
+    #[test]
+    fn a_body_at_your_heel_beats_an_enemy_ahead() {
+        let ahead = Vec2::new(0.0, -1.0);
+        let body = (
+            Entity::PLACEHOLDER,
+            0xB0D7,
+            Vec3::new(0.0, 0.0, 1.0),
+            RANK_INTERACT,
+        );
+        let enemy = (
+            Entity::PLACEHOLDER,
+            0xE0E1,
+            Vec3::new(0.0, 0.0, -5.0),
+            RANK_ENEMY,
+        );
+        let pick = best_interact(Vec3::ZERO, ahead, &[body, enemy]);
+        assert_eq!(pick.map(|(_, guid, _)| guid), Some(0xB0D7));
+    }
+
+    /// Beyond five yards a body is not a candidate at all: picking it would have the button act on
+    /// something it cannot reach, which reads as a press that did nothing.
+    #[test]
+    fn a_body_out_of_reach_is_not_a_candidate() {
+        let pick = best_interact(
+            Vec3::ZERO,
+            Vec2::new(0.0, -1.0),
+            &[(
+                Entity::PLACEHOLDER,
+                0xB0D7,
+                Vec3::new(0.0, 0.0, -9.0),
+                RANK_INTERACT,
+            )],
+        );
+        assert!(pick.is_none());
+    }
 
     /// One `commit` through a one-shot system, returning its outcome.
     fn go(

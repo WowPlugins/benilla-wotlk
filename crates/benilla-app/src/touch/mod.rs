@@ -133,6 +133,15 @@ pub(crate) struct Finger {
     /// touchdown: the drag adds the finger's travel to that snapshot, so the control never
     /// jumps under the thumb. `None` when the finger claimed nothing draggable.
     pub drag: Option<(DragTarget, Vec2)>,
+    /// This interface finger came down on a pane that answers the wheel, so its drag is a
+    /// **scroll** and not a click: the finger's vertical travel is spent on `OnMouseWheel` notches
+    /// ([`SCROLL_PX_PER_NOTCH`]) instead of pressing the left button. Decided once, at touchdown,
+    /// from the wheel's own hit test — a drag that starts on a button and slides over a list stays
+    /// a drag.
+    pub scroll: bool,
+    /// The travel not yet paid out as notches, px. Signed the way the screen's y runs (down is
+    /// positive), so an upward drag scrolls the pane down, as a thumb on glass expects.
+    pub scroll_px: f32,
 }
 
 /// Which floating control an [`Role::Overlay`] finger came down on — the drag's write target.
@@ -348,6 +357,16 @@ impl Plugin for TouchPlugin {
     }
 }
 
+/// The two resources the arbiter reaches for that are not touch's own: the native settings panel
+/// (modal while it is open, so it owns every finger) and the pad's pointer (raised, it owns the
+/// glass). One parameter for both because Bevy's system arity ends at sixteen arguments and this
+/// pass sits exactly at it.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct PanelHands<'w> {
+    pub(crate) settings: Option<ResMut<'w, crate::android_settings::AndroidSettings>>,
+    pub(crate) pad_pointer: Option<ResMut<'w, crate::pad::PadPointer>>,
+}
+
 /// The arbiter. Runs once per frame, before anything reads touch state.
 #[expect(
     clippy::too_many_arguments,
@@ -377,8 +396,9 @@ pub(crate) fn classify_touches(
     // reach of the first is the world's right click — the double tap's interact/attack.
     mut last_tap: Local<Option<(Vec2, f64)>>,
     // An `Option` because the settings plugin is not in every test app's build, the same shape
-    // the input pass's loading-cover read takes. `ResMut`: the panel's drag scroll writes it.
-    mut settings: Option<ResMut<crate::android_settings::AndroidSettings>>,
+    // the input pass's loading-cover read takes. `ResMut`: the panel's drag scroll writes it, and
+    // the pad's pointer is moved by a finger while it is up.
+    mut hands: PanelHands,
 ) {
     // Reset the per-frame outputs. The *fingers* persist; their published effects do not.
     *stick.mv = TouchMove::default();
@@ -420,7 +440,7 @@ pub(crate) fn classify_touches(
         // snapshot at touchdown; the drag adds the travel to that snapshot (the publish pass
         // below), so the control never jumps under the thumb.
         let mut drag = None;
-        let role = if settings.as_deref().is_some_and(|s| s.open) {
+        let role = if hands.settings.as_deref().is_some_and(|s| s.open) {
             // The modal panel owns every finger: no stick, no UI, no look — see
             // [`crate::android_settings`]'s module doc. The claim is re-derived on release from
             // the stored position, so the panel's buttons may move under a held finger freely.
@@ -468,6 +488,8 @@ pub(crate) fn classify_touches(
             looking: false,
             long_fired: false,
             drag,
+            scroll: role == Role::Ui && wheel_hit_at(script.as_deref(), win_h, pos),
+            scroll_px: 0.0,
         });
     }
 
@@ -522,6 +544,21 @@ pub(crate) fn classify_touches(
                 });
             }
             Role::Look => {
+                // The pad's own hand is up: the glass is a pointing surface, not the camera's. A
+                // raised pointer exists to be clicked with, and on a phone the right stick is not
+                // the only hand — the finger's travel moves that pointer, a trackpad's drag, and
+                // the camera stays put. Its lift then clicks where a tap always does (below), so a
+                // short press still selects under the pointer.
+                if let Some(pad) = hands.pad_pointer.as_deref_mut().filter(|p| p.engaged) {
+                    if !f.looking && f.travel > cfg.tap_max_px {
+                        f.looking = true;
+                    }
+                    let d = f.pos - f.last;
+                    if d != Vec2::ZERO {
+                        pad.drag_by(d, Vec2::new(win_w, win_h), &mut vm);
+                    }
+                    continue;
+                }
                 // Moving takes the pointer with it, on the first travel: a tap parks the cursor on
                 // its target for the tooltip's sake ([`vmouse`]'s `LINGER`), and that parked point
                 // must not stand on the screen while the world turns under it — whatever slides
@@ -560,7 +597,7 @@ pub(crate) fn classify_touches(
                 // tap stay distinct gestures. Beyond the scroll the finger publishes nothing
                 // while held; its lift is the [`crate::android_settings::SettingsTap`], in the
                 // release pass below.
-                if let Some(settings) = settings.as_mut() {
+                if let Some(settings) = hands.settings.as_mut() {
                     let ime = settings.ime;
                     let bounds = crate::android_settings::max_scroll(Vec2::new(win_w, win_h), ime);
                     settings.scroll = (settings.scroll - (f.pos.y - f.last.y)).clamp(0.0, bounds);
@@ -589,6 +626,20 @@ pub(crate) fn classify_touches(
                 // otherwise read as where the finger is not.
                 if touches.just_pressed(f.id) || f.pos != f.last {
                     vm.aim(f.pos);
+                }
+                if f.scroll {
+                    // A finger on a pane that answers the wheel scrolls it: the travel is paid out
+                    // in notches, one per [`SCROLL_PX_PER_NOTCH`], and nothing is pressed — a
+                    // press here would drag whatever the finger landed on (a list row, a slider)
+                    // out from under itself. The wheel op carries the finger's point, so the pane
+                    // under the pointer is the one that scrolls.
+                    f.scroll_px += f.pos.y - f.last.y;
+                    while f.scroll_px.abs() >= SCROLL_PX_PER_NOTCH {
+                        let step = SCROLL_PX_PER_NOTCH * f.scroll_px.signum();
+                        f.scroll_px -= step;
+                        vm.scroll(f.pos, step.signum());
+                    }
+                    continue;
                 }
                 // The drag: the left press lands where the finger landed the moment the finger's
                 // travel passes the tap budget (the reference touch port presses on the first
@@ -635,11 +686,18 @@ pub(crate) fn classify_touches(
                     pointer.pos = Some(f.pos);
                     // The drag's release lands where the finger lifted (the item drops there);
                     // a tap — a finger that neither dragged nor held — clicks at the touchdown
-                    // point, the left button's own press and release.
-                    if f.dragging {
-                        vm.press(f.pos, MouseButton::Left, false);
-                    } else if !f.long_fired {
-                        vm.click(f.start, MouseButton::Left);
+                    // point, the left button's own press and release. A scroll finger whose thumb
+                    // actually moved owes no click: its gesture was the wheel, and a press on the
+                    // lift would land on the row the thumb had just scrolled past. A scroll finger
+                    // that barely moved is still a tap — the row, the link, the button it landed
+                    // on — so it clicks like any other.
+                    let scrolled = f.scroll && f.travel > cfg.tap_max_px;
+                    if !scrolled {
+                        if f.dragging {
+                            vm.press(f.pos, MouseButton::Left, false);
+                        } else if !f.long_fired {
+                            vm.click(f.start, MouseButton::Left);
+                        }
                     }
                     // The hand is gone, so the pointer goes with it (the reference touch port's
                     // `Leave`): the cursor leaves the frame it just clicked. Without this it stayed
@@ -710,6 +768,12 @@ const DOUBLE_TAP_SECS: f64 = 0.3;
 /// And within this distance of the first tap's point (`inilla-core`'s 40 pt reach).
 const DOUBLE_TAP_PX: f32 = 40.0;
 
+/// How far a finger travels over a scroll pane before it pays out one wheel notch. Stock
+/// `ScrollFrameTemplate_OnMouseWheel` moves half a pane per notch and the faux lists move a row, so
+/// this is the finger's price for either: a drag across half a phone's height scrolls a pane's
+/// worth, which is what a thumb expects and what the wheel's own handlers can express.
+const SCROLL_PX_PER_NOTCH: f32 = 48.0;
+
 /// A small mouse-enabled frame's ceiling, as its share of the window's area: at or under it the
 /// touch arbiter ranks the hit over the movement stick. An action button lands far under
 /// (~0.5% of a phone's window); a chat pane or a window's body lands over (~17%) and keeps
@@ -741,6 +805,18 @@ fn ui_hit_share(
     }
     let covered = (rect.width() * s) * (rect.height() * s);
     Some(covered / (win_w * win_h))
+}
+
+/// Does a wheel notch at `pos` (logical px, y-down) land on a frame? The touch arbiter's test for
+/// "this finger's drag is a scroll": a quest log, a chat pane, a guild list answer the wheel, and a
+/// finger dragged over one expects the list to move, not the thing under it to be dragged. Same
+/// coordinate conversion as [`ui_hit_share`] — window px through the seam scale into root units.
+fn wheel_hit_at(script: Option<&benilla_ui::script::UiScript>, win_h: f32, pos: Vec2) -> bool {
+    let Some(script) = script else {
+        return false;
+    };
+    let s = crate::ui_script::seam_scale(win_h);
+    script.wheel_hit(pos.x / s, (win_h - pos.y) / s)
 }
 
 /// A gesture's time budget at this frame's rate: the env's reading at 60 Hz, floored at `frames`

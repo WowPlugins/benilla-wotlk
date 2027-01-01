@@ -1713,6 +1713,18 @@ fn poll_pad(
         // The pointer has the pad: the right stick aims it and south/east click at it, so no
         // binding runs this frame. The left stick keeps walking, as it does under the ring — and
         // any key a row was holding comes up, since nothing restates it from here on.
+        //
+        // The pad's own bookkeeping still runs, and its frame is thrown away: `poll` is where the
+        // layer stack lives, and skipping it entirely — as this branch used to — left a held
+        // `switch` naming nothing while the hand was up, so squeezing L2 with the pointer out
+        // switched no layer at all. No binding can run from a frame nobody reads, and the ring is
+        // the one thing it may still set as a side effect, so a press of the ring's own button
+        // while the pointer is up is undone here.
+        let had_ring = mapper.radial_state().is_some();
+        let _ = mapper.poll(&sample, &profile, time.delta_secs());
+        if !had_ring && mapper.radial_state().is_some() {
+            mapper.cancel_radial();
+        }
         for key in std::mem::take(&mut mapper.keys).iter().rev() {
             key_edge(*key, false, &mut keys, &mut key_events);
         }
@@ -2087,6 +2099,21 @@ impl PadPointer {
             }
         }
         true
+    }
+
+    /// A finger dragged across the glass while the hand is up: the pointer goes the way the finger
+    /// goes, a trackpad's drag. The pad's pointer is raised to click things with, and on a phone
+    /// the right stick is not the only hand — the same pointer, moved from either place, with the
+    /// clicks still the pad's buttons.
+    pub(crate) fn drag_by(
+        &mut self,
+        d: Vec2,
+        win: Vec2,
+        vm: &mut crate::touch::vmouse::VirtualMouse,
+    ) {
+        let pole = self.pos.get_or_insert(win * 0.5);
+        *pole = (*pole + d).clamp(Vec2::ZERO, win);
+        vm.aim(*pole);
     }
 
     /// Put the pointer down: let go of any button it was holding, then queue its exit. A drag cut

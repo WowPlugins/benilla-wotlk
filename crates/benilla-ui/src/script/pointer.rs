@@ -332,9 +332,16 @@ impl UiScript {
         Some((id, rect))
     }
 
+    /// Whether a wheel notch at `(x, y)` would land on a frame: the wheel's own hit test, the one
+    /// `OnMouseWheel` is dispatched through. The touch layer asks it to tell a scroll drag from a
+    /// click drag — a finger that came down on a pane which answers the wheel scrolls it instead
+    /// of pressing the left button and dragging whatever it landed on.
+    pub fn wheel_hit(&self, x: f32, y: f32) -> bool {
+        self.hit_test_wheel(x, y).is_some()
+    }
+
     /// The name of the frame [`Self::hit_test`] captures at `(x, y)`, for tests and probes.
-    pub fn hit_test_name(&self, x: f32, y: f32) -> Option<String> {
-        let id = self.hit_test(x, y)?;
+    pub fn hit_test_name(&self, x: f32, y: f32) -> Option<String> {        let id = self.hit_test(x, y)?;
         let model = self.model_ref();
         let fh = model.id_to_frame.get(&id).copied()?;
         model.arena.frame(fh)?.name.clone()

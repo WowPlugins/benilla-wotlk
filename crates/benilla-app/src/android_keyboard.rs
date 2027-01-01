@@ -12,14 +12,19 @@
 //! cursor happens to be — a chat box can be open while you read the screen, a login field is
 //! always "focused", and neither implies you want the keyboard up.
 //!
-//! So the keyboard is now a device surface the player toggles, exactly like the stick and the
+//! The keyboard is a device surface the player toggles, exactly like the stick and the
 //! buttons: the overlay's keyboard button ([`crate::touch::overlay`]) publishes
 //! [`OverlayTap::Keyboard`], and each tap flips [`SoftKeyboardVisible`], firing the JNI
 //! show/hide **once** on the flip. No retry clock: a show request can still be silently
 //! dropped before the window has focus, but a tap proves the window *has* focus — the finger
-//! just landed on it — so the one fire-and-forget request lands. [`UiKeyboardCapture`] is no
-//! longer read here (the FrameXML side still drives it for its own key-routing decisions);
-//! nothing about edit focus moves the IME any more.
+//! just landed on it — so the one fire-and-forget request lands.
+//!
+//! An edit box taking the keys is the second edge ([`UiKeyboardCapture::typing`]): the chat line
+//! rising, or the box handing focus back, fires the same one-shot request. It is an **edge and
+//! not a level** — the reason the old scheme failed was a level held by the login screen plus a
+//! clock that re-raised it, so a keyboard the player dismissed by hand came back two seconds
+//! later. Here a dismissal changes no focus: the box keeps the keys, the edge does not fire
+//! again, and the keyboard stays down until the player leaves the box and returns to it.
 //!
 //! Off Android the JNI edge is a deliberate no-op ([`keyboard_edge`]) rather than something
 //! every caller gates with its own `#[cfg]` — the same split `textinput::clipboard` already
@@ -133,13 +138,15 @@ pub(crate) struct SoftKeyboardRequest(pub(crate) bool);
 /// ([`crate::android_settings`]) orders itself against this system's name — it writes a
 /// `SoftKeyboardRequest` this consumes at the chain's tail.
 ///
-/// Both edges read the IME's *real* visibility first ([`crate::android_jni::soft_input_visible`]):
-/// the system can put the keyboard away on its own (the IME's collapse button, the back gesture),
-/// and our flag cannot know. Syncing before each flip means a manual hide is absorbed for free —
-/// the next tap raises the keyboard again on the *first* press, instead of one press spending
-/// itself un-flipping stale state.
+/// Every source of an edge reads the IME's *real* visibility first
+/// ([`crate::android_jni::soft_input_visible`]): the system can put the keyboard away on its own
+/// (the IME's collapse button, the back gesture), and our flag cannot know. Syncing before each
+/// flip means a manual hide is absorbed for free — the next tap raises the keyboard again on the
+/// *first* press, instead of one press spending itself un-flipping stale state.
 pub(crate) fn toggle_keyboard(
     mut visible: ResMut<SoftKeyboardVisible>,
+    capture: Res<crate::ui_script::UiKeyboardCapture>,
+    mut was_typing: Local<Option<bool>>,
     mut taps: MessageReader<OverlayTap>,
     mut requests: MessageReader<SoftKeyboardRequest>,
 ) {
@@ -148,18 +155,29 @@ pub(crate) fn toggle_keyboard(
     // calls at most, and only on a tap or a request.
     let shown = crate::android_jni::soft_input_visible().unwrap_or(visible.0);
     visible.0 = shown;
-    for request in requests.read() {
-        if shown != request.0 {
-            visible.0 = request.0;
-            keyboard_edge(request.0);
-            break; // One edge per frame; a stale second request reads next frame's state.
+    // The edit box's edge (see the module doc): the frame a box takes the keys is the frame the
+    // keyboard rises, and the frame it gives them back is the frame it lowers — once each, so a
+    // dismissal the box cannot see is not undone behind the player's back. It spends the frame's
+    // one edge: the other two sources are the player's own hand and wait for the next frame.
+    let typing = capture.typing;
+    let typed_edge = was_typing.replace(typing) != Some(typing);
+    if typed_edge && shown != typing {
+        visible.0 = typing;
+        keyboard_edge(typing);
+    } else {
+        for request in requests.read() {
+            if shown != request.0 {
+                visible.0 = request.0;
+                keyboard_edge(request.0);
+                break; // One edge per frame; a stale second request reads next frame's state.
+            }
         }
-    }
-    for tap in taps.read() {
-        if matches!(tap, OverlayTap::Keyboard) {
-            visible.0 = !shown;
-            keyboard_edge(visible.0);
-            break;
+        for tap in taps.read() {
+            if matches!(tap, OverlayTap::Keyboard) {
+                visible.0 = !shown;
+                keyboard_edge(visible.0);
+                break;
+            }
         }
     }
 }
@@ -198,8 +216,59 @@ mod tests {
         let mut app = App::new();
         app.add_message::<OverlayTap>()
             .init_resource::<SoftKeyboardVisible>()
+            .init_resource::<crate::ui_script::UiKeyboardCapture>()
             .add_plugins(AndroidKeyboardPlugin);
         app
+    }
+
+    /// Typing in the chat box (`UiKeyboardCapture::typing`) raises the keyboard on the frame the
+    /// box takes the keys, with no tap involved: a phone has a keyboard button, but a player who
+    /// touched the chat line has already asked for it.
+    #[test]
+    fn a_box_taking_the_keys_raises_it() {
+        let mut app = keyboard_app();
+        app.update();
+        app.world_mut()
+            .resource_mut::<crate::ui_script::UiKeyboardCapture>()
+            .typing = true;
+        app.update();
+        assert!(app.world().resource::<SoftKeyboardVisible>().0);
+    }
+
+    /// A keyboard the player put away stays away while the box keeps the keys: the box's focus is
+    /// a level, the request is its edge, and only the edge fires. This is the bug the old scheme
+    /// had — a losing level re-read on a timer — written down as a test.
+    #[test]
+    fn a_dismissed_keyboard_is_not_raised_again() {
+        let mut app = keyboard_app();
+        app.update();
+        app.world_mut()
+            .resource_mut::<crate::ui_script::UiKeyboardCapture>()
+            .typing = true;
+        app.update();
+        assert!(app.world().resource::<SoftKeyboardVisible>().0);
+        // The IME's own collapse button, seen through the tracked flag.
+        app.world_mut().resource_mut::<SoftKeyboardVisible>().0 = false;
+        for _ in 0..5 {
+            app.update();
+        }
+        assert!(!app.world().resource::<SoftKeyboardVisible>().0);
+    }
+
+    /// Leaving the box gives the keyboard back: the same edge, read the other way.
+    #[test]
+    fn leaving_the_box_lowers_it() {
+        let mut app = keyboard_app();
+        app.update();
+        let mut capture = app.world_mut().resource_mut::<crate::ui_script::UiKeyboardCapture>();
+        capture.typing = true;
+        app.update();
+        assert!(app.world().resource::<SoftKeyboardVisible>().0);
+        app.world_mut()
+            .resource_mut::<crate::ui_script::UiKeyboardCapture>()
+            .typing = false;
+        app.update();
+        assert!(!app.world().resource::<SoftKeyboardVisible>().0);
     }
 
     /// One tap on the overlay's keyboard button raises the keyboard.

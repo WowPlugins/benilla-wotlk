@@ -51,6 +51,10 @@ pub(crate) enum MouseOp {
     /// hover edge must die with the hand ([`VirtualMouse::clear`]) — while a world tap's exit
     /// lingers ([`VirtualMouse::tap`]).
     Clear,
+    /// A wheel notch at `pos`: a finger dragged over a pane that answers the wheel is a scroll,
+    /// and the pane's own `OnMouseWheel` handler does the moving. `lines` is a line-delta, the
+    /// shape winit hands a trackpad, so the UI's notch accumulator prices it like any other.
+    Wheel { lines: f32, pos: Vec2 },
 }
 
 /// The queued operations the arbiter's taps produced, drained one per frame.
@@ -134,6 +138,13 @@ impl VirtualMouse {
         self.queue.push_back(MouseOp::Move(pos));
     }
 
+    /// One wheel notch at `pos`, the cursor aimed there first: the finger's drag over a pane that
+    /// answers the wheel. Queued like every other op, so the pane's `OnMouseWheel` reads the
+    /// cursor where the finger is — the handler scrolls the pane under the pointer.
+    pub(crate) fn scroll(&mut self, pos: Vec2, lines: f32) {
+        self.queue.push_back(MouseOp::Wheel { lines, pos });
+    }
+
     /// Drops everything queued: a world the session just left must not eat a stale tap
     /// ([`super::TouchPlugin`]'s reset path). The parked exit dies with the queue.
     #[allow(dead_code, reason = "the world-exit clear lands with the session reset")]
@@ -154,6 +165,7 @@ pub(crate) fn run(
     mut vm: ResMut<VirtualMouse>,
     mut cursor_events: MessageWriter<CursorMoved>,
     mut button_events: MessageWriter<MouseButtonInput>,
+    mut wheel_events: MessageWriter<bevy::input::mouse::MouseWheel>,
     mut windows: Query<(Entity, &mut Window), With<PrimaryWindow>>,
 ) {
     // The parked exit runs only on an empty queue: anything queued (a newer tap's moves, the
@@ -201,6 +213,15 @@ pub(crate) fn run(
             // latest intent wins.
             vm.exit_at = None;
             window.set_cursor_position(None);
+        }
+        MouseOp::Wheel { lines, pos } => {
+            aim(&mut window, &mut cursor_events, entity, pos);
+            wheel_events.write(bevy::input::mouse::MouseWheel {
+                unit: bevy::input::mouse::MouseScrollUnit::Line,
+                x: 0.0,
+                y: lines,
+                window: entity,
+            });
         }
     }
 }

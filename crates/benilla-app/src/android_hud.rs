@@ -67,7 +67,7 @@ const PILL_Z: u64 = u64::MAX - 10;
 /// and a two-character layer's name in one row.
 const PILL_H: f32 = 34.0;
 /// The pill's unfloated width, logical px, at scale 1.0 — room for `▮▮▮ 61 fps | ▭ 1.2 W | • L2层`.
-const PILL_W: f32 = 236.0;
+const PILL_W: f32 = 246.0;
 /// The pill's inset from the top-left corner at scale 1.0 — the corner the right thumb never
 /// steers through and the overlay column doesn't own.
 const MARGIN: f32 = 14.0;
@@ -80,8 +80,6 @@ const TRIM: [f32; 4] = [1.0, 0.82, 0.0, 0.30];
 const RULE: [f32; 4] = [1.0, 1.0, 1.0, 0.12];
 /// A label that is read: the numbers.
 const TEXT: [f32; 4] = [0.95, 0.95, 0.95, 0.95];
-/// A label that is only a unit or a caption.
-const TEXT_DIM: [f32; 4] = [0.64, 0.64, 0.64, 0.90];
 /// The pad layer's pip: the wheel's own selection gold.
 const GOLD: [f32; 4] = [1.0, 0.82, 0.0, 0.85];
 
@@ -401,14 +399,16 @@ fn paint(
             );
             quads.overlays.extend(glyphs);
         };
-        segment(&mut quads, &format!("{:.0}", hud.fps), 24.0, 52.0, 17.0, TEXT);
-        segment(&mut quads, "fps", 52.0, 70.0, 10.5, TEXT_DIM);
+        // One size for the whole row: a frame counter at 17 beside a unit at 10.5 read as two
+        // different labels rather than one reading. The unit goes — the gauge already says these
+        // are frames — which leaves the number the width it needs at the pill's one size.
+        segment(&mut quads, &format!("{:.0}", hud.fps), 24.0, 74.0, 16.0, TEXT);
         if let Some(watts) = battery_text(&hud) {
             let color = if hud.charging { CHARGE } else { TEXT };
-            segment(&mut quads, &watts, 102.0, 168.0, 13.0, color);
+            segment(&mut quads, &watts, 102.0, 168.0, 16.0, color);
         }
         if let Some(layer) = layer {
-            segment(&mut quads, layer, 186.0, 228.0, 13.0, TEXT);
+            segment(&mut quads, layer, 186.0, 240.0, 16.0, TEXT);
         }
     }
 }
