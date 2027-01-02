@@ -57,6 +57,58 @@ mod loader_tests {
         );
     }
 
+    /// `<Gradient>` is the four vertex colours (`0x486936`): over a `<Color>` solid as
+    /// `CreditsFrame.xml` declares it, MinColor at the bottom. A `<Color>` beside a `file=`, and
+    /// an `alpha=`, write those slots after it and replace it (`0x486a04`, `0x486ad1`).
+    #[test]
+    fn an_xml_gradient_colours_the_corners_until_a_later_colour() {
+        let mut s = UiScript::new().unwrap();
+        s.set_screen_size(800.0, 600.0);
+        let gradient = r#"<Gradient orientation="VERTICAL">
+            <MinColor r="0" g="0" b="0" a="1"/><MaxColor r="0" g="0" b="0" a="0"/>
+        </Gradient>"#;
+        let texture = |name: &str, attrs: &str| {
+            format!(
+                r#"<Texture name="{name}" {attrs}><Size><AbsDimension x="8" y="8"/></Size>
+                <Anchors><Anchor point="CENTER"/></Anchors>
+                <Color r="1" g="0.5" b="1"/>{gradient}</Texture>"#
+            )
+        };
+        let doc = parse(&format!(
+            r#"<Ui><Frame name="GradHost">
+                <Size><AbsDimension x="8" y="8"/></Size>
+                <Anchors><Anchor point="CENTER"/></Anchors>
+                <Layers><Layer level="ARTWORK">{}{}{}</Layer></Layers>
+            </Frame></Ui>"#,
+            texture("Solid", ""),
+            texture("Filed", r#"file="Interface\X""#),
+            texture("Faded", r#"alpha="1""#),
+        ));
+        let report = load(&s, &doc, &no_files);
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        s.resolve();
+        let drawn: Vec<_> = s
+            .extract()
+            .into_iter()
+            .filter_map(|q| match q.content {
+                QuadContent::Texture {
+                    color, gradient, ..
+                } => Some((color, gradient.map(|g| *g))),
+                _ => None,
+            })
+            .collect();
+        let (top, bottom) = ([0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(
+            drawn,
+            [
+                (Some([1.0, 0.5, 1.0, 1.0]), Some([top, top, bottom, bottom])),
+                (Some([1.0, 0.5, 1.0, 1.0]), None),
+                // The solid times the white `alpha=` left.
+                (Some([1.0, 0.5, 1.0, 1.0]), None),
+            ]
+        );
+    }
+
     /// The minimap's XML load: `minimapArrowModel` goes to engine children 1-8,
     /// `minimapPlayerModel` to child 9 alone (`[Minimap+0x338]`); without the attributes the
     /// engine's default models stand. `Minimap.xml:97` sets both.
@@ -698,6 +750,33 @@ mod loader_tests {
         assert_eq!(s.eval::<i32>("return FrameXML_Debug(1.9)").unwrap(), 1);
     }
 
+    /// `lua_isnumber` gates the set (`0x50f843`), so a non-numeric string or a boolean only reads,
+    /// and the stored value is `_ftol2` (`0x50f857`): NaN and every number past the i32 range store
+    /// -2^31, which is off.
+    #[test]
+    fn framexml_debug_sets_only_from_a_number_through_12340s_ftol() {
+        let s = UiScript::new().unwrap();
+        let debug = |arg: &str| {
+            s.eval::<i64>(&format!("return FrameXML_Debug({arg})"))
+                .unwrap()
+        };
+        assert_eq!(debug("1"), 1);
+        assert_eq!(debug("true"), 1, "a boolean only reads");
+        assert_eq!(debug("'yes'"), 1, "so does a string that is no number");
+        assert_eq!(debug("'0x2'"), 2, "a numeric string is its number");
+        assert_eq!(debug("2 ^ 32 + 1"), -2_147_483_648);
+        assert!(
+            load(&s, &parse(r#"<Ui><Frame name="Off"/></Ui>"#), &no_files)
+                .traces
+                .is_empty()
+        );
+        assert_eq!(debug("3"), 3);
+        assert_eq!(debug("0 / 0"), -2_147_483_648);
+        assert_eq!(debug("2 ^ 31"), -2_147_483_648);
+        assert_eq!(debug("-2 ^ 31 - 1"), -2_147_483_648);
+        assert_eq!(debug("-3.9"), -3);
+    }
+
     /// The reference logs `Couldn't open %s` and carries on.
     #[test]
     fn missing_include_is_a_missing_file_not_an_error_and_continues() {
@@ -1093,6 +1172,145 @@ mod loader_tests {
         );
         assert_eq!(fired("OwnRangeBar"), 0, "its own node carries the range");
         assert_eq!(fired("FullBar"), 0, "both range attributes");
+    }
+
+    /// `min, max, value` of a StatusBar or Slider.
+    fn range_of(s: &UiScript, name: &str) -> (f32, f32, f32) {
+        s.eval(&format!(
+            "local min, max = {name}:GetMinMaxValues() return min, max, {name}:GetValue()"
+        ))
+        .unwrap()
+    }
+
+    /// A node with an empty or missing bound is skipped, its `defaultValue` with it, and the
+    /// template's range and value stay (`0x961f39`, `0x961f42`; a Slider `0x96c678`, `0x96c67b`).
+    #[test]
+    fn an_incomplete_range_keeps_the_templates() {
+        let s = UiScript::new().unwrap();
+        let doc = parse(
+            r#"<Ui>
+                <StatusBar name="BarTpl" virtual="true" minValue="0" maxValue="100" defaultValue="40"/>
+                <StatusBar name="EmptyBar" inherits="BarTpl" minValue="0" maxValue="" defaultValue="7"/>
+                <StatusBar name="HalfBar" inherits="BarTpl" maxValue="5"/>
+                <Slider name="SliderTpl" virtual="true" minValue="0" maxValue="100" defaultValue="40"/>
+                <Slider name="EmptySlider" inherits="SliderTpl" minValue="0" maxValue="" defaultValue="7"/>
+                <Slider name="HalfSlider" inherits="SliderTpl" maxValue="5"/>
+            </Ui>"#,
+        );
+        let report = load(&s, &doc, &no_files);
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        for name in ["EmptyBar", "HalfBar", "EmptySlider", "HalfSlider"] {
+            assert_eq!(range_of(&s, name), (0.0, 100.0, 40.0), "{name}");
+        }
+    }
+
+    /// A StatusBar range out of bounds warns and keeps the template's, and the node's
+    /// `defaultValue` still loads against it (`0x961fb9`, `0x961fdc` reach `0x96200a`).
+    #[test]
+    fn a_rejected_statusbar_range_still_loads_its_default_value() {
+        let s = UiScript::new().unwrap();
+        let doc = parse(
+            r#"<Ui>
+                <StatusBar name="BarTpl" virtual="true" minValue="0" maxValue="100"/>
+                <StatusBar name="WideBar" inherits="BarTpl" minValue="0" maxValue="2e12" defaultValue="150"/>
+                <StatusBar name="SpreadBar" inherits="BarTpl" minValue="-1e12" maxValue="1e12" defaultValue="30"/>
+            </Ui>"#,
+        );
+        let report = load(&s, &doc, &no_files);
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        assert_eq!(range_of(&s, "WideBar"), (0.0, 100.0, 100.0));
+        assert_eq!(range_of(&s, "SpreadBar"), (0.0, 100.0, 30.0));
+        assert_eq!(report.warnings.len(), 2, "{:?}", report.warnings);
+    }
+
+    /// A template's `defaultValue` is clamped to the template's range as that node loads, and the
+    /// held value again by each later range, templates in the order `inherits` names them.
+    #[test]
+    fn a_templates_default_value_is_clamped_by_each_range_in_turn() {
+        let s = UiScript::new().unwrap();
+        let doc = parse(
+            r#"<Ui>
+                <StatusBar name="BarTpl" virtual="true" minValue="0" maxValue="100" defaultValue="150"/>
+                <StatusBar name="WiderBar" inherits="BarTpl" minValue="0" maxValue="200"/>
+                <StatusBar name="NarrowBar" virtual="true" minValue="0" maxValue="10" defaultValue="50"/>
+                <StatusBar name="WideBar" virtual="true" minValue="0" maxValue="100"/>
+                <StatusBar name="ListBar" inherits="NarrowBar, WideBar"/>
+                <Slider name="SliderTpl" virtual="true" minValue="0" maxValue="100" defaultValue="150"/>
+                <Slider name="WiderSlider" inherits="SliderTpl" minValue="0" maxValue="200"/>
+            </Ui>"#,
+        );
+        let report = load(&s, &doc, &no_files);
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        assert_eq!(range_of(&s, "WiderBar"), (0.0, 200.0, 100.0));
+        assert_eq!(range_of(&s, "ListBar"), (0.0, 100.0, 10.0));
+        // Each Slider node snaps to its 0.001 step, so the held value is near 100, not exact.
+        let (_, max, value) = range_of(&s, "WiderSlider");
+        assert!(max == 200.0 && (value - 100.0).abs() < 1e-3, "{value}");
+        s.run(r#"CreateFrame("StatusBar", "MadeBar", nil, "NarrowBar,WideBar")"#)
+            .unwrap();
+        assert_eq!(range_of(&s, "MadeBar"), (0.0, 100.0, 10.0));
+    }
+
+    /// Present, non-empty numbers are read by `0x76fb80`: a leading number, or 0.
+    #[test]
+    fn a_range_that_is_not_a_number_reads_as_its_leading_number() {
+        let s = UiScript::new().unwrap();
+        let doc = parse(
+            r#"<Ui>
+                <StatusBar name="TextBar" minValue="abc" maxValue="10px" defaultValue="4;"/>
+                <StatusBar name="BarTpl" virtual="true" minValue="0" maxValue="100" defaultValue="40"/>
+                <StatusBar name="ZeroBar" inherits="BarTpl" minValue="a" maxValue=" 9"/>
+                <Slider name="TextSlider" minValue="abc" maxValue="10px" defaultValue="4;" valueStep="2x"/>
+                <Slider name="SliderTpl" virtual="true" minValue="0" maxValue="100" defaultValue="40"/>
+                <Slider name="ZeroSlider" inherits="SliderTpl" minValue="a" maxValue=" 9"/>
+            </Ui>"#,
+        );
+        let report = load(&s, &doc, &no_files);
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        for bar in ["TextBar", "TextSlider"] {
+            assert_eq!(range_of(&s, bar), (0.0, 10.0, 4.0), "{bar}");
+        }
+        for bar in ["ZeroBar", "ZeroSlider"] {
+            assert_eq!(range_of(&s, bar), (0.0, 0.0, 0.0), "{bar}");
+        }
+        assert_eq!(
+            s.eval::<f32>("return TextSlider:GetValueStep()").unwrap(),
+            2.0
+        );
+    }
+
+    /// A Slider's `valueStep` needs no range, and every node sets one: without its own it sets
+    /// 0.001 over the template's (`0x96c5ca`-`0x96c641`). A CreateFrame's own node does too
+    /// (`0x81bddd`).
+    #[test]
+    fn every_slider_node_sets_a_value_step() {
+        let s = UiScript::new().unwrap();
+        let doc = parse(
+            r#"<Ui>
+                <Slider name="StepTpl" virtual="true" valueStep="5"/>
+                <Slider name="OwnStep" valueStep="5"/>
+                <Slider name="LostStep" inherits="StepTpl"/>
+                <Slider name="RangeTpl" virtual="true" minValue="0" maxValue="10" defaultValue="3" valueStep="2"/>
+                <Slider name="SteppedTwice" inherits="RangeTpl"/>
+                <Slider name="TinyStep" valueStep="0"/>
+            </Ui>"#,
+        );
+        let report = load(&s, &doc, &no_files);
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        let step = |name: &str| {
+            s.eval::<f32>(&format!("return {name}:GetValueStep()"))
+                .unwrap()
+        };
+        assert_eq!(step("OwnStep"), 5.0);
+        assert_eq!(step("LostStep"), 0.001);
+        // `FLT_EPSILON` is within two of them of the ctor's 0, so nothing stores.
+        assert_eq!(step("TinyStep"), 0.0);
+        // 3 snaps to 4 on the template's step of 2, then stays on the instance's 0.001.
+        let (_, _, value) = range_of(&s, "SteppedTwice");
+        assert!((value - 4.0).abs() < 1e-5, "{value}");
+        s.run(r#"CreateFrame("Slider", "MadeSlider", nil, "StepTpl")"#)
+            .unwrap();
+        assert_eq!(step("MadeSlider"), 0.001);
     }
 
     /// An anchorless `<Texture>` gets `SetAllPoints` after its XML load, so its `<Size>` goes
@@ -1519,6 +1737,58 @@ mod loader_tests {
         s.tick(0.0);
         assert!(s.eval::<bool>("return typed == true").unwrap());
         assert!(s.errors().is_empty(), "{:?}", s.errors());
+    }
+
+    /// The loader's `historyLines` (`0x96749c`) is `atoi`, with anything not above 0 stored as 0
+    /// through the cap's store (`0x966fd0`), never through the Lua method, which raises its usage
+    /// for a count not above 0 (`0x9767bc`). Stock `MoneyInputFrame.xml` and `MailFrame.xml` write
+    /// `historyLines="0"`. `maxLines` (`0x96ad72`) is set only when `atoi` is above 0, else the
+    /// ctor's 8 stays.
+    #[test]
+    fn line_counts_not_above_zero_load_without_an_error() {
+        let s = UiScript::new().unwrap();
+        let doc = parse(
+            r#"<Ui>
+                <EditBox name="HistTemplate" historyLines="3" virtual="true"/>
+                <EditBox name="HistZero" historyLines="0"/>
+                <EditBox name="HistNegative" historyLines="-4"/>
+                <EditBox name="HistThree" historyLines="3"/>
+                <EditBox name="HistInheritZero" inherits="HistTemplate" historyLines="0"/>
+                <EditBox name="HistInheritThree" inherits="HistTemplate"/>
+                <ScrollingMessageFrame name="LinesZero" maxLines="0"/>
+                <ScrollingMessageFrame name="LinesNegative" maxLines="-2"/>
+                <ScrollingMessageFrame name="LinesFive" maxLines="5"/>
+            </Ui>"#,
+        );
+        let report = load(&s, &doc, &no_files);
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        let lines =
+            |name: &str, getter: &str| s.eval::<i64>(&format!("return {name}:{getter}()")).unwrap();
+        assert_eq!(lines("HistZero", "GetHistoryLines"), 0);
+        assert_eq!(lines("HistNegative", "GetHistoryLines"), 0);
+        assert_eq!(lines("HistThree", "GetHistoryLines"), 3);
+        assert_eq!(lines("HistInheritZero", "GetHistoryLines"), 0);
+        assert_eq!(lines("HistInheritThree", "GetHistoryLines"), 3);
+        assert_eq!(lines("LinesZero", "GetMaxLines"), 8);
+        assert_eq!(lines("LinesNegative", "GetMaxLines"), 8);
+        assert_eq!(lines("LinesFive", "GetMaxLines"), 5);
+
+        // The Lua methods still raise their usage for the same counts.
+        for (call, usage) in [
+            (
+                "HistThree:SetHistoryLines(0)",
+                "Usage: HistThree:SetHistoryLines(numLines)",
+            ),
+            (
+                "LinesFive:SetMaxLines(0)",
+                "Usage: LinesFive:SetMaxLines(maxLines)",
+            ),
+        ] {
+            let e = s.run(call).unwrap_err().to_string();
+            assert!(e.contains(usage), "{call}: {e}");
+        }
+        assert_eq!(lines("HistThree", "GetHistoryLines"), 3);
+        assert_eq!(lines("LinesFive", "GetMaxLines"), 5);
     }
 
     /// The EditBox ctor leaves autoFocus on (`flags = 1`), so the stock UI writes the attribute
@@ -2602,6 +2872,31 @@ mod loader_tests {
         assert_eq!(s.eval::<i64>("return Gone:GetNumRegions()").unwrap(), 0);
     }
 
+    /// The document is set before `hyperlinkFormat` is read (`0x96dbcf`, `0x96dbdd`), so its links
+    /// take the default format and the next text's take the attribute's.
+    #[test]
+    fn a_simplehtml_file_is_set_before_the_hyperlink_format() {
+        let s = UiScript::new().unwrap();
+        let doc = parse(
+            r#"<Ui>
+                <Font name="DocFont" font="Fonts\FRIZQT__.TTF"><FontHeight val="12"/></Font>
+                <SimpleHTML name="Doc" file="doc.html" hyperlinkFormat="|H%s|h[%s]|h">
+                    <Size><AbsDimension x="270" y="304"/></Size>
+                    <Anchors><Anchor point="TOPLEFT"/></Anchors>
+                    <FontString inherits="DocFont"/>
+                </SimpleHTML>
+            </Ui>"#,
+        );
+        const PAGE: &str = r#"<html><body><p><a href="u">x</a></p></body></html>"#;
+        let files = |_: &str| Some(PAGE.as_bytes().to_vec());
+        let report = load_in(&s, &doc, "Interface/GlueXML/Doc.xml", &files);
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        let text = "return (Doc:GetRegions()):GetText()";
+        assert_eq!(s.eval::<String>(text).unwrap(), "|Hu|hx|h");
+        s.run(&format!("Doc:SetText([==[{PAGE}]==])")).unwrap();
+        assert_eq!(s.eval::<String>(text).unwrap(), "|Hu|h[x]|h");
+    }
+
     /// The style attributes the 12340 loaders read into the same bits the Lua setters write: a
     /// FontString's `wordwrap`, `nonspacewrap` and `indented` (`0x4873e0`), a texture's
     /// `nonBlocking` (`0x485f40`), and a font's `indented` (`0x497070`), which a message frame's
@@ -3642,6 +3937,38 @@ mod script_args_tests {
                 and math.abs(cb - 0.75) < 1e-4 and math.abs(ca - 1.0) < 1e-4, "color")
             assert(pt == "LEFT" and rel == P.bg and rpt == "RIGHT"
                 and ox == 4 and oy == 0, "anchor")
+            "#,
+        )
+        .unwrap();
+    }
+
+    /// A scroll frame and a scrolling message frame take the wheel from `<OnMouseWheel>`, their own
+    /// or a template's (`0x49020e`), and not from their constructors.
+    #[test]
+    fn an_on_mouse_wheel_element_gives_the_scrolling_kinds_the_wheel() {
+        let s = UiScript::new().unwrap();
+        let doc = framexml::parse(
+            r#"<Ui>
+                <ScrollFrame name="WheelScrollTpl" virtual="true">
+                    <Scripts><OnMouseWheel></OnMouseWheel></Scripts>
+                </ScrollFrame>
+                <ScrollFrame name="BareScroll"/>
+                <ScrollFrame name="TplScroll" inherits="WheelScrollTpl"/>
+                <ScrollingMessageFrame name="BareMsg"/>
+                <ScrollingMessageFrame name="XmlMsg">
+                    <Scripts><OnMouseWheel>self.wheeled = true</OnMouseWheel></Scripts>
+                </ScrollingMessageFrame>
+            </Ui>"#,
+        )
+        .unwrap();
+        let report = load(&s, &doc, &no_files);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        s.run(
+            r#"
+            assert(not BareScroll:IsMouseWheelEnabled(), "BareScroll")
+            assert(not BareMsg:IsMouseWheelEnabled(), "BareMsg")
+            assert(TplScroll:IsMouseWheelEnabled() == 1, "TplScroll")
+            assert(XmlMsg:IsMouseWheelEnabled() == 1, "XmlMsg")
             "#,
         )
         .unwrap();

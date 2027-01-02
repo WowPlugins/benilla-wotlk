@@ -53,7 +53,7 @@ addon calls (#399).
   friend, invite, conversation or block row, and with every count at 0 no such row exists.
 - **The console screen.** benilla has no drop-down console: a console line comes in through
   `/console` and its output is a system line in chat. Of the console's own fourteen commands
-  (`0x766240`-`0x766265`) only `repeat` is built (`crates/benilla-app/src/console.rs`); the
+  (`0x766240`-`0x766265`) only `repeat` is built (`crates/benilla-app/src/host/console.rs`); the
   thirteen that set the screen's look, size, font and history act on a screen benilla does not
   draw and are not registered.
 - **Knowledge base.** The help frame downloads its articles over HTTP from a Blizzard web
@@ -193,7 +193,7 @@ addon calls (#399).
 ## DBC tables
 
 Of the 241 tables 12340 loads (`reference/3.3.5a-dbc.tsv`), the ones benilla does not read on
-purpose because nothing in 12340 makes them matter. Most are loaded at startup and never read
+purpose because reading them would change nothing. Most are loaded at startup and never read
 again, so leaving them out matches 12340. Unread tables that are open work are listed with their
 issues in `NOT_READ` (`crates/benilla-formats/tests/dbc_coverage.rs`), not here.
 
@@ -209,6 +209,8 @@ issues in `NOT_READ` (`crates/benilla-formats/tests/dbc_coverage.rs`), not here.
 | `SoundSamplePreferences` | 12340 loads it and never reads it |
 | `SoundWaterType` | 12340 loads it and never reads it |
 | `UISoundLookups` | 12340 loads it and never reads it |
+| `VideoHardware` | the graphics defaults by video card (`0x76ba30`). Its newest cards are from about 2006 and cannot run benilla, so every card that can takes the fallback row, 693, whose values the CVar table already holds (`crates/benilla-app/src/host/cvars/table.rs`). 12340 also keeps the last run's row in the Windows registry and asks "Hardware changed. Reload default settings?" when it differs (`0x76b620`); here it never would, so benilla keeps no such record and never asks |
+| `WorldChunkSounds` | the per-chunk zone sound override (`0x4cd870` builds it, `0x4c68e0` reads it on each location update) looks up a table that has no rows in 3.3.5a, so it never overrides anything |
 | `WorldSafeLocs` | read only by the admin `worldport` console command (`0x407210`), not planned (#1119); the graveyard branch of `GetMapLandmarkInfo` (`0x545a30`) never runs, since the landmark builder (`0x546310`) never sets its flag |
 
 ## The Mac build
@@ -216,7 +218,7 @@ issues in `NOT_READ` (`crates/benilla-formats/tests/dbc_coverage.rs`), not here.
 On macOS benilla answers as the Mac build of 12340: `IsMacClient()` is 1, the `platform="mac"` rows
 of a binding file register, and the Mac build's own 23 verbs and 12 CVars exist
 (`crates/benilla-ui/src/script/mac_client.rs`, `REGISTERED_MAC` in
-`crates/benilla-app/src/cvars/table.rs`). What those verbs drive is left out, and the UI layer
+`crates/benilla-app/src/host/cvars/table.rs`). What those verbs drive is left out, and the UI layer
 (`crates/benilla-app/assets/ui/FrameXMLFixes.xml`) hides `GameMenuButtonMacOptions` and restores
 `GameMenuFrame`'s height and `GameMenuButtonUIOptions`'s anchor so the game menu is the same on
 every platform. The addresses in this table are the Mac build's.
@@ -239,23 +241,62 @@ macOS's IOKit power manager table instead, as `sysinfo` reports none there.
 - **12340:** A `<Model>` widget draws its model in the UI pass at its pane's rect, with no cap on
   how many panes draw at once (`0x960240` queues `0x95fc30` for each).
 - **benilla:** at most 32 panes draw at once (`UI_MODEL_FRAMES` in
-  `crates/benilla-app/src/portrait/mod.rs`); a pane past the pool draws nothing. Each pane's model
+  `crates/benilla-app/src/ui_host/portrait/mod.rs`); a pane past the pool draws nothing. Each pane's model
   frame camera is spawned up front on a render layer of its own, so the pool is fixed.
+
+## Mouse look
+
+- **12340:** A look turns by the Windows pointer: each move message reads how far the pointer is from
+  the window's centre and puts it back (`0x86a627`-`0x86a661`), so the Windows pointer speed and
+  acceleration scale the turn. The `mouseSpeed` slider sets that pointer speed for the whole system
+  (`0x86a070`), and leaving the client restores the saved one (`0x869760`).
+- **benilla:** on Windows and Linux takes the mouse's raw counts, which the pointer speed and
+  acceleration do not touch, and `mouseSpeed` multiplies them inside the client. The turn is the
+  same at the default Windows pointer speed with acceleration off and `mouseSpeed` at 1. The window
+  library holds the pointer still during a look, so reading it needs a patched copy of the library
+  for Windows alone, and a system-wide setting is not the client's to change. On macOS the turn
+  follows the system pointer.
+
+## First-run view distance
+
+- **12340:** The first run sets `farclip` from the `VideoHardware` row and the processor's speed
+  (`0x76b404`): on row 693, 777 above 1.5 GHz and 450 below (`0x76ba67`-`0x76ba96`). It takes the
+  speed from the end of the processor's name (`0x86b600`), as in "3.60GHz". For a name without one
+  it asks Windows, with room for four processors in the answer (`0x86b710`), and if that fails it
+  takes the rate of its own timer (`0x86ae70`), which is far lower. So a new processor can count as
+  a slow one: the reference install's `Logs/gx.log` has `cpuIdx: 0` for a Ryzen 5 5600X, which
+  means 450.
+- **benilla:** starts every machine at 777, the value for a fast processor, and does not measure the
+  speed. Only the default differs: a `farclip` the player sets is saved and kept in both.
+
+## File names
+
+Benilla runs on several platforms, so a file name takes `/` and `\` alike wherever it is looked
+up. 12340 takes both only where the name reaches the archives or Windows:
+
+| Where the name goes | 12340 | benilla |
+|---|---|---|
+| The loose-file index (an open that allows the disk) | keys hold `\` from the folder walk, and the lookup keeps a `/` as it is (`0x430600` -> `0x425da0`, upper-casing a-z only, `0x88b68d`), so a `/` name misses the disk copy | takes `/` for `\` |
+| The archives, after a miss | fall through with the disk bits cleared (`0x424a8f` -> `0x460ea0`; `0x45fa9b` skips the disk); the name hash folds `/` to `\` (`0x42c28b`-`0x42c28f`), so the archives' copy answers | the same |
+| An absolute name (`\\…` or `X:…`) | skips the index; the install folder answers it with the whole name glued on, then with the part after the last `\`, then below `Data\` and the locale folder (`0x421d4d`-`0x421ee3`), then the archives (`0x4247c9`-`0x4247dc` -> `0x421cc0`, `0x421f10`). Only `\\` counts as a network name | `//`, `\/` and `/\` count as `\\` too, and the last part is the one after the last `\` or `/`. A name with one leading separator, such as `/home/…`, is no absolute name in either, and the index holds no key that starts with one, so the archives answer it |
+| A `..` part in an absolute name | glued on unchecked (`0x421cc0` -> `0x433650` -> `GetFileAttributesExA`), so Windows folds `<install>\C:\..\..\x` to a file outside the install | finds nothing on disk, so no name from an addon leaves the install folder; the archives answer it. Only a part that is `..` as written: Windows reads `.` and `..` before it trims trailing dots and spaces and keeps three dots or more as a name, so `.. `, `...` and ` ..` are plain names, as in 12340. A security deviation, the same on every platform |
 
 ## Performance gates
 
 Gates 12340 does not have, kept because they cost less than what they skip. None hides anything
-12340 would show on screen, and none stops a rig 12340's culls set animating.
+12340 would show on screen, but for the shadow in the last row, and none stops a rig 12340's culls
+set animating.
 
 | Where | 12340 | benilla |
 |---|---|---|
-| Static doodads (`crates/benilla-world/src/static_gx/cull.rs`) | tests each placement's sphere (`0x799980`) | bakes a 133 yd cell into one draw and tests the cell's box, so a kept cell draws the placements 12340 would have culled |
-| Terrain (`crates/benilla-world/src/scene_draw/terrain.rs`) | draws each chunk of the render-chunk list by itself (`0x799e80`-`0x799ee2`) | draws a cell of 4 by 4 chunks as one mesh when the list names any of them |
-| A kept model's batches (`crates/benilla-world/src/scene_draw/views.rs`) | draws them all (`0x821c7f`) | drops the ones whose own box is off screen |
-| A culled rig (`crates/benilla-app/src/creature_anim/lod.rs`) | unlinks the model at once (`0x823f10`) | stops posing it after half a second out of the list, so a camera swing costs no table moves |
+| Static doodads (`crates/benilla-scene/src/static_gx/cull.rs`) | tests each placement's sphere (`0x799980`) | bakes a 133 yd cell into one draw and tests the cell's box, so a kept cell draws the placements 12340 would have culled |
+| Terrain (`crates/benilla-scene/src/scene_draw/terrain.rs`) | draws each chunk of the render-chunk list by itself (`0x799e80`-`0x799ee2`) | draws a cell of 4 by 4 chunks as one mesh when the list names any of them |
+| A kept model's batches (`crates/benilla-scene/src/scene_draw/views.rs`) | draws them all (`0x821c7f`) | drops the ones whose own box is off screen |
+| A culled rig (`crates/benilla-app/src/units/creature_anim/lod.rs`) | unlinks the model at once (`0x823f10`) | stops posing it after half a second out of the list, so a camera swing costs no table moves |
 | A hidden batch, or one of a unit or GameObject the culls left out (`crates/benilla-world/src/model_render/park.rs`) | leaves it in place (`0x793205` moves the model alone) | puts its mesh down after 30 frames undrawn, which takes it out of every per-mesh pass, and takes it up on the frame it is drawn again |
-| A left-out doodad's batches (`crates/benilla-world/src/model_render/visibility.rs`) | not reached at all (`0x821a20` walks the linked models) | one walk in 32 tests each for range, fade and window, so the hidden ones put their meshes down |
+| A left-out doodad's batches (`crates/benilla-scene/src/model_visibility/mod.rs`) | not reached at all (`0x821a20` walks the linked models) | one walk in 32 tests each for range, fade and window, so the hidden ones put their meshes down |
 | A culled body's shade (`crates/benilla-world/src/entity_shade.rs`) | samples it in every world object update (`0x7a06a0` at `0x7a1e44`) | keeps the sample running and writes the parts on the frame a cull keeps the body |
+| A hidden body's room (`crates/benilla-world/src/interior.rs`) | links the body again on its every move, in view or not (`0x7804e9`, `0x7a1bde`) | tests one out of view only while a shadow map takes it, and then each half yard, so its shadow can change maps up to half a yard past a door, or a frame after it comes into a map's reach |
 
 ## Bugs in 12340
 
@@ -294,6 +335,15 @@ means and records the difference here.
   arg4, for `[%s]`, then the sender and target for a user notice), so the log reads `Joined Channel:
   |Hchannel:1|h[1. General - Stormwind City]|h`, the line the player saw.
 
+### Chat: two channel lists at once
+
+- **12340:** A `/chatlist` reply waits on its channel's record until every member's name is known
+  (`0x5029c0`). One flag says that a list waits: a reply sets it (`0x505f15`), and any list that
+  prints clears it (`0x502a27`), as does the next reply (`0x505e53`). The name answers print nothing
+  while it is clear (`0x503f01`). So with the lists of two channels waiting, the second to be ready is
+  never shown, and its members are added to that channel's next list.
+- **benilla:** prints each list once its own names are known.
+
 ### Honor line: a victim with no side
 
 - **12340:** The honor-gain line (`0x50b6d0`) names a ranked victim by the global string
@@ -312,6 +362,77 @@ means and records the difference here.
   name at `0x50abd6` without testing the record, and the lookup returns null for an id outside the
   table (`0x65c2ae`), so 12340 faults writing that log line.
 - **benilla:** writes an empty name. Every language a server sends in chat has its record.
+
+### Spells: a shapeshift form with no record
+
+- **12340:** The stance and form check (`0x72bac0`) asks whether the caster's form is a true
+  shapeshift (`0x721ca0`), which reads the form's `SpellShapeshiftForm.dbc` flags at `0x721cda` and
+  `0x721ce5` without testing the record, so a form with no record faults. The check's own test for
+  the missing record (`0x72bbad`) comes after that call.
+- **benilla:** reads a missing record as no flags. Every form a server sends has its record.
+
+### Vehicle: the ride loop after another passenger's anim
+
+- **12340:** A seat's looping ride anim listens on the vehicle bone it plays on (`0x748fb5`). When
+  another passenger's enter or exit anim on that bone ends, the end handler finds the listener still
+  there and plays again, but the anim it hands on is the one that ended (`0x757396`-`0x7573c7`), so the
+  vehicle repeats the enter or exit for as long as the first passenger stays.
+- **benilla:** plays the seated passenger's ride loop again.
+
+### Vehicle: a passenger that sits down
+
+- **12340:** A seated passenger's stand state plays on its torso. At the end of SitGroundDown (96) the
+  chooser asks which anim the torso holds (`0x71e233`, `0x8267e0`), is told 96, which the ended anim
+  still names, and picks 96 again. On a seat with an upper anim the end plays that pick
+  (`0x737d0c`-`0x737d16`), so the passenger sits down over and over.
+- **benilla:** goes on to SitGround (97), as a unit out of a seat does.
+
+### Vehicle: a passenger's loot kneel
+
+- **12340:** A base re-pick of a unit that already kneels to loot offers no anim, to leave the kneel
+  playing (`0x7242fb`, `0x7242fd`). For a seated passenger the re-pick turns no anim into anim 0
+  (`0x73ac7e`-`0x73ac92`), and the Stand it plays clears the torso, so any re-pick while it loots ends
+  its kneel.
+- **benilla:** the kneel plays on, as on a unit out of a seat.
+
+### Sound: a creature's body loop asked for again
+
+- **12340:** A creature with a looping body sound (`CreatureSoundData.dbc` column 23) is asked for it
+  whenever its display, mount, life or flags change (`0x7467f0`). While the loop already plays, the ask's
+  first playing test (`0x746845`) jumps to the stop its refusals share (`0x7468da`), so the ask ends the
+  loop; the second test, a few instructions later (`0x746863`), returns and leaves it (`0x7468f7`). Nothing
+  asks again until the next change, so a creature with such a sound that mounts can fall silent.
+- **benilla:** the loop plays on.
+
+### Animation: a flinch over a Knockdown
+
+- **12340:** A creature's flinch is blended in over the bone's running anim (`0x736714`), which plays on
+  under it. The play still reports that anim as cut (`0x832ab0` calls `0x8269c0` at `0x832d32`,
+  whichever of the bone's two slots it fills), and the report drops the lock the anim held
+  (`0x73bd3c`, `0x73bd4b`). On a model with no torso bone, where the flinch goes to the base
+  (`0x7366b0`-`0x7366dd`), a Knockdown still playing refuses nothing more, and the next anim cuts it.
+- **benilla:** the lock holds until the Knockdown ends or is cut.
+
+### Animation: a death during a tier transition
+
+- **12340:** While a takeoff, hover or landing transition plays, the base refuses every anim, a death
+  too (`0x7386c7`), and the death's one play is lost. On a dead unit the base then refuses any anim but
+  a dead one (`0x73864f`-`0x738661`), so the transition's own successor is refused as well and the unit
+  dies with no death anim.
+- **benilla:** plays the death at the transition's end.
+
+### Profanity filter: a second match on a line
+
+- **12340:** The masker leaves a word inside a colour run alone, so a link keeps its name, and ends
+  that pattern's walk there (`0x509b23`-`0x509b2d`). It searches for each later match from the end of
+  the one before (`0x509b7d`), which gives an offset from that point (`0x509b17`), but hands the
+  colour test that offset with the start of the line (`0x509b1e`). So it asks about an earlier place
+  than the match's own. A line that starts with a link and then has a word twice keeps the second
+  one unmasked, as the place asked about is inside the link. A line with enough text ahead of a
+  masked word and a link after it has the link's name masked, as the place is ahead of the link. The
+  chat add's own copy of the walk does the same (`0x50a7ee`).
+- **benilla:** asks about the match's own place, so every match outside a colour run is masked up to
+  the first one inside.
 
 ### Duel countdown: a zero count
 
@@ -361,6 +482,16 @@ means and records the difference here.
   while any loot window is open.
 - **benilla:** shows it on every tooltip built with a zero requester; a held token, whose requester
   is the player (`0x630789`), still shows none.
+
+### Item tooltip: the charges of an item seen before you own it
+
+- **12340:** A tooltip source that holds no item object passes the builder a cleared block, whose
+  charges start at -1 (`0x50f5ef`, `0x50f611`), and the charges line prints the block's number without
+  its sign (`0x62c2f6`, `0x62c333`). The loot window and a recipe's product put the template's number
+  there first (`0x62e61d`, `0x62ec12`). A quest's items (`0x62e72f`), a loot roll (`0x630141`), an
+  inspected unit's gear (`0x62e41f`), a dungeon reward (`0x630b35`, `0x630c22`) and a recipe's reagent
+  (`0x62ed01`) do not, so an item with 5 charges reads "1 Charge" there and "5 Charges" in the bag.
+- **benilla:** prints the template's number for all of them.
 
 ### GameObject tooltip: a drop item's late name
 
@@ -486,6 +617,16 @@ means and records the difference here.
   its `Show()`, so no bar shows either way. The pause and stop arms fire the same way.
 - **benilla:** drops the edge, firing nothing.
 
+### Auto-repeat: a refused cast that is the running repeat ends twice
+
+- **12340:** A local refusal (`0x808200`) of the running repeat's own cast cancels the repeat first
+  (`0x8083c6` -> `0x807560`), which cancels every pending cast of that spell (`0x8075e2` ->
+  `0x806440` -> `0x80646e`), the refused one among them: it ends, finishes and is released
+  (`0x806358`, `0x806366` -> `0x8055a2`). The refusal then goes on with the released record
+  (`0x808b4a`) and ends and finishes it again (`0x808b75`, `0x808b7f`), so one cast can signal
+  `UNIT_SPELLCAST_FAILED_QUIET` and then `UNIT_SPELLCAST_FAILED`, and chain its next spell twice.
+- **benilla:** leaves the refused cast out of the repeat's cancel, so it ends and finishes once.
+
 ### Targeting cursor: a stop whose caster is gone
 
 - **12340:** The targeting stop (`0x809a60`) cancels the cursor's cast (`0x806200`), which looks
@@ -531,7 +672,8 @@ means and records the difference here.
   up or down snaps to that old height first, or lands on the spot.
 - **benilla:** starts the drop from the unit's drawn Z when the path arrives (a created unit's
   from its path's first point), and sets the unit falling until it lands, as the fall start means
-  to.
+  to. The death clips still read the word 12340 has there, without FALLING: a corpse on such a
+  path plays its impact at the end of its first clip, in the air, and no fall loop.
 
 ### Stopping transport: a turn back to the stop from the far leg
 
@@ -635,6 +777,69 @@ means and records the difference here.
   `test BYTE PTR [esi+0x8],0x80`, a read of address `0x8` through null.
 - **benilla:** drops the candidate when its liquid type has no record.
 
+### Advanced sounds: the random offset leaves the slopes out
+
+- **12340:** A sound whose `SoundEntriesAdvanced` row keeps hours moves them by a random offset
+  drawn once (`0x4cb69e`). The window test adds it (`0x4c9cf0`), but the slopes read the row's
+  hours without it (`0x4caa91`, `0x4caae3`). Moved early, the sound starts before its hour at the
+  clamp's silence and is cut off at the window's end part way down; moved late, it starts part way
+  up.
+- **benilla:** moves the slopes with the window (`volume_at`).
+
+### Spell effects: an advanced loop does not follow its unit
+
+- **12340:** A spell effect attaches its kit's sound to its unit right after the play (`0x6f7fb6`),
+  and the attach returns when the sound has no open channel (`0x4c5c91`). A loop with a
+  `SoundEntriesAdvanced` row opens only at the next sound update, so it is never attached: it stays
+  where it began while its unit walks away, where a plain loop goes along.
+- **benilla:** moves the loop with its unit, a plain one's way.
+
+### Spell effects: a repeating sound with no model never plays
+
+- **12340:** An effect whose kit makes no model ends once its sound is not playing (`0x6fa367`,
+  `0x6fa37c`). A sound whose `SoundEntriesAdvanced` row repeats on an interval opens only at a later
+  sound update, so the effect ends first and takes the sound off the list unheard.
+- **benilla:** keeps the sound until the unit's effects or the kit's are cleared, as a loop's is.
+
+### Spell effects: a kit whose weapon effect sounds plays its sound twice
+
+- **12340:** The effect that plays its kit's sound marks the kit's flags as sounded (`0x74485a`), and
+  the later ones look at the mark (`0x6f986d`). The step that makes the weapon effects gets the flags
+  by value (`0x745942` -> `0x73a6c0`), so its mark is lost: an effect made after it, or the unit's own
+  play when there is none (`0x73b4c2`), sounds the kit again.
+- **benilla:** sounds it once, from the weapon effect.
+
+### Advanced sounds: a sound that leaves the list jumps to full volume
+
+- **12340:** A channel's volume takes its hour's part from its listed sound (`0x4cb26f`) and 1.0 once
+  the sound is off the list (`0x4cb277`). A sound taken off it while its channel rings or fades out
+  part way up an hour slope jumps to full volume first.
+- **benilla:** keeps the last volume to the channel's end.
+
+### Object effects: a gone GameObject's loops sound on
+
+- **12340:** A unit out of range or destroyed leaves its effect states at once (`0x735088`). A
+  GameObject's disable (`0x7130a0`) leaves none, so its engine's loop sounds on where it stood until
+  the object itself is freed (`0x745ffb`). The one loop its model's keys start has the same fault on
+  a capture point and a destructible building: their disables (`0x70ca30`, `0x70b6e0`) do not stop it,
+  as the animated types' does (`0x70c362`).
+- **benilla:** ends them all with the object, as a unit's.
+
+### Object effects: a gone unit's looping one-shot sounds on
+
+- **12340:** The disable of a unit ends the sounds of its loop effects alone (`0x735088` ->
+  `0x6f61d0`). A one-shot effect whose kit loops by its advanced row, as the wound kit 13813, sounds
+  on where the unit stood until the unit itself is freed (`0x745ffb`).
+- **benilla:** fades it out over the row's 3 s from the disable on.
+
+### Sounds: a faded copy's end lets a kit double
+
+- **12340:** A kit of flag `0x20` is refused while its number stands in a list (`0x4c6c63`). A stop
+  takes the number out before the fade (`0x4c63de`), so the kit can play again at once, and the new
+  copy puts it back. The end of the faded copy then takes it out again (`0x4c6325`), and a third copy
+  sounds over the second.
+- **benilla:** refuses the third while the second sounds.
+
 ### Terrain shadow query: a reduced bitmap's row stride
 
 - **12340:** The shadow query (`0x7a06a0`) shifts the 0x3f-masked texel row and column right by the
@@ -648,6 +853,16 @@ means and records the difference here.
 - **benilla:** indexes dense rows of `64 >> shift` bits, as `0x7b7930` packs them, and clamps a
   shift past 6 to one bit a row, so texel `(3, 1)` at shift 4 reads bit 13.
 
+### A replaced cast's precast effects
+
+- **12340:** The cast-state clear (`0x7fec00`) takes the cast whose precast kit leaves the unit's
+  effect list (`0x7fec2f`). The start handler hands it the held cast over a hidden state
+  (`0x805392`), but the new cast over a started one (`0x80545a`, `0x80545c`), so the new spell's kit
+  is looked for, before it has played, and the held one's models and anims stay on. The held cast's
+  own end does not take them either: its cast count and spell no longer match the state (`0x7fed8c`,
+  `0x7fed96`).
+- **benilla:** takes the held cast's precast kit off in both cases.
+
 ### `PickupPetAction` without control: a spell slot emptied with nothing picked up
 
 - **12340:** The verb (`0x5d65c0`) clears the cursor (`0x5d6692`) and, holding nothing, hands the
@@ -658,6 +873,52 @@ means and records the difference here.
   on the cursor.
 - **benilla:** leaves the slot when the setter refuses: nothing is picked up and nothing is
   written. The clear and a held action's drop run as in 12340.
+
+### World pick: a world frame collapsed or turned round
+
+- **12340:** The pick's ray (`0x4f6450`) maps the point into the world frame's rect by dividing by
+  its width and its height, untested (`0x4f646e`, `0x4f6485`), and refuses a result under 0 or over
+  1 (`0x4f6490`, `0x4f649d`, `0x4f64ac`, `0x4f64b9`). With no width or no height, a point on the
+  collapsed edge gives 0/0, which fails none of the four, so the ray is built from a value that is
+  no number. With the right side left of the left one, or the top under the bottom, both
+  differences are negative, so a point between the sides passes and picks through a mirrored view.
+  Neither rect draws a world (`0x4f8f0d`, `0x4f8f1e`).
+- **benilla:** casts no ray through a rect that draws no world.
+
+### World ray: a doodad that was never drawn
+
+- **12340:** The ray's test of a list of models (`0x81d040`) skips one whose last posed frame is
+  still unset (`0x81d043`-`0x81d046`). So a doodad stops neither the camera, the pick nor the rain
+  until the camera has looked at it once, and stops them from then on, on screen or not.
+- **benilla:** a doodad stops a ray as soon as it is loaded.
+
+### Water in a building: a slanted ray over its tiles
+
+- **12340:** The ray's walk over a group's liquid tiles (`0x7c9230`, `0x7c9370`) lists, for each
+  column, the tile in the row the ray enters it by. Where the row changed inside the column before,
+  that column's tile in the new row is due too, but the walk lists the new column's in the old row
+  (`0x7c92e8`, `0x7c9428`); only the last column is put right, after the loop (`0x7c933a`,
+  `0x7c947b`). A slanted ray that meets the water in a tile left out passes through it.
+- **benilla:** tests every tile the ray passes over.
+
+### Chat bubble: a speaker behind the camera
+
+- **12340:** The bubble's render (`0x56c340`) zeroes its point (`0x56c383`-`0x56c389`), has the
+  speaker's place projected (`0x56c3be`) and seats the bubble unless the word of side flags is zero
+  (`0x56c3c3`). It never sets that word, and the projection returns without writing it for a place
+  behind the camera (`0x4f6db8`). What the stack held then decides: zero leaves the bubble where it
+  was, anything else seats it on the world frame's bottom left corner (`0x56c4bb`).
+- **benilla:** leaves the bubble where it was.
+
+### World text: a world frame with no height
+
+- **12340:** The world's lens takes its aspect as the world frame's width over its height, untested
+  (`0x607d12`), so no height makes it infinite, and the projection built from it scales every place
+  to the middle across (`0x6bf44f`-`0x6bf45c`). The world's floating numbers ask only whether the
+  frame has a rect (`0x7e71c8`, `0x7e71cf`) and whether the place is off its left or right side
+  (`0x7e7208`, `0x7e7210`), so with no world drawn (`0x4f8f1e`) each still shows, all of them in one
+  column down the rect's middle.
+- **benilla:** drops a number whose rect draws no world, as one off its sides.
 
 ### Scene cull: a moved building past the last bucket
 
@@ -679,11 +940,112 @@ means and records the difference here.
   has it.
 - **benilla:** drops the status, so the unit takes its seat, and later leaves it, from where it is.
 
-### A flushed status naming a transport not held: a place on the old one read as the world's
+### A relayed status naming a transport not held: a place on the old one read as the world's
 
-- **12340:** A status, any but a teleport, that names a transport with no object takes its unit off
-  the one it has (`0x6ea378`), fails there (`0x6ea415`) and is not written (`0x6ea9d0`). Nothing
-  turns the unit's place back into the world, so until its next status it stands at its old
-  transport's local place as if that were a world one, near the map's origin.
-- **benilla:** stands it where the old transport carried it, for a status run by the flush ahead of
-  a monster move.
+- **12340:** A relayed status that names a transport with no object takes its unit off the one it
+  has (`0x6ea378`) and fails there (`0x6ea415`). One the queue or a flush runs is then not written
+  (`0x6ea9d0`), and nothing turns the unit's place back into the world: until its next status it
+  stands at its old transport's local place as if that were a world one, near the map's origin. One
+  due as it arrives has written its flags, place and facing before the change (`0x6eb8fa`,
+  `0x6eb90b`, `0x6eb939`), so it stands at the new transport's local place read as the world's. A
+  queued start or stop of a move, strafe, turn or ascent has changed the unit's flags before the
+  refusal (`0x6efa73`), so it moves off from there.
+- **benilla:** stands it where the old transport carried it, and writes no place or facing of the
+  new one's; a refused start or stop does not move it. A unit whose first move is such a status, with
+  no transport to leave, stands at the packet's own world place.
+
+### A unit that changes transport on its path: the path's end and its final facing
+
+- **12340:** A unit that boards, changes or leaves a transport with a path under way takes the path
+  into the new frame (`0x98b96b` -> `0x98b770`). That carries the path's points, but not the end
+  point kept beside them (`+0x1f8`), where the unit is put when the path runs out (`0x6eb10d`). It
+  also puts the field of the final facing (`+0x10`) through the matrix as a point and then adds the
+  turn to its first number as if it were an angle (`0x98b78d`, `0x98b7a4`), whatever the field
+  holds: an angle, a point to look at or an object's guid. So the unit walks the right way and then
+  jumps to the end's numbers read in the wrong frame, on a ship's deck far from the deck, and faces
+  a wrong way.
+- **benilla:** carries the end point with the path, turns an angle by the turn, carries a point
+  through the matrix and leaves a guid alone.
+
+### Scene cull: the invisible stalker in a building
+
+- **12340:** The object prepare resets each model's draw byte every frame (`0x792ecc`), but the
+  invisible stalker with no model hung on it leaves for the left-out list before that
+  (`0x792e7d`). In a building the room walk still reads the byte (`0x7932c4`), finds the 2 it was
+  made with (`0x7a0bfc`), draws the stalker once and sets the byte to 0 (`0x793362`). It then stays 0:
+  the walk passes the stalker over, and the query that asks whether an object was drawn this frame
+  (`0x77f0b0`), which the tab target, the nameplates and the chat bubbles ask, says yes for as long
+  as it lives.
+- **benilla:** neither draws it nor counts it as drawn, indoors as outdoors.
+
+### Camera: a flying mount's height marker
+
+- **12340:** Over a rider on a mount that may fly, the camera is raised by the height of the mount
+  model's `$CFM` event (`0x600b42`, added at `0x604796`). The camera's update sets that height to
+  zero every time (`0x600a29`) and reads it again only while the bit that says it was read is clear
+  (`0x600b1f`), which it is after the camera's target is set anew (`0x606948`). So it holds for one
+  update each time. The camera's height eases towards it for that long, and rises by about 0.01 yd
+  for two frames, about twice a second while the unit moves.
+- **benilla:** leaves the raise out, so the camera stays at the height it has in 12340 between those
+  frames.
+
+### Aura-state waiver: a creator chain that loops
+
+- **12340:** The caster's aura-state waiver (`0x72aaf0`) walks `UNIT_FIELD_CREATEDBY` while the
+  creator resolves to a known unit (`0x72ab10`-`0x72ab46`), with no check for a unit it already
+  walked: a unit created by itself, or two units naming each other, loops for ever.
+- **benilla:** ends the walk at the last unit before the first repeat and asks that unit's auras.
+
+### Held weapons: a weapon field that changes on a model that hides weapons
+
+- **12340:** A model whose `CreatureModelData.Flags` has `0x10` (a wolf, a bear, a gorilla) shows no
+  weapon in its unit's hands: the two routines that hang one test the flag first (`0x72dbd2`,
+  `0x72b802`). The handler for a creature's `UNIT_VIRTUAL_ITEM_SLOT_ID` changing (`0x725010`) hangs
+  the new weapon itself (`0x725177`) with no such test. So a creature given another weapon while it
+  stands in such a model shows it in its paw, until it sheathes or its model changes.
+- **benilla:** keeps the weapon off there too.
+
+### Quest markers: a unit back at its own size
+
+- **12340:** The mark over a unit is scaled against the unit's scale, so that it keeps one size, and
+  again at each step of a scale change (`0x724e06`, `0x724e4b`). The routine (`0x7444e0`) writes
+  nothing when the scale it works out is 1 (`0x744580`), which is meant for a mark just hung. So for a
+  unit that grew or shrank and comes back to scale 1, the mark keeps the step before the last.
+- **benilla:** writes that last step too.
+
+### Slider: a value set again
+
+- **12340:** `Slider:SetValue` stores a value and runs `OnValueChanged` only where it moves from the
+  held one by two `FLT_EPSILON` (`0x96c13c`–`0x96c151`). It rounds the value onto the slider's step
+  first (`0x96bc10`) and compares that result as it is, before it is stored as a 32-bit float. On the
+  step of 0.001 that nearly every slider has, the two differ by more than that at many values: 48
+  rounds to 48.0000023 and is held as 48.0000038. So the same `SetValue(48)` runs `OnValueChanged`
+  every time, and a handler that sets its own slider to a fixed value never ends.
+- **benilla:** compares the value as it is stored, so a value set again runs nothing.
+- **The Mac build:** does as benilla does: its copy of the setter (`0x81e140`, i386) works in SSE
+  single precision, so the value it compares (`0x81e205`–`0x81e220`) is the one it stores.
+
+### Light in a liquid: a `LightID` with no `LightParams` row
+
+- **12340:** An eye in a liquid whose `LiquidType` row has a `LightID` takes its colours from that
+  `LightParams` row. An id outside the table's range clears the record pointer (`0x7f330c`) and an
+  in-range slot with no row loads null (`0x7f3307`). The colour fill (`0x7ecd80`) then reads the
+  record's id through null (`0x7ebf50`). Every `LightID` in the shipped `LiquidType.dbc` has its row.
+- **benilla:** lights the eye as for a liquid without a `LightID`, from the zone's underwater slot.
+
+### Automatic walk: a turn that takes over from it
+
+- **12340:** A Click to Move walk or a follow holds the forward bit `0x200000`, which only the walk's
+  own stop lets go of (`0x71aee0`). Arming another mode clears the old one without that stop
+  (`0x727422`-`0x727466`), and the modes that only turn, a tracking cast's (`0x806a55`) and the turn to
+  an enemy in melee (`0x72b660`), have no walk to stop at their end (`0x72738b`). So a cast that
+  tracks its target, started during a walk or a follow, leaves the character running on past it.
+- **benilla:** lets go of forward as the turn takes over, so the character stops.
+
+### Edit box: a negative letter cap
+
+- **12340:** `SetMaxLetters` stores a negative number as it is (`0x976640`), and only 0 means no cap
+  (`0x965b1a`). The trim compares the letter count with the cap signed (`0x965b4e`), so even an empty
+  text is too long, and deletes from the end until it is not (`0x965ba3`-`0x965c0b`). An empty text
+  still has 0 letters, so the loop never ends and the client hangs.
+- **benilla:** keeps the number for `GetMaxLetters` and trims nothing, as with no cap.

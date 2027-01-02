@@ -191,33 +191,20 @@ pub(super) fn update(lua: &Lua, h: crate::widget::FrameHandle) {
     }
 }
 
-/// The minimap draw's compass turn (`0x581e80`): each shown minimap turns a visible
+/// The draw's compass turn of a shown minimap (`0x581e80`): it turns a visible
 /// `MinimapCompassTexture` by minus its facing while the map rotates, else back to 0 (`0x57d5b0`),
 /// its corners written when the angle moves.
-pub(super) fn paint(lua: &Lua) {
-    // With no disc mask the draw returns before either turn (`0x581e89`): the corners stay put.
-    if !super::live::read_live(|l| l.minimap_has_mask()).unwrap_or(true) {
-        return;
-    }
-    let angles: Vec<f32> = {
+pub(super) fn paint(lua: &Lua, h: crate::widget::FrameHandle) {
+    let radians = {
         let model = lua
             .app_data_ref::<crate::script::ModelCell>()
             .expect("model app_data");
-        let rotates = rotates(&model);
-        model
-            .arena
-            .minimap_kinds()
-            .iter()
-            .filter(|&&h| model.arena.glance(h).is_some_and(|g| g.visible))
-            .filter_map(|&h| match model.arena.frame(h).map(|f| &f.kind_state) {
-                Some(KindState::Minimap(m)) => Some(if rotates { -m.facing } else { 0.0 }),
-                _ => None,
-            })
-            .collect()
+        match model.arena.frame(h).map(|f| &f.kind_state) {
+            Some(KindState::Minimap(m)) if rotates(&model) => -m.facing,
+            Some(KindState::Minimap(_)) => 0.0,
+            _ => return,
+        }
     };
-    if angles.is_empty() {
-        return;
-    }
     let Ok(mlua::Value::Table(t)) = lua.globals().get::<mlua::Value>("MinimapCompassTexture")
     else {
         return;
@@ -225,21 +212,30 @@ pub(super) fn paint(lua: &Lua) {
     let Ok(rh) = super::region::region_handle_of(lua, &t) else {
         return;
     };
-    let mut model = crate::script::model_mut_of(lua);
-    let visible = !model.region_data.get(&rh).is_some_and(|d| d.hidden)
-        && model
-            .arena
-            .region(rh)
-            .and_then(|r| model.arena.frame(r.owner))
-            .is_some_and(|f| f.effective_visible);
+    let visible = {
+        let model = lua
+            .app_data_ref::<crate::script::ModelCell>()
+            .expect("model app_data");
+        !model.region_data.get(&rh).is_some_and(|d| d.hidden)
+            && model
+                .arena
+                .region(rh)
+                .and_then(|r| model.arena.frame(r.owner))
+                .is_some_and(|f| f.effective_visible)
+    };
     if !visible {
         return;
     }
-    for radians in angles {
-        let coords = Some(super::region::rotation_corners(radians, 0.5, 0.5));
-        if model.region_data.get(&rh).map(|d| d.tex_coords) != Some(coords) {
-            model.region_data.entry(rh).or_default().tex_coords = coords;
-        }
+    // With no disc mask the draw returns before either turn (`0x581e89`): the corners stay put.
+    // Checked after compass visibility: with `rotateMinimap` off (default), `MinimapCompassTexture`
+    // is hidden, so steady-state frames skip the live world view lookup altogether.
+    if !super::live::read_live(|l| l.minimap_has_mask()).unwrap_or(true) {
+        return;
+    }
+    let mut model = crate::script::model_mut_of(lua);
+    let coords = Some(super::region::rotation_corners(radians, 0.5, 0.5));
+    if model.region_data.get(&rh).map(|d| d.tex_coords) != Some(coords) {
+        model.region_data.entry(rh).or_default().tex_coords = coords;
     }
 }
 

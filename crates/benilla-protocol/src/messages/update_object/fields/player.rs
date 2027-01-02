@@ -53,16 +53,18 @@ impl ObjectFields {
     pub fn item_has_text(&self) -> bool {
         self.item_flags().is_some_and(|f| f & 0x200 != 0)
     }
-    /// `ITEM_FIELD_ENCHANTMENT + 3*slot`: the enchant id in one of 12 slots (0 permanent, 1
-    /// temporary, 2-4 sockets, 5 socket bonus, 6 prismatic, 7-11 random properties), each an id,
-    /// duration and charges. Signed: the tooltip looks up `abs(id)` and paints a negative one red.
+    /// `ITEM_FIELD_ENCHANTMENT + 3*slot` (`0x518b30`): the enchant id in one of 12 slots (0
+    /// permanent, 1 temporary, 2-4 sockets, 5 socket bonus, 6 prismatic, 7-11 random properties),
+    /// each an id, duration and charges. Signed: the tooltip looks up `abs(id)` and paints a
+    /// negative one red.
     pub fn item_enchant(&self, slot: u8) -> Option<i32> {
         self.get_u32(item_enchant_index(slot)?)
             .map(|id| id as i32)
             .filter(|&id| id != 0)
     }
-    /// `ITEM_FIELD_ENCHANTMENT + 3*slot + 2`: charges left, shown as `" (N Charges)"` if nonzero.
-    /// The tooltip skips the duration; a countdown comes from `SMSG_ITEM_ENCHANT_TIME_UPDATE`.
+    /// `ITEM_FIELD_ENCHANTMENT + 3*slot + 2` (`0x5e82c0`): charges left, shown as `" (N Charges)"`
+    /// if nonzero. The tooltip skips the duration; a countdown comes from
+    /// `SMSG_ITEM_ENCHANT_TIME_UPDATE`.
     pub fn item_enchant_charges(&self, slot: u8) -> u32 {
         item_enchant_index(slot)
             .and_then(|i| self.get_u32(i + 2))
@@ -171,11 +173,12 @@ impl ObjectFields {
     pub fn player_farsight(&self) -> Option<u64> {
         self.get_guid(FIELD_PLAYER_FARSIGHT).filter(|&g| g != 0)
     }
-    /// `PLAYER_XP` (private): experience within the current level, `UnitXP("player")`.
+    /// `PLAYER_XP` (private): experience within the current level, `UnitXP("player")` (`0x60a5d0`).
     pub fn player_xp(&self) -> Option<u32> {
         self.get_u32(FIELD_PLAYER_XP)
     }
-    /// `PLAYER_NEXT_LEVEL_XP` (private): experience to the next level, `UnitXPMax("player")`.
+    /// `PLAYER_NEXT_LEVEL_XP` (private): experience to the next level, `UnitXPMax("player")`
+    /// (`0x60a600`).
     pub fn player_next_level_xp(&self) -> Option<u32> {
         self.get_u32(FIELD_PLAYER_NEXT_LEVEL_XP)
     }
@@ -194,7 +197,7 @@ impl ObjectFields {
         self.get_u32(FIELD_PLAYER_CHARACTER_POINTS2)
     }
     /// `PLAYER_TRACK_CREATURES` (private): bit `1 << (creatureType - 1)` per creature tracking
-    /// aura, the mask the minimap's red dots test.
+    /// aura, the mask the minimap's red dots test (`0x6d7b70`).
     pub fn player_track_creatures(&self) -> u32 {
         self.get_u32(FIELD_PLAYER_TRACK_CREATURES).unwrap_or(0)
     }
@@ -207,6 +210,11 @@ impl ObjectFields {
     /// every creep-flagged unit then gets a minimap dot (the `+0x1028` read).
     pub fn player_track_stealthed(&self) -> bool {
         self.get_u32(FIELD_PLAYER_FIELD_BYTES).unwrap_or(0) & 0x2 != 0
+    }
+    /// `PLAYER_FIELD_BYTES` byte 0 (private): the cast attempt reads bit `0x4`, a spell in progress
+    /// (`0x7399b4`), and bit `0x1`, which fails a tame (`0x71c8f0`, `0x73a4e8`).
+    pub fn player_field_flags(&self) -> u8 {
+        self.get_u32(FIELD_PLAYER_FIELD_BYTES).unwrap_or(0) as u8
     }
     /// Each `PLAYER_QUEST_LOG` slot's quest id, 0 for an empty slot or a unit with no player
     /// block, which `IsUnitOnQuest` (`0x5e4070`) scans.
@@ -368,6 +376,16 @@ impl ObjectFields {
             .flatten()
             .unwrap_or(0.0)
     }
+    /// `PLAYER_NO_REAGENT_COST_1..3` (private): the three class-family words the no-reagent-cost
+    /// waiver reads at `+0x1224` (`0x800da9`); an absent word is 0.
+    pub fn player_no_reagent_cost(&self) -> [u32; 3] {
+        [
+            FIELD_PLAYER_NO_REAGENT_COST_1,
+            FIELD_PLAYER_NO_REAGENT_COST_2,
+            FIELD_PLAYER_NO_REAGENT_COST_3,
+        ]
+        .map(|f| self.get_u32(f).unwrap_or(0))
+    }
     /// `PLAYER_FIELD_GLYPH_SLOTS_1 + socket` (private): the socket's `GlyphSlot.dbc` id, 0
     /// when absent.
     pub fn player_glyph_slot(&self, socket: u8) -> u32 {
@@ -457,13 +475,14 @@ impl ObjectFields {
     pub fn player_mod_damage_done_neg(&self, school: u8) -> Option<i32> {
         (school < 7).then(|| self.get_i32(FIELD_PLAYER_MOD_DAMAGE_DONE_NEG + u16::from(school)))?
     }
-    /// `PLAYER_FIELD_MOD_DAMAGE_DONE_PCT + school`: the damage multiplier, a true float that the
-    /// server starts at 1.0 (`Player.cpp:3336`); a caller reads `None` as 1.0.
+    /// `PLAYER_FIELD_MOD_DAMAGE_DONE_PCT + school` (`0x578290`): the damage multiplier, a true
+    /// float that the server starts at 1.0 (`Player.cpp:3336`); a caller reads `None` as 1.0.
     pub fn player_mod_damage_done_pct(&self, school: u8) -> Option<f32> {
         (school < 7).then(|| self.get_f32(FIELD_PLAYER_MOD_DAMAGE_DONE_PCT + u16::from(school)))?
     }
-    /// `PLAYER_SKILL_INFO_<slot+1>_*`: one skill slot; vmangos writes the id and value together
-    /// (`SetSkill`), so an absent value or bonus reads 0.
+    /// `PLAYER_SKILL_INFO_<slot+1>_*`: one skill slot, its id (`0x5946c0`), value and temporary
+    /// bonus (`0x5cd920`) among it; vmangos writes the id and value together (`SetSkill`), so an
+    /// absent value or bonus reads 0.
     pub fn player_skill(&self, slot: u8) -> Option<PlayerSkillSlot> {
         if slot >= PLAYER_SKILL_SLOTS {
             return None;
@@ -525,6 +544,11 @@ impl ObjectFields {
     /// (`SetDrunkValue`); the reference clamps it to 100 and scales by 0.01.
     pub fn player_drunk_byte(&self) -> Option<u8> {
         self.get_u32(FIELD_PLAYER_BYTES_3).map(|v| (v >> 8) as u8)
+    }
+    /// `PLAYER_BYTES_3` byte 2: the city-protector medal index, 0 for none, which 12340 names
+    /// `PVP_MEDAL<n>` under a chosen title (`0x72a3ea`).
+    pub fn player_pvp_medal(&self) -> Option<u8> {
+        self.get_u32(FIELD_PLAYER_BYTES_3).map(|v| (v >> 16) as u8)
     }
     /// `PLAYER_FAKE_INEBRIATION`, the signed fake drunk level the drunk test and fraction read
     /// beside the drunk byte (`0x4ffd88`, `0x4f7290`).
@@ -752,6 +776,11 @@ impl ObjectFields {
     /// `OBJECT_FIELD_TYPE`'s unit bit `0x8`, a player included: the object-pointer type mask 8.
     pub fn is_unit(&self) -> bool {
         self.get_u32(FIELD_OBJECT_TYPE).unwrap_or(0) & 0x8 != 0
+    }
+
+    /// `OBJECT_FIELD_TYPE`'s corpse bit `0x80`, the target bind's corpse arm (`0x80c1e5`).
+    pub fn is_corpse(&self) -> bool {
+        self.get_u32(FIELD_OBJECT_TYPE).unwrap_or(0) & 0x80 != 0
     }
 
     /// The object's class from `OBJECT_FIELD_TYPE`, for updates with no `TypeId`; the player bit

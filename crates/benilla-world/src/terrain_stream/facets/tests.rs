@@ -15,7 +15,7 @@ use benilla_movement::math::{Bounds, Facet, Vec3};
 use benilla_movement::terrain::{Chunk, MAP_ORIGIN};
 use benilla_movement::wmo::{self, PlacedWmo};
 
-use super::{answer_hash, FacetMap, FacetModels, FacetObject};
+use super::{answer_hash, FacetMap, FacetModels, FacetObject, WalkLevels};
 use benilla_assets::WmoModel;
 
 /// A tile's side in yards.
@@ -70,6 +70,7 @@ impl AppModels<'_> {
                 &bytes,
                 root.group_infos(),
                 root.material_ground_types(),
+                root.material_blended(),
                 root.portals(),
                 groups,
             );
@@ -227,6 +228,7 @@ impl FileMap<'_> {
                             l.tile_flags.clone(),
                         )
                     }),
+                    digests: wmo::Digests::default(),
                 })),
                 _ => None,
             });
@@ -245,6 +247,7 @@ impl FileMap<'_> {
                 .collect(),
             group_flags: root.group_infos().iter().map(|g| g.flags).collect(),
             ground_types: root.material_ground_types(),
+            blended: Vec::new(),
             portals: benilla_assets::movement::portals(root.portals()),
             loaded: true,
             groups,
@@ -1021,17 +1024,29 @@ fn a_wmo_game_object_answers_with_its_guid_where_it_stands() {
     const GUID: u64 = 0x1fc0_0000_0000_0014;
     let placed = |at: Vec3| super::FacetWmoObject {
         guid: GUID,
+        part: 0,
         model: model.into(),
         matrix: object_matrix(at, [0.0, 0.0, 0.0, 1.0], 1.0),
         id: GUID,
         hidden: false,
+        solid: true,
+        moved: true,
     };
     let (here, there) = (
         Vec3::new(7400.0, 2100.0, 600.0),
         Vec3::new(7500.0, 2100.0, 610.0),
     );
     let mut map = FacetMap::new(false, |_, _| false);
+    // Each write the ship makes gives the defs a revision none had, which the link casts' memo
+    // keys on; a write that changes nothing keeps it.
+    let mut seen = vec![map.wmo_defs_revision()];
+    let mut written = |map: &FacetMap, what: &str| {
+        let r = map.wmo_defs_revision();
+        assert!(!seen.contains(&r), "{what}: revision {r} again");
+        seen.push(r);
+    };
     map.set_wmo_objects(&[placed(here)], &app);
+    written(&map, "joins");
     assert!(map.holds_wmo_object(GUID));
     assert_eq!(object_ids(&map, column(here), wmo::WMO), vec![GUID]);
     assert!(object_ids(&map, column(there), wmo::WMO).is_empty());
@@ -1052,13 +1067,24 @@ fn a_wmo_game_object_answers_with_its_guid_where_it_stands() {
         ..placed(here)
     };
     map.set_wmo_objects(&[hidden], &app);
+    written(&map, "hidden, its flags alone");
     assert_eq!(floors(&map), 0);
     // It still collides: that is another flag of the def.
     assert_eq!(object_ids(&map, column(here), wmo::WMO), vec![GUID]);
     map.set_wmo_objects(&[placed(here)], &app);
+    written(&map, "shown");
     assert!(floors(&map) > 0, "shown again");
+    let kept = map.wmo_defs_revision();
+    map.set_wmo_objects(&[placed(here)], &app);
+    map.move_wmo_object(GUID, placed(here).matrix, GUID, false);
+    assert_eq!(map.wmo_defs_revision(), kept, "standing as it did");
 
     map.move_wmo_object(GUID, placed(there).matrix, GUID, false);
+    written(&map, "moved");
+    map.move_wmo_object(GUID, placed(there).matrix, GUID, true);
+    written(&map, "hidden where it moved to");
+    map.move_wmo_object(GUID, placed(there).matrix, GUID, false);
+    written(&map, "shown where it moved to");
     assert_eq!(object_ids(&map, column(there), wmo::WMO), vec![GUID]);
     assert!(object_ids(&map, column(here), wmo::WMO).is_empty());
     // Moved in place, it is the def a ship placed there takes: every box and every doodad.
@@ -1067,6 +1093,7 @@ fn a_wmo_game_object_answers_with_its_guid_where_it_stands() {
     assert_eq!(format!("{:?}", map.defs), format!("{:?}", fresh.defs));
 
     map.set_wmo_objects(&[], &app);
+    written(&map, "leaves");
     assert!(!map.holds_wmo_object(GUID));
     assert!(object_ids(&map, column(there), wmo::WMO).is_empty());
 }
@@ -1106,4 +1133,295 @@ fn a_def_that_leaves_keeps_the_others_found_by_id() {
     let order: Vec<u32> = map.defs.iter().map(|d| d.unique_id).collect();
     assert_eq!(order, [3, 9]);
     assert!(map.wmo_group_box(3, 1).is_none(), "no such group");
+}
+
+/// One model for every name: a level floor of terrain type 4 at its origin, under an outdoor
+/// group's box 9 yards high.
+struct Floors(WmoModel);
+
+impl FacetModels for Floors {
+    fn m2(&self, _: &str) -> Option<Arc<doodad::Model>> {
+        None
+    }
+    fn wmo(&self, _: &str) -> Option<&WmoModel> {
+        Some(&self.0)
+    }
+}
+
+fn floors() -> Floors {
+    let bounds = Bounds::new(Vec3::new(-9.0, -9.0, 0.0), Vec3::new(9.0, 9.0, 9.0));
+    let group = wmo::Group {
+        vertices: vec![
+            Vec3::new(-9.0, -9.0, 0.0),
+            Vec3::new(9.0, -9.0, 0.0),
+            Vec3::new(9.0, 9.0, 0.0),
+        ],
+        indices: vec![0, 1, 2],
+        face_flags: vec![0x20],
+        face_materials: vec![0],
+        nodes: vec![wmo::BspNode {
+            flags: 4,
+            neg: 0xffff,
+            pos: 0xffff,
+            count: 1,
+            ..Default::default()
+        }],
+        refs: vec![0],
+        ..Default::default()
+    };
+    Floors(WmoModel {
+        movement: Some(Arc::new(wmo::Model {
+            bounds,
+            group_bounds: vec![bounds],
+            group_flags: vec![0x8],
+            ground_types: vec![4],
+            blended: Vec::new(),
+            portals: Default::default(),
+            loaded: true,
+            groups: vec![Some(Arc::new(group))],
+        })),
+        ..Default::default()
+    })
+}
+
+/// The defs of one object are shown (`0x783a60`) and solid (`0x7801a0`) each on its own: the floor
+/// ray meets a shown one and the body's query a solid one, whatever the other flag says. A def moved
+/// after its creation answers the floor ray from inside its box alone.
+#[test]
+fn each_def_of_an_object_is_shown_and_solid_on_its_own() {
+    use benilla_movement::object::object_matrix;
+    const GUID: u64 = 0xf110_0000_0000_0001;
+    let models = floors();
+    // One def every 100 yards.
+    let def = |part: u8, hidden: bool, solid: bool| super::FacetWmoObject {
+        guid: GUID,
+        part,
+        model: "floor.wmo".into(),
+        matrix: object_matrix(
+            Vec3::new(f32::from(part) * 100.0, 0.0, 0.0),
+            [0.0, 0.0, 0.0, 1.0],
+            1.0,
+        ),
+        id: GUID,
+        hidden,
+        solid,
+        moved: false,
+    };
+    let mut map = FacetMap::new(false, |_, _| false);
+    let answers = |map: &FacetMap, part: u8, z: f32| {
+        let at = Vec3::new(f32::from(part) * 100.0 + 2.0, 1.0, z);
+        let around = Bounds::new(
+            Vec3::new(at.x - 1.0, at.y - 1.0, -1.0),
+            Vec3::new(at.x + 1.0, at.y + 1.0, 1.0),
+        );
+        let floor = benilla_movement::floor::under(map.wmo_defs(), at, None);
+        let solid = !object_ids(map, around, wmo::WMO).is_empty();
+        (floor == Floor::Wmo(Some(4)), solid)
+    };
+    let all = [(true, true), (true, false), (false, true), (false, false)];
+    let list: Vec<_> = (0u8..)
+        .zip(all)
+        .map(|(part, (shown, solid))| def(part, !shown, solid))
+        .collect();
+    map.set_wmo_objects(&list, &models);
+    for (part, want) in (0u8..).zip(all) {
+        assert_eq!(answers(&map, part, 1.0), want, "part {part}");
+        let model = map.wmo_object_box(GUID, part).expect("read");
+        assert_eq!((model.min.z, model.max.z), (0.0, 9.0));
+    }
+    assert_eq!(map.wmo_object_box(GUID, 4), None, "not one of its defs");
+
+    for (shown, solid) in all {
+        map.place_wmo_object(&def(0, !shown, solid));
+        assert_eq!(answers(&map, 0, 1.0), (shown, solid));
+        assert_eq!(answers(&map, 1, 1.0), all[1], "the next one is as it was");
+    }
+    // One whose flags and place come with the list again, and one that is none of its defs.
+    map.set_wmo_objects(&list, &models);
+    assert_eq!(answers(&map, 0, 1.0), all[0]);
+    map.place_wmo_object(&def(9, false, true));
+    assert_eq!(map.defs.len(), 4);
+
+    // From over its box, a placed def's floor answers and a moved one's does not.
+    assert!(answers(&map, 0, 20.0).0);
+    map.place_wmo_object(&super::FacetWmoObject {
+        moved: true,
+        ..def(0, false, true)
+    });
+    assert!(!answers(&map, 0, 20.0).0);
+    assert!(answers(&map, 0, 1.0).0);
+
+    // One def gone leaves the others.
+    map.set_wmo_objects(&list[1..], &models);
+    assert_eq!(answers(&map, 0, 1.0), (false, false));
+    assert_eq!(answers(&map, 1, 1.0), all[1]);
+}
+
+/// An object links into a shown def alone, solid or not (`0x7c2c25`). Hiding or showing a def links
+/// afresh the objects on it and no others (`0x783a60`), and the solid flag touches no link.
+#[test]
+fn an_object_links_into_shown_defs_alone() {
+    use benilla_movement::object::object_matrix;
+    const GUID: u64 = 0xf110_0000_0000_0001;
+    let models = floors();
+    // Both defs stand in one place.
+    let def = |part: u8, shown: bool, solid: bool| super::FacetWmoObject {
+        guid: GUID,
+        part,
+        model: "floor.wmo".into(),
+        matrix: object_matrix(Vec3::default(), [0.0, 0.0, 0.0, 1.0], 1.0),
+        id: GUID,
+        hidden: !shown,
+        solid,
+        moved: false,
+    };
+    let chest = |x: f32| FacetObject {
+        guid: 2,
+        model: "chest.m2".into(),
+        position: [x, 1.0, 1.0],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        scale: 1.0,
+        go_type: 3,
+        id: 2,
+        solid: true,
+        doodad: false,
+        room: None,
+    };
+    let on = |map: &FacetMap| [0, 1].map(|d| map.defs[d].groups[0].objects.len());
+    let mut map = FacetMap::new(false, |_, _| false);
+    map.set_wmo_objects(&[def(0, true, true), def(1, false, true)], &models);
+    map.set_objects(&[chest(2.0)], &|_| None);
+    assert_eq!(on(&map), [1, 0], "a hidden one takes none, though solid");
+    map.place_wmo_object(&def(0, true, false));
+    assert_eq!(on(&map), [1, 0], "not solid");
+    map.place_wmo_object(&def(1, true, true));
+    assert_eq!(on(&map), [1, 0], "one shown takes none that is not on it");
+    map.place_wmo_object(&def(0, false, false));
+    assert_eq!(on(&map), [0, 1], "one hidden gives its own to the other");
+    map.set_objects(&[chest(3.0)], &|_| None);
+    assert_eq!(on(&map), [0, 1], "moved");
+    // An object with one def takes the same way when the client hides it.
+    let at = def(0, true, true).matrix;
+    map.move_wmo_object(GUID, at, GUID, false);
+    map.set_objects(&[chest(4.0)], &|_| None);
+    assert_eq!(on(&map), [1, 1], "in both once it moves");
+    map.move_wmo_object(GUID, at, GUID, true);
+    assert_eq!(on(&map), [0, 1]);
+}
+
+/// A destructible building's placement is the def of the damage state it shows, and keeps the place
+/// its defs took together (`0x710be0`); any other object's new model takes the list's tail
+/// (`0x7bf1a5`).
+#[test]
+fn a_buildings_placement_is_the_def_of_the_state_it_shows() {
+    use crate::terrain_stream::Placements;
+    use crate::wmo_portal::{place_wmo_objects, WmoObject, WmoPlacementId, WmoPlacementOrder};
+    use benilla_assets::WmoModel;
+    use bevy::ecs::system::RunSystemOnce;
+    use bevy::prelude::*;
+
+    const GUID: u64 = 0xf110_0000_0000_0001;
+    let state = |part: u8| super::FacetWmoObject {
+        guid: GUID,
+        part,
+        model: "floor.wmo".into(),
+        matrix: benilla_movement::object::object_matrix(
+            benilla_movement::math::Vec3::default(),
+            [0.0, 0.0, 0.0, 1.0],
+            1.0,
+        ),
+        id: GUID,
+        hidden: part != 0,
+        solid: part == 0,
+        moved: false,
+    };
+    let mut map = FacetMap::new(false, |_, _| false);
+    map.set_wmo_objects(&[state(0), state(1)], &floors());
+    let uids = [0, 1].map(|part| map.wmo_object_uid(GUID, part));
+    assert!(uids[0].is_some() && uids[1].is_some() && uids[0] != uids[1]);
+
+    let mut world = World::new();
+    world.insert_resource(map);
+    world.init_resource::<Placements>();
+    world.init_resource::<Assets<WmoModel>>();
+    let entity = world
+        .spawn((Transform::default(), Visibility::default()))
+        .id();
+    let mut show = |state: Option<u8>| {
+        let model = world
+            .resource_mut::<Assets<WmoModel>>()
+            .add(WmoModel::default());
+        world.entity_mut(entity).insert(WmoObject {
+            model,
+            guid: GUID,
+            state,
+        });
+        world.run_system_once(place_wmo_objects).unwrap();
+        // Another object made since.
+        world.resource_mut::<Placements>().take_placement_order();
+        (
+            world.get::<WmoPlacementId>(entity).map(|id| id.0),
+            world.get::<WmoPlacementOrder>(entity).map(|o| o.0),
+        )
+    };
+    let intact = show(Some(0));
+    assert_eq!(intact.0, uids[0]);
+    assert_eq!(show(Some(1)), (uids[1], intact.1));
+    assert_ne!(show(None).1, intact.1);
+}
+
+/// A walk that ends at the first doodad below its class (`0x799b41`) comes to each one that no such
+/// doodad is ahead of, however the levels were set.
+#[test]
+fn a_walk_comes_to_a_doodad_no_lower_one_is_ahead_of() {
+    let mut seed = 12340u32;
+    let mut roll = move |n: u32| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 16) % n
+    };
+    let mut levels = WalkLevels::new(vec![0; 40]);
+    let check = |levels: &WalkLevels| {
+        for i in 0..40 {
+            for class in 0..6 {
+                let walked = levels.own[..i].iter().all(|&l| usize::from(l) >= class);
+                assert_eq!(levels.reaches(i, class), walked, "{i} at {class}");
+            }
+        }
+    };
+    check(&levels);
+    for _ in 0..400 {
+        levels.set(roll(40) as usize, roll(6) as u8);
+        check(&levels);
+    }
+    check(&WalkLevels::new(levels.own.clone()));
+}
+
+/// The defs' revision names what they hold: each map's is its own, and any write, even one that
+/// leaves them as they were, gives a new one that no list had before. The link casts' memo keys on
+/// it (the link casts' per-frame memo).
+#[test]
+fn every_write_to_the_map_objects_gives_them_a_new_revision() {
+    let (mut a, b) = (FacetMap::default(), FacetMap::default());
+    let mut seen = vec![a.wmo_defs_revision(), b.wmo_defs_revision()];
+    assert_ne!(seen[0], seen[1], "two maps");
+    let def = |uid: u32| PlacedWmo {
+        unique_id: uid,
+        ..PlacedWmo::default()
+    };
+    a.mirror_defs(&[], vec![def(1), def(2)]);
+    seen.push(a.wmo_defs_revision());
+    a.mirror_defs(&[1], Vec::new());
+    seen.push(a.wmo_defs_revision());
+    a.mirror_defs(&[], Vec::new());
+    assert_eq!(
+        a.wmo_defs_revision(),
+        seen[3],
+        "no write, the same revision"
+    );
+    a.defs.edit();
+    seen.push(a.wmo_defs_revision());
+    let mut sorted = seen.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(sorted.len(), seen.len(), "{seen:?}");
 }

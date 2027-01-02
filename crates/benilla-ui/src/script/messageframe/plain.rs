@@ -4,6 +4,7 @@
 //! scrolling class's takes an id there and forces alpha opaque. Its `SetInsertMode` reads any
 //! name but BOTTOM as TOP, where the scrolling class's raises on one.
 
+use crate::script::binding_abi::as_f32;
 use mlua::{Lua, Table, Value};
 
 use crate::script::object::frame_handle_of;
@@ -28,15 +29,6 @@ fn with_mf<T>(
     match &mut frame.kind_state {
         KindState::Message(mf) => Ok(f(mf)),
         _ => Err(mlua::Error::runtime("not a MessageFrame")),
-    }
-}
-
-/// A colour argument as f32, 0 for anything but a number.
-fn num_f32(v: &Value) -> f32 {
-    match v {
-        Value::Number(n) => *n as f32,
-        Value::Integer(i) => *i as f32,
-        _ => 0.0,
     }
 }
 
@@ -66,13 +58,13 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                     (Value::Nil, _, _) | (_, Value::Nil, _) | (_, _, Value::Nil)
                 );
                 let (r, g, b) = if has_rgb {
-                    (num_f32(&r), num_f32(&g), num_f32(&b))
+                    (as_f32(&r), as_f32(&g), as_f32(&b))
                 } else {
                     (1.0, 1.0, 1.0)
                 };
                 // The alpha counts only with the trio, read in the same parse.
                 let a = match (&a, has_rgb) {
-                    (Value::Number(_) | Value::Integer(_), true) => num_f32(&a),
+                    (Value::Number(_) | Value::Integer(_), true) => as_f32(&a),
                     _ => 1.0,
                 };
                 with_mf(lua, &this, |mf| mf.add(text, r, g, b, a))
@@ -114,10 +106,11 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
 
     // The fade accessors, as on the scrolling class; XML's `displayDuration` is `TimeVisible`.
+    // SetFading's flag is the boolean argument (`0x815500`, an absent one on, `0x9738b0`).
     m.set(
         "SetFading",
-        lua.create_function(|lua, (this, on): (Table, Value)| {
-            let on = !matches!(on, Value::Nil | Value::Boolean(false));
+        lua.create_function(|lua, (this, args): (Table, mlua::MultiValue)| {
+            let on = crate::script::binding_abi::bool_or_default(args.front(), true);
             with_mf(lua, &this, |mf| mf.fading_enabled = on)
         })?,
     )?;

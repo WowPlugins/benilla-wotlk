@@ -12,7 +12,7 @@
 //! in UTF-8 without case at the query's length (`0x52029d`, `0x52016d`); exact-only compares the
 //! whole name (`0x520293`). A query holding `-` compares a player from another realm as
 //! `name-realm` (`0x5202a8`, `0x52012d`). The strictly nearest match wins (`0x520151`), whole name
-//! or not, and a dead unit counts 10000 yd farther (`0x5200dd`).
+//! or not. Distances are squared (`0x4f61d0`); a dead unit adds 10000 to the square (`0x5200dd`).
 //!
 //! `/target` and `TargetUnit` also take the reference's group legs ([`target_named`]): a group
 //! member by the whole name first, and a party or raid member the object manager does not hold
@@ -24,8 +24,8 @@ use bevy::prelude::*;
 use benilla_protocol::guid;
 use benilla_ui::script::{cmp_utf8i, starts_with_utf8i};
 
-use crate::names::NameCache;
-use crate::net::{Guid, GuidIndex, ObjectStore, SelfPlayer};
+use crate::units::names::NameCache;
+use benilla_session::net::{Guid, GuidIndex, ObjectStore, SelfPlayer};
 
 use super::{scan, Selection};
 
@@ -67,13 +67,13 @@ fn nearer(dist: f32, best: Option<f32>) -> bool {
     dist < best.unwrap_or(f32::MAX)
 }
 
-/// A candidate's distance for the walk (`0x520050`): 3D from the active player, plus 10000 for a
-/// unit dead, a ghost, feigning or lying dead (`0x5200a8`-`0x5200e3`).
-pub(crate) fn match_distance(dist: f32, store: Option<&ObjectStore>) -> f32 {
+/// A candidate's rank for the walk (`0x520050`): the squared 3D distance from the record unit,
+/// plus 10000 for a unit dead, a ghost, feigning or lying dead (`0x5200a8`-`0x5200e3`).
+pub(crate) fn match_distance(dist_sq: f32, store: Option<&ObjectStore>) -> f32 {
     if store.is_some_and(|s| s.0.is_dead_or_ghost() || s.0.unit_reads_dead()) {
-        DEAD_EXTRA + dist
+        DEAD_EXTRA + dist_sq
     } else {
-        dist
+        dist_sq
     }
 }
 
@@ -162,20 +162,22 @@ pub(crate) struct ByNameScan<'w, 's> {
     /// The reaction inputs behind the assist check, for [`Filter::AssistableAlive`] and the follow
     /// gate.
     factions: Option<Res<'w, super::Factions>>,
-    reputations: Res<'w, crate::net::Reputations>,
+    reputations: Res<'w, benilla_session::net::Reputations>,
     /// The group, for the reaction's party rung; none without the party plugin.
-    group: Option<Res<'w, crate::ui_party::GroupState>>,
+    group: Option<Res<'w, crate::windows::party::GroupState>>,
     /// The form table behind a unit's creature type, for `StartAttack`'s totem skip.
-    spells: Option<Res<'w, crate::ui_action::Spells>>,
+    spells: Option<Res<'w, crate::windows::action::Spells>>,
     /// The possessed unit, the search record's unit while we possess one (`0x5201c8`).
-    pub(super) viewer: crate::far_sight::Viewer<'w, 's>,
+    pub(super) viewer: crate::player::far_sight::Viewer<'w, 's>,
 }
 
 /// The per-candidate filter, the mode argument the reference hands its filter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Filter {
-    /// Mode 0, which underflows the jump table's bound into accept-all: `/target`, `/assist`.
+    /// Mode 0, which underflows the jump table's bound into accept-all: `/assist`.
     AcceptAll,
+    /// Mode 0 with the totem skip, the resolver's last argument (`0x525a4e`): `/target`.
+    NoHostileTotem,
     /// Mode 3, the assist check and `UNIT_FIELD_HEALTH > 0`: `FollowUnit`'s first pass.
     AssistableAlive,
     /// Mode 1, the attack check and alive: `StartAttack`'s name.
@@ -251,14 +253,15 @@ impl ByNameScan<'_, '_> {
         )
     }
 
-    /// `StartAttack`'s totem skip, its last resolver argument (`0x5230f8`): a totem (creature type
+    /// The totem skip of `TargetUnit` (`0x525a4e`), `StartAttack` (`0x5230f8`) and `PetAttack`
+    /// (`0x5d55f3`), the last resolver argument, which `0x520084` tests: a totem (creature type
     /// 11) not friendly to us, reaction under 4 (`0x52008a`-`0x5200a2`, `0x514050`), asked of the
     /// active player itself whoever the record unit is (`0x52007f`).
     fn hostile_totem(&self, store: Option<&ObjectStore>) -> bool {
         let Some(store) = store else {
             return false;
         };
-        let sources = crate::creature_type::CreatureTypeSources::of_resources(
+        let sources = crate::units::creature_type::CreatureTypeSources::of_resources(
             &self.names,
             self.spells.as_deref(),
         );
@@ -335,6 +338,7 @@ impl ByNameScan<'_, '_> {
             mode,
             |store| match filter {
                 Filter::AcceptAll => true,
+                Filter::NoHostileTotem => !self.hostile_totem(store),
                 Filter::AssistableAlive => self.assistable_alive(store),
                 Filter::AttackableAlive => {
                     self.attackable_alive(store) && !self.hostile_totem(store)
@@ -344,11 +348,11 @@ impl ByNameScan<'_, '_> {
     }
 }
 
-/// The distance the reference gives a group member out of view and the active player, the float at
-/// `0xa02a3c` (`0x520331`, `0x52006a`).
+/// The squared distance the reference gives a group member out of view and the active player, the
+/// float at `0xa02a3c` (`0x520331`, `0x52006a`).
 pub(crate) const GROUP_DIST: f32 = 2.5e9;
 
-/// What a dead unit adds to its distance, the float at `0xac8a74` (`0x5200dd`).
+/// What a dead unit adds to its squared distance, the float at `0xac8a74` (`0x5200dd`).
 const DEAD_EXTRA: f32 = 10_000.0;
 
 /// `CreatureType.dbc`'s Totem.
@@ -411,7 +415,7 @@ fn scan_units<'a>(
         let dist = if Some(guid) == me {
             GROUP_DIST
         } else {
-            match_distance(pos.distance(origin), store)
+            match_distance(pos.distance_squared(origin), store)
         };
         let full;
         let name = match names.player_realm(guid).filter(|_| realm_form) {
@@ -427,7 +431,7 @@ fn scan_units<'a>(
     }
     match &best {
         Some((_, guid, dist, name)) => info!(
-            "by-name: \"{query}\" ({search:?}) -> \"{name}\" guid {guid:#x} ({dist:.1} yd) \
+            "by-name: \"{query}\" ({search:?}) -> \"{name}\" guid {guid:#x} (squared distance {dist:.1}) \
              over {considered} named candidates ({nameless} unnamed)"
         ),
         None => info!(
@@ -621,7 +625,7 @@ pub(super) fn target_named(
     commit: &mut SelectCommit,
     name: &str,
     exact: bool,
-    sink: &mut dyn crate::ui_action::signals::SignalSink,
+    sink: &mut dyn crate::windows::action::signals::SignalSink,
 ) -> bool {
     let query = name.trim();
     if query.is_empty() {
@@ -645,7 +649,7 @@ pub(super) fn target_named(
         info!("by-name: \"{query}\" -> the group's whole name, guid {guid:#x}");
         return commit.target_if_valid(guid, sink);
     }
-    let visible = scan_params.resolve(query, NameSearch::AnyUnit, Filter::AcceptAll, mode);
+    let visible = scan_params.resolve(query, NameSearch::AnyUnit, Filter::NoHostileTotem, mode);
     if let Some((entity, guid, _)) = visible.as_ref().filter(|(_, g, _)| *g != me) {
         commit.commit(*entity, *guid, sink);
         return false;
@@ -669,7 +673,7 @@ pub(super) fn assist_named(
     commit: &mut SelectCommit,
     name: Option<&str>,
     how: &str,
-    sink: &mut dyn crate::ui_action::signals::SignalSink,
+    sink: &mut dyn crate::windows::action::signals::SignalSink,
 ) -> bool {
     let basis = match name {
         Some(name) => scan_params
@@ -696,9 +700,9 @@ pub(super) fn assist_named(
 /// to the name scan; the subject must be a held unit. A miss is the error key the binding shows.
 fn follow_subject(
     scan_params: &ByNameScan,
-    tokens: &crate::ui_unit::UnitTokens,
+    tokens: &crate::windows::unit::UnitTokens,
     selection: &Selection,
-    vm: crate::ui_unit::VmUnits<'_>,
+    vm: crate::windows::unit::VmUnits<'_>,
     name: &str,
     exact: bool,
 ) -> Result<u64, &'static str> {
@@ -726,57 +730,47 @@ fn follow_subject(
     found.ok_or_else(|| super::script::unit_miss_key(name))
 }
 
-/// What `FollowUnit`'s arm did (`0x5224c0` -> `0x72b4a0`), for its caller to show and fire in
-/// 12340's order.
+/// What `FollowUnit`'s gate answers (`0x5224c0` -> `0x72b4a0`), for its caller to show, cancel and
+/// arm in 12340's order.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum FollowArm {
-    /// Nothing named: the miss line (`0x5225ad`, `0x5225c2`).
-    Miss(&'static str),
+pub(crate) enum FollowGate {
     /// Ourselves: refused with nothing shown (`0x72b4b8`).
     Silent,
-    /// The gate's line ahead of the arm's cancel (`0x729bd0`, `0x72b552`, `0x72b576`, `0x72b594`).
+    /// Refused with a line, whatever runs left alone: nothing named (`0x5225ad`, `0x5225c2`), or
+    /// the gate's (`0x729bd0`, `0x72b552`, `0x72b576`, `0x72b594`).
     Refused(&'static str),
-    /// The leash, after the arm's cancel: whether a follow was armed (`0x727439`), then the line
-    /// (`0x715cd0`).
-    TooFar { ended: bool },
-    /// Armed: whether a follow was armed before (its `END` first), then `BEGIN` with the name
-    /// (`0x72b62a`).
-    Started { ended: bool, name: String },
+    /// The leash, whose line follows the arm's cancel (`0x715cd0`).
+    TooFar,
+    /// The followee to arm past the cancel, and the name `AUTOFOLLOW_BEGIN` carries (`0x72b62a`).
+    Pass { guid: u64, name: String },
 }
 
-/// `FollowUnit`'s arm, inside its call: resolve, gate, cancel what runs, arm, stand up. Follow
-/// sends nothing on the wire.
-#[allow(clippy::too_many_arguments)] // one system, the arm's whole read set
-pub(crate) fn arm_follow(
+/// `FollowUnit`'s resolve and gate, inside its call and ahead of the arm's cancel.
+#[allow(clippy::too_many_arguments)] // one system, the gate's whole read set
+pub(crate) fn follow_gate(
     In((name, exact)): In<(String, bool)>,
     scan_params: ByNameScan,
-    tokens: crate::ui_unit::UnitTokens,
+    tokens: crate::windows::unit::UnitTokens,
     // The focus and the names a token reads, which the VM owns.
-    vm: crate::ui_unit::UnitVm,
+    vm: crate::windows::unit::UnitVm,
     selection: Res<Selection>,
     index: Res<GuidIndex>,
     stores: Query<&ObjectStore>,
     places: Query<&Transform>,
     cast: Option<Res<crate::spell::PendingCast>>,
-    mut follow: ResMut<crate::player::FollowState>,
-    mut approach: ResMut<crate::player::Approach>,
-    mut stand: MessageWriter<crate::player::StandStateRequest>,
-    clock: crate::async_clock::AsyncClock,
-) -> FollowArm {
+) -> FollowGate {
     let guid = match follow_subject(&scan_params, &tokens, &selection, vm.view(), &name, exact) {
         Ok(guid) => guid,
         Err(key) => {
-            // A follow in progress is left alone.
             info!("follow: \"{name}\" names no unit — {key}");
-            return FollowArm::Miss(key);
+            return FollowGate::Refused(key);
         }
     };
     // Ourselves: the arm refuses silently (`0x72b4a0`).
     if scan_params.me() == Some(guid) {
         info!("follow: refused — the subject is ourselves");
-        return FollowArm::Silent;
+        return FollowGate::Silent;
     }
-    // The start gate.
     let entity = index.0.get(&guid);
     let followee = entity.and_then(|e| stores.get(*e).ok());
     let at = entity.and_then(|e| places.get(*e).ok().map(|t| t.translation));
@@ -787,28 +781,30 @@ pub(crate) fn arm_follow(
         at,
     ) {
         info!("follow: refused — {key}");
-        if key == FOLLOW_TOO_FAR {
-            approach.stop();
-            return FollowArm::TooFar {
-                ended: follow.stop(),
-            };
-        }
-        return FollowArm::Refused(key);
+        return if key == FOLLOW_TOO_FAR {
+            FollowGate::TooFar
+        } else {
+            FollowGate::Refused(key)
+        };
     }
     let name = scan_params.names.peek(guid).unwrap_or_default().to_string();
-    info!("follow: now following \"{name}\" guid {guid:#x}");
-    // The arm cancels what runs first, one auto-move cell, and stands us up.
-    approach.stop();
-    let ended = follow.stop();
+    FollowGate::Pass { guid, name }
+}
+
+/// `FollowUnit`'s arm past its cancel: the follow set, and us stood up (`0x7274a4`, `0x72759b`).
+/// Follow sends nothing on the wire.
+pub(crate) fn start_follow(
+    In(guid): In<u64>,
+    me: Query<&ObjectStore, With<SelfPlayer>>,
+    mut follow: ResMut<crate::player::FollowState>,
+    mut stand: MessageWriter<crate::player::StandStateRequest>,
+    clock: crate::host::async_clock::AsyncClock,
+) {
+    info!("follow: now following guid {guid:#x}");
     follow.start(guid, clock.now());
-    let seated = scan_params
-        .self_q
-        .single()
-        .is_ok_and(|(_, _, _, s)| s.is_some_and(|s| s.0.unit_stand_state() != 0));
-    if seated {
+    if me.single().is_ok_and(|s| s.0.unit_stand_state() != 0) {
         stand.write(crate::player::StandStateRequest { state: 0 });
     }
-    FollowArm::Started { ended, name }
 }
 
 /// Everything [`scan::commit`], the one selection-set path, needs.
@@ -816,7 +812,7 @@ pub(crate) fn arm_follow(
 #[allow(clippy::type_complexity)] // one bundled param, the app's convention for big query sets
 pub(crate) struct SelectCommit<'w, 's> {
     pub(super) selection: ResMut<'w, Selection>,
-    pub(crate) seam: crate::creature_anim::AttackSeam<'w, 's>,
+    pub(crate) seam: crate::units::creature_anim::AttackSeam<'w, 's>,
     // Our own body: the guid, the store `can_attack` reads, and whether we are mid-swing.
     me: Query<
         'w,
@@ -824,7 +820,7 @@ pub(crate) struct SelectCommit<'w, 's> {
         (
             &'static Guid,
             Option<&'static ObjectStore>,
-            Has<crate::creature_anim::Engaged>,
+            Has<crate::units::creature_anim::Engaged>,
         ),
         With<SelfPlayer>,
     >,
@@ -832,9 +828,9 @@ pub(crate) struct SelectCommit<'w, 's> {
     /// The guid to entity map, the reference's lookup.
     index: Res<'w, GuidIndex>,
     factions: Option<Res<'w, super::Factions>>,
-    reputations: Res<'w, crate::net::Reputations>,
+    reputations: Res<'w, benilla_session::net::Reputations>,
     /// The group, for the reaction's party rung; none without the party plugin.
-    group: Option<Res<'w, crate::ui_party::GroupState>>,
+    group: Option<Res<'w, crate::windows::party::GroupState>>,
     /// `assistAttack`, the assist tail's second leg.
     assist_attack: Res<'w, super::AssistAttack>,
     /// The setter's head.
@@ -852,7 +848,7 @@ impl SelectCommit<'_, '_> {
         &mut self,
         basis: Entity,
         how: &str,
-        sink: &mut dyn crate::ui_action::signals::SignalSink,
+        sink: &mut dyn crate::windows::action::signals::SignalSink,
     ) -> bool {
         let Some(guid) = self
             .stores
@@ -897,7 +893,7 @@ impl SelectCommit<'_, '_> {
     }
 
     /// Deselect, a no-op with nothing selected; see [`super::click::clear`].
-    pub(super) fn clear(&mut self, sink: &mut dyn crate::ui_action::signals::SignalSink) {
+    pub(super) fn clear(&mut self, sink: &mut dyn crate::windows::action::signals::SignalSink) {
         let engaged = self.engaged();
         super::click::deselect(self.selection.as_mut(), &mut self.seam, engaged, sink);
     }
@@ -906,7 +902,7 @@ impl SelectCommit<'_, '_> {
     pub(crate) fn select_unit(
         &mut self,
         guid: u64,
-        sink: &mut dyn crate::ui_action::signals::SignalSink,
+        sink: &mut dyn crate::windows::action::signals::SignalSink,
     ) {
         let Some(&entity) = self.index.0.get(&guid) else {
             return;
@@ -922,7 +918,7 @@ impl SelectCommit<'_, '_> {
     pub(super) fn target_if_valid(
         &mut self,
         guid: u64,
-        sink: &mut dyn crate::ui_action::signals::SignalSink,
+        sink: &mut dyn crate::windows::action::signals::SignalSink,
     ) -> bool {
         if let Some(&entity) = self.index.0.get(&guid) {
             self.commit(entity, guid, sink);
@@ -948,7 +944,7 @@ impl SelectCommit<'_, '_> {
             guid,
             None,
             me.is_some_and(|(_, _, engaged)| engaged),
-            self.setter.head(me.map(|(g, _, _)| g.0)),
+            self.setter.head(me.map(|(g, _, _)| g.0), None),
             false,
             sink,
         )
@@ -960,13 +956,14 @@ impl SelectCommit<'_, '_> {
         &mut self,
         entity: Entity,
         guid: u64,
-        sink: &mut dyn crate::ui_action::signals::SignalSink,
+        sink: &mut dyn crate::windows::action::signals::SignalSink,
     ) {
         let me = self.me.single().ok();
         // The re-swing's gate is `StartAttack`'s on the new target: alive, then the attack check,
         // so a body is switched to and never swung at.
+        let target_store = self.stores.get(entity).ok();
         let attackable = scan::attack_target_valid(
-            self.stores.get(entity).ok(),
+            target_store,
             self.factions.as_deref(),
             &self.reputations,
             super::party_of(self.group.as_deref()),
@@ -977,9 +974,9 @@ impl SelectCommit<'_, '_> {
             &mut self.seam,
             entity,
             guid,
-            self.stores.get(entity).ok(),
+            target_store,
             me.is_some_and(|(_, _, engaged)| engaged),
-            self.setter.head(me.map(|(g, _, _)| g.0)),
+            self.setter.head(me.map(|(g, _, _)| g.0), target_store),
             attackable,
             sink,
         );
@@ -991,7 +988,7 @@ impl SelectCommit<'_, '_> {
     pub(super) fn commit_guid(
         &mut self,
         guid: u64,
-        sink: &mut dyn crate::ui_action::signals::SignalSink,
+        sink: &mut dyn crate::windows::action::signals::SignalSink,
     ) -> bool {
         if let Some(&entity) = self.index.0.get(&guid) {
             self.commit(entity, guid, sink);
@@ -1005,7 +1002,7 @@ impl SelectCommit<'_, '_> {
             guid,
             None,
             me.is_some_and(|(_, _, engaged)| engaged),
-            self.setter.head(me.map(|(g, _, _)| g.0)),
+            self.setter.head(me.map(|(g, _, _)| g.0), None),
             false,
             sink,
         )
@@ -1040,21 +1037,21 @@ pub(crate) fn resolve_interact_unit(
 fn resolve_interact_unit_step(
     In((vm, unit, exact)): In<(benilla_ui::script::UiScript, String, bool)>,
     self_q: Query<(Entity, &Guid, Option<&Transform>), With<SelfPlayer>>,
-    viewer: crate::far_sight::Viewer,
+    viewer: crate::player::far_sight::Viewer,
     objects: Query<(
         Entity,
         &Guid,
         Option<&Transform>,
         Option<&ObjectStore>,
-        Option<&crate::net::NetEntity>,
+        Option<&benilla_session::net::NetEntity>,
     )>,
-    tokens: crate::ui_unit::UnitTokens,
+    tokens: crate::windows::unit::UnitTokens,
     selection: Res<Selection>,
     mouseover: Option<Res<super::MouseoverGuid>>,
     index: Res<GuidIndex>,
     names: Res<NameCache>,
-    go_templates: Option<Res<crate::go_templates::GameObjectTemplates>>,
-    group: Option<Res<crate::ui_party::GroupState>>,
+    go_templates: Option<Res<crate::game_world::go_templates::GameObjectTemplates>>,
+    group: Option<Res<crate::windows::party::GroupState>>,
 ) -> InteractResolve {
     use benilla_protocol::messages::ObjectType;
     use benilla_protocol::EntityKind;
@@ -1078,7 +1075,7 @@ fn resolve_interact_unit_step(
     // `0x5201e5`: a token naming a unit is the match, held or not (an unheld one finds no object at
     // `0x5277fa`). `"none"` reads guid all-ones, no object either. Any other token naming nobody
     // resolves to the sentinel (`0x60b00a`), which the match takes as a name (`0x5201f5`-`0x520203`).
-    match tokens.token_guid_or_unknown(&unit, &selection, crate::ui_unit::VmUnits::of(&vm)) {
+    match tokens.token_guid_or_unknown(&unit, &selection, crate::windows::unit::VmUnits::of(&vm)) {
         Ok(Some(guid)) => {
             return InteractResolve::Target(index.0.get(&guid).copied());
         }
@@ -1145,7 +1142,7 @@ fn resolve_interact_unit_step(
         if !name_matches(query, name, mode) {
             continue;
         }
-        let raw_dist = tf.map_or(0.0, |t| origin.distance(t.translation));
+        let raw_dist = tf.map_or(0.0, |t| origin.distance_squared(t.translation));
         let dist = if g == record_guid {
             GROUP_DIST
         } else if is_unit {
@@ -1290,10 +1287,10 @@ mod tests {
         const MEMBER: u64 = 0x1234;
         let mut world = World::new();
         world.init_resource::<NameCache>();
-        world.init_resource::<crate::net::Reputations>();
-        world.init_resource::<crate::ui_party::GroupState>();
+        world.init_resource::<benilla_session::net::Reputations>();
+        world.init_resource::<crate::windows::party::GroupState>();
         world
-            .resource_mut::<crate::ui_party::GroupState>()
+            .resource_mut::<crate::windows::party::GroupState>()
             .apply_list(
                 0,
                 0,
@@ -1355,7 +1352,7 @@ mod tests {
         let run = |engaged: bool, charmer: u64, query: &'static str| {
             let mut world = World::new();
             world.init_resource::<NameCache>();
-            world.init_resource::<crate::net::Reputations>();
+            world.init_resource::<benilla_session::net::Reputations>();
             let fields = |pairs: &[(u16, u32)]| {
                 Some(ObjectStore(benilla_protocol::ObjectFields::from_pairs(
                     pairs,
@@ -1388,7 +1385,7 @@ mod tests {
                     .unwrap(),
                 ))
                 .id();
-            let mut index = crate::net::GuidIndex::default();
+            let mut index = benilla_session::net::GuidIndex::default();
             index.0.insert(ME, me);
             index.0.insert(MC, mc);
             for (guid, name, x) in [
@@ -1407,9 +1404,9 @@ mod tests {
                     .insert_player(guid, name.into(), None);
             }
             world.insert_resource(index);
-            world.insert_resource(crate::net::SelfGuid(Some(ME)));
-            world.insert_resource(crate::auto_combat::CombatModeFlags(
-                u32::from(engaged) * crate::auto_combat::MODE_FAR_SIGHT,
+            world.insert_resource(benilla_session::net::SelfGuid(Some(ME)));
+            world.insert_resource(crate::spell::auto_combat::CombatModeFlags(
+                u32::from(engaged) * crate::spell::auto_combat::MODE_FAR_SIGHT,
             ));
             world
                 .run_system_once(move |scan: ByNameScan| {
@@ -1490,18 +1487,52 @@ mod tests {
         );
     }
 
-    /// A dead unit counts 10000 yd farther (`0x5200dd`): behind any living match, ahead of the
-    /// active player at the group's distance.
+    /// A dead unit's squared distance counts 10000 more (`0x5200dd`): behind a living match within
+    /// 100 yd, ahead of the active player at the group's distance.
     #[test]
     fn a_dead_match_ranks_behind_the_living() {
         let corpse = (1, "Bobby", 1.0, dead());
-        let living = (2, "Bobbins", 900.0, None);
+        let living = (2, "Bobbins", 90.0, None);
         assert_eq!(
             pick("bob", Match::PrefixOk, &[corpse.clone(), living], &[]),
             Some(2)
         );
         let me = (ME, "Bobo", 0.0, None);
         assert_eq!(pick("bob", Match::PrefixOk, &[me, corpse], &[]), Some(1));
+    }
+
+    /// 10000 is added to the squared distance (`0x5200dd`), so a corpse at 10 yd ranks as a living
+    /// match at sqrt(10100), about 100.5 yd: dead, feigning (dynflag `0x20`) or lying dead (stand
+    /// state 7).
+    #[test]
+    fn a_near_corpse_outranks_a_living_namesake_past_the_penalty() {
+        use benilla_protocol::field::{
+            FIELD_UNIT_BYTES_1, FIELD_UNIT_DYNAMIC_FLAGS, FIELD_UNIT_HEALTH, FIELD_UNIT_MAXHEALTH,
+        };
+        let alive_with = |field: u16, value: u32| {
+            Some(ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[
+                (FIELD_UNIT_HEALTH, 100),
+                (FIELD_UNIT_MAXHEALTH, 100),
+                (field, value),
+            ])))
+        };
+        for store in [
+            dead(),
+            alive_with(FIELD_UNIT_DYNAMIC_FLAGS, 0x20),
+            alive_with(FIELD_UNIT_BYTES_1, 7),
+        ] {
+            let corpse = (1, "Bob", 10.0, store);
+            for (living_at, winner) in [(100.4, 2), (100.6, 1)] {
+                let living = (2, "Bob", living_at, None);
+                for candidates in [[corpse.clone(), living.clone()], [living, corpse.clone()]] {
+                    assert_eq!(
+                        pick("bob", Match::PrefixOk, &candidates, &[]),
+                        Some(winner),
+                        "living at {living_at}"
+                    );
+                }
+            }
+        }
     }
 
     /// A tie keeps the incumbent, and a NaN never displaces.
@@ -1543,6 +1574,92 @@ mod tests {
         assert!(skips_as_hostile_totem(CREATURE_TYPE_TOTEM, || 3));
         assert!(!skips_as_hostile_totem(CREATURE_TYPE_TOTEM, || 4));
         assert!(!skips_as_hostile_totem(7, || 1));
+    }
+
+    /// `/target` passes over a totem that is not friendly to us, by a shared prefix and by its own
+    /// name (`0x525a4e`, `0x520084`-`0x5200a2`), and takes a friendly one; the accept-all searches
+    /// take both.
+    #[test]
+    fn the_target_search_skips_a_hostile_totem_and_takes_a_friendly_one() {
+        use crate::spell::targeting::corpse_fixture as fx;
+        use benilla_protocol::field::{
+            FIELD_OBJECT_ENTRY, FIELD_OBJECT_TYPE, FIELD_UNIT_FACTIONTEMPLATE,
+        };
+        use bevy::ecs::system::RunSystemOnce;
+
+        const TOTEM: u64 = 0xF130_0000_6400_0001;
+        const WOLF: u64 = 0xF130_0000_6500_0002;
+        // The totem is nearer than the wolf.
+        let world_with = |totem_faction: u32| {
+            let (tx, _rx) = crossbeam_channel::unbounded();
+            let mut world = World::new();
+            world.insert_resource(benilla_session::net::NetCommands(tx));
+            world.init_resource::<Selection>();
+            world.init_resource::<crate::spell::QueuedMeleeSpell>();
+            world.init_resource::<crate::spell::AutoRepeatActive>();
+            world.init_resource::<crate::windows::loot::LootState>();
+            world.init_resource::<crate::windows::loot::LootLatch>();
+            world.init_resource::<Messages<crate::units::creature_anim::SheathRequest>>();
+            world.init_resource::<super::super::AssistAttack>();
+            world.init_resource::<GuidIndex>();
+            world.init_resource::<benilla_session::net::Reputations>();
+            world.insert_resource(fx::factions());
+            let mut names = NameCache::default();
+            for (entry, name, creature_type) in [
+                (100, "Stoneclaw Totem", CREATURE_TYPE_TOTEM),
+                (101, "Stone Wolf", 1),
+            ] {
+                names.insert_creature(
+                    entry,
+                    Some(crate::units::names::CreatureRecord {
+                        name: name.into(),
+                        creature_type,
+                        ..Default::default()
+                    }),
+                );
+            }
+            world.insert_resource(names);
+            world.spawn((SelfPlayer, Guid(ME), Transform::default(), fx::caster(1.5)));
+            for (guid, entry, faction, x) in
+                [(TOTEM, 100, totem_faction, 5.0), (WOLF, 101, 2, 20.0)]
+            {
+                world.spawn((
+                    Guid(guid),
+                    Transform::from_xyz(x, 0.0, 0.0),
+                    ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[
+                        (FIELD_OBJECT_TYPE, 0x9),
+                        (FIELD_OBJECT_ENTRY, entry),
+                        (FIELD_UNIT_FACTIONTEMPLATE, faction),
+                    ])),
+                ));
+            }
+            world
+        };
+        let target = |totem_faction: u32, name: &'static str| {
+            let mut world = world_with(totem_faction);
+            world
+                .run_system_once(move |scan: ByNameScan, mut commit: SelectCommit| {
+                    target_named(&scan, &mut commit, name, false, &mut Vec::new());
+                    commit.selection.guid
+                })
+                .expect("the search runs as a one-shot system")
+        };
+        // Template 2 is hostile to our template 1, template 1 friendly.
+        assert_eq!(target(2, "Stone"), Some(WOLF), "the farther unit");
+        assert_eq!(target(2, "Stoneclaw Totem"), None, "its own name");
+        assert_eq!(target(1, "Stone"), Some(TOTEM), "a friendly totem");
+        let any = world_with(2)
+            .run_system_once(|scan: ByNameScan| {
+                scan.resolve(
+                    "Stone",
+                    NameSearch::AnyUnit,
+                    Filter::AcceptAll,
+                    Match::PrefixOk,
+                )
+                .map(|(_, guid, _)| guid)
+            })
+            .expect("the search runs as a one-shot system");
+        assert_eq!(any, Some(TOTEM), "the searches that pass 0");
     }
 
     /// A dead player following a creature sees `ERR_INVALID_FOLLOW_TARGET`, not `ERR_PLAYER_DEAD`:

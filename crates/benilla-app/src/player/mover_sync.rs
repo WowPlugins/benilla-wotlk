@@ -10,9 +10,8 @@ use super::follow::FollowState;
 use super::move_queue::{MoveEvent, Queued};
 use super::state::MoverInput;
 use super::{Approach, CameraControl, Player};
-use crate::bindings::{BindingsState, Input};
-use crate::net::{Embodied, ObjectStore};
-use crate::ui_script::live::UiEvents;
+use crate::host::bindings::{BindingsState, Input};
+use benilla_session::net::{Embodied, ObjectStore};
 
 /// Each channel's started bit as the last sync left it (the input control's word, `0x10000` move,
 /// `0x20000` strafe, `0x40000` turn, `0x80000` pitch, `0x100000` vertical), held as the direction
@@ -95,6 +94,44 @@ const FULL_SPEED_PITCHING: u16 = 0x10;
 /// (`0x5fbd53`).
 const ALWAYS_PITCHES: u16 = 0x20;
 
+/// The active mover's fields and vehicle, found by its guid as the sync finds it (`0x5fbbc4`-
+/// `0x5fbbe1`): the setter's sync (`0x729205`) runs ahead of [`Embodied`] moving to the new mover.
+#[derive(bevy::ecs::system::SystemParam)]
+struct MoverUnit<'w, 's> {
+    global: Option<Res<'w, crate::units::vehicle::MoverGlobal>>,
+    index: Option<Res<'w, benilla_session::net::GuidIndex>>,
+    embodied: Query<'w, 's, Entity, With<Embodied>>,
+    units: Query<
+        'w,
+        's,
+        (
+            &'static ObjectStore,
+            Option<&'static crate::units::vehicle::Vehicle>,
+        ),
+    >,
+}
+
+impl MoverUnit<'_, '_> {
+    /// The global's unit, or the body we are on where no global is kept.
+    fn get(&self) -> Option<(&ObjectStore, Option<&crate::units::vehicle::Vehicle>)> {
+        let named = self
+            .global
+            .as_ref()
+            .and_then(|g| self.index.as_ref()?.0.get(&g.0).copied());
+        let unit = named.or_else(|| self.embodied.single().ok())?;
+        self.units.get(unit).ok()
+    }
+}
+
+/// Whether the active mover names no unit in view, where an input verb returns at once (`0x5fbbed`,
+/// `0x5fbfa6`, `0x5fab14`).
+fn no_mover(
+    global: Option<&crate::units::vehicle::MoverGlobal>,
+    index: Option<&benilla_session::net::GuidIndex>,
+) -> bool {
+    global.is_some_and(|g| g.0 == 0 || index.is_some_and(|i| !i.0.contains_key(&g.0)))
+}
+
 /// The sync's head (`0x5fbbc0`) over the input `word`, the mover's gates and its flags; with
 /// `allowed` false (`0x73c611`) the mover may neither move nor turn. `None` with no mover to
 /// steer, where the sync returns at once (`0x5fbbed`).
@@ -103,19 +140,18 @@ fn plan(
     binds: Res<BindingsState>,
     mut player: ResMut<Player>,
     rig: Option<Res<CameraControl>>,
-    mover: Query<(&ObjectStore, Option<&crate::vehicle::Vehicle>), With<Embodied>>,
-    mode: Option<Res<crate::auto_combat::CombatModeFlags>>,
-    global: Option<Res<crate::vehicle::MoverGlobal>>,
-    tables: Option<Res<crate::vehicle::VehicleTables>>,
-    aim: Option<Res<crate::vehicle::VehicleAim>>,
-    hold: crate::vehicle::MoverHold,
+    mover: MoverUnit,
+    mode: Option<Res<crate::spell::auto_combat::CombatModeFlags>>,
+    tables: Option<Res<crate::units::vehicle::VehicleTables>>,
+    aim: Option<Res<crate::units::vehicle::VehicleAim>>,
+    hold: crate::units::vehicle::MoverHold,
 ) -> Option<Head> {
-    if global.is_some_and(|g| g.0 == 0) {
+    if no_mover(mover.global.as_deref(), mover.index.as_deref()) {
         return None;
     }
     // The active player's far-sight bit, as the far-sight toggle left it (`0x5fa0ad`).
-    let remote_view = mode.is_some_and(|m| m.0 & crate::auto_combat::MODE_FAR_SIGHT != 0);
-    let unit = mover.single().ok();
+    let remote_view = mode.is_some_and(|m| m.0 & crate::spell::auto_combat::MODE_FAR_SIGHT != 0);
+    let unit = mover.get();
     let (may_move, may_turn) = gates_of(&player, unit.map(|u| u.0), remote_view, &hold)?;
     // The move emitter forces forward on the mover's `UNIT_FIELD_FLAGS_2` `0x40` (`0x5fae81`-
     // `0x5fae8f`) or its vehicle that cannot stop (`0x74bb90` at `0x5fae93`), reading no key.
@@ -170,8 +206,8 @@ fn plan(
 /// cannot stop (`0x74bb90`), afloat read off the movement block's own word (`0x74bbab`).
 fn forced_of(
     player: &Player,
-    unit: Option<(&ObjectStore, Option<&crate::vehicle::Vehicle>)>,
-    tables: Option<&crate::vehicle::VehicleTables>,
+    unit: Option<(&ObjectStore, Option<&crate::units::vehicle::Vehicle>)>,
+    tables: Option<&crate::units::vehicle::VehicleTables>,
 ) -> bool {
     unit.is_some_and(|(store, vehicle)| {
         let vehicle_flags = vehicle.and_then(|v| Some(tables?.vehicle(v.id)?.flags));
@@ -188,10 +224,10 @@ fn forced_of(
 /// [`forced_of`] on the world as it stands.
 fn forced_now(
     player: Res<Player>,
-    mover: Query<(&ObjectStore, Option<&crate::vehicle::Vehicle>), With<Embodied>>,
-    tables: Option<Res<crate::vehicle::VehicleTables>>,
+    mover: MoverUnit,
+    tables: Option<Res<crate::units::vehicle::VehicleTables>>,
 ) -> bool {
-    forced_of(&player, mover.single().ok(), tables.as_deref())
+    forced_of(&player, mover.get(), tables.as_deref())
 }
 
 /// What one emitter does with its direction.
@@ -323,15 +359,15 @@ fn refused_step(bit: i8, stop: MoveEvent, sends: bool) -> Step {
 
 /// The clock now (`0x86ae20`).
 fn clock_now(world: &World) -> u32 {
-    crate::async_clock::now(world)
+    crate::host::async_clock::now(world)
 }
 
 /// The time a verb's call carries: the input event being handled, or the last one handled for a
 /// call outside an input event (`0xb499a4` read at `0x5fc216`,
-/// [`crate::async_clock::InputEventTime`]).
+/// [`crate::host::async_clock::InputEventTime`]).
 pub(crate) fn input_time(world: &World) -> u32 {
     world
-        .get_resource::<crate::async_clock::InputEventTime>()
+        .get_resource::<crate::host::async_clock::InputEventTime>()
         .map_or(0, |t| t.0)
 }
 
@@ -367,7 +403,7 @@ fn emit(world: &mut World, ch: Channel, h: &Head, legs: (bool, bool), step: fn(i
         }
     }
     if afk {
-        crate::ui_chat::input::clear_afk(world, false);
+        crate::windows::chat::input::clear_afk(world, false);
     }
     let Some(bit) = world
         .get_resource_mut::<Player>()
@@ -398,7 +434,7 @@ fn apply(world: &mut World, ch: Channel, step: Step, time: u32, h: &Head, report
     };
     if clears {
         end_auto_move(world);
-        crate::ui_loot::close_on_move_start_now(world);
+        crate::windows::loot::close_on_move_start_now(world);
     }
     let mut started_plain = false;
     let mut stopped_pitch = false;
@@ -419,19 +455,19 @@ fn apply(world: &mut World, ch: Channel, step: Step, time: u32, h: &Head, report
         *player.synced.bit(ch) = bit;
     }
     if started_plain {
-        if let Some(mut aim) = world.get_resource_mut::<crate::vehicle::VehicleAim>() {
+        if let Some(mut aim) = world.get_resource_mut::<crate::units::vehicle::VehicleAim>() {
             aim.clear_stored();
         }
         let pitch = world
             .get_resource::<Player>()
             .map_or(0.0, |p| p.driven.block.pitch);
-        crate::vehicle::report_angle(world, pitch);
+        crate::units::vehicle::report_angle(world, pitch);
     }
     if stopped_pitch && report_stop {
         let pitch = world
             .get_resource::<Player>()
             .map_or(0.0, |p| p.driven.block.pitch);
-        crate::vehicle::report_angle(world, pitch);
+        crate::units::vehicle::report_angle(world, pitch);
     }
 }
 
@@ -536,7 +572,7 @@ pub(crate) fn deactivate_sync(world: &mut World) {
 /// [`sync_at_site`] at `time`: a flight report's sync runs at the executor's time (`0x741659`,
 /// its time pushed at `0x741651`).
 pub(crate) fn sync_at(world: &mut World, allowed: bool, time: u32) {
-    crate::script_calls::in_call_step(world, |world| run_sync(world, allowed, time));
+    crate::ui_host::script_calls::in_call_step(world, |world| run_sync(world, allowed, time));
 }
 
 /// The input's stop at `time` (`0x5fbf10`): the held move, turn and autorun bits let go and synced
@@ -551,7 +587,7 @@ pub(crate) fn stop_input(world: &mut World, time: u32) {
         .get_resource::<BindingsState>()
         .map_or(0, |b| b.control_word());
     let autorun = world.get_resource::<Player>().is_some_and(|p| p.autorun);
-    crate::script_calls::in_call_step(world, |world| {
+    crate::ui_host::script_calls::in_call_step(world, |world| {
         if held & stopped != 0 || autorun {
             sync_word(world, true, Word::Stopped, time);
             if let Some(mut player) = world.get_resource_mut::<Player>() {
@@ -566,6 +602,14 @@ pub(crate) fn stop_input(world: &mut World, time: u32) {
 /// (`0x6ef540`, `0x6ef5a0`), not raised to the last update as a sync's events are (`0x5fbc3f`).
 pub(crate) fn queue_leave(world: &mut World, to: Option<(u64, u8)>, time: u32) {
     queue_at(world, MoveEvent::LeaveVehicle { to }, time);
+}
+
+/// A cast's move stop on the mover's queue at `time` (`0x80b4de` -> `0x6ecde0`), behind the
+/// passenger stop's re-pressed start: in the input pass 12340's frame time is past the last update,
+/// which ours can trail, so it is raised with the syncs' (`0x5fbc29`). The held input's bits stay.
+pub(crate) fn queue_stop(world: &mut World, time: u32) {
+    let time = raised(world, time);
+    queue_at(world, MoveEvent::Stop, time);
 }
 
 /// The input's halted bits clear (`0x5f95e0`), the move, strafe, turn and pitch, so the next sync
@@ -596,7 +640,7 @@ impl super::movement_net::StreamHost for World {
 /// clear with its stop leg (`0x72aefc`, `0x72d1e9`), then an open loot's close (`0x523640`).
 pub(crate) fn server_moves_mover(world: &mut World, guid: u64, what: &str) {
     let own = world
-        .get_resource::<crate::net::SelfGuid>()
+        .get_resource::<benilla_session::net::SelfGuid>()
         .and_then(|g| g.0);
     let mover = world
         .get_resource::<Player>()
@@ -605,17 +649,14 @@ pub(crate) fn server_moves_mover(world: &mut World, guid: u64, what: &str) {
     if mover != Some(guid) {
         return;
     }
-    let tracking = world
-        .get_resource::<FollowState>()
-        .is_some_and(|f| f.guid.is_some())
-        || world
-            .get_resource::<Approach>()
-            .is_some_and(Approach::active);
-    if let (true, Some(player)) = (tracking, world.get_resource::<Player>()) {
+    if let (true, Some(player)) = (tracking(world), world.get_resource::<Player>()) {
         super::move_trace::auto_move(what, player.pos, player.pos);
     }
     end_auto_move(world);
-    crate::script_calls::in_call_step(world, crate::ui_loot::close_on_move_start_now);
+    crate::ui_host::script_calls::in_call_step(
+        world,
+        crate::windows::loot::close_on_move_start_now,
+    );
 }
 
 /// The walk's tracking bits as the world frame's idle's tracking tick left them (`0x7317a0` at
@@ -635,13 +676,7 @@ pub(super) fn sync_tracking_bits(world: &mut World) {
         return;
     };
     let (walk, turn) = (was.0 != now.0, was.1 != now.1);
-    let tracking = world
-        .get_resource::<FollowState>()
-        .is_some_and(|f| f.guid.is_some())
-        || world
-            .get_resource::<Approach>()
-            .is_some_and(Approach::active);
-    if !tracking {
+    if !tracking(world) {
         stop_leg(world, walk && was.0, turn);
         return;
     }
@@ -661,8 +696,8 @@ pub(super) fn sync_tracking_bits(world: &mut World) {
 /// queues the start (`0x6ecb50` at `0x72e669`).
 fn auto_move_walk_start(world: &mut World) {
     sync_at_site(world, true);
-    crate::script_calls::in_call_step(world, |world| {
-        crate::ui_loot::close_on_move_start_now(world);
+    crate::ui_host::script_calls::in_call_step(world, |world| {
+        crate::windows::loot::close_on_move_start_now(world);
         let time = raised(world, clock_now(world));
         queue_at(world, MoveEvent::Start { forward: true }, time);
     });
@@ -674,7 +709,7 @@ fn gates_of(
     player: &Player,
     store: Option<&ObjectStore>,
     remote_view: bool,
-    hold: &crate::vehicle::MoverHold,
+    hold: &crate::units::vehicle::MoverHold,
 ) -> Option<(bool, bool)> {
     if !player.active || player.detached {
         return None;
@@ -747,19 +782,28 @@ impl Synced {
 /// bit set that first holds both mouse channels (`0x5fa2bc`), past its gate (`0x5fa110`): a mover
 /// that may turn, under the turn bit (`[ic+4] & 0x2000001`), standing, takes the camera's facing
 /// and the aim's pitch through their sets at the sync's own clock read (`0x6025aa`).
-fn face_body_to_camera(
-    clock: crate::async_clock::AsyncClock,
-    mut player: ResMut<Player>,
+fn face_body_to_camera(world: &mut World) {
+    let Ok(Some(turned)) = world.run_system_cached(camera_sync) else {
+        return;
+    };
+    super::controller::close_loot_for_pitch_set(world, turned);
+    let _ = world.run_system_cached_with(super::controller::look_sets, turned);
+}
+
+/// [`face_body_to_camera`]'s sync, past its gate.
+fn camera_sync(
+    clock: crate::host::async_clock::AsyncClock,
+    player: Res<Player>,
     rig: Option<ResMut<CameraControl>>,
     binds: Option<Res<BindingsState>>,
     mut cam: Query<&mut super::FlyCam>,
     mover: Query<&ObjectStore, With<Embodied>>,
-    mode: Option<Res<crate::auto_combat::CombatModeFlags>>,
-    mut live: crate::vehicle::LiveAim,
-    mut commands: Commands,
-) {
+    mode: Option<Res<crate::spell::auto_combat::CombatModeFlags>>,
+    live: crate::units::vehicle::LiveAim,
+    options: Res<super::camera_dynamics::CameraOptions>,
+) -> Option<super::controller::Turned> {
     let (Some(mut rig), Ok(store), Ok(mut cam)) = (rig, mover.single(), cam.single_mut()) else {
-        return;
+        return None;
     };
     // The precondition (`0x5fa060` at `0x5fa11b`): the far-sight latch (`0x5fa0ad`) and a path
     // without `0x400` (`0x5fa08e`) refuse it.
@@ -767,7 +811,7 @@ fn face_body_to_camera(
         dead: store.0.unit_is_dead(),
         view_is_out: super::state::view_is_out(
             player.foreign_mover.is_none(),
-            mode.is_some_and(|m| m.0 & crate::auto_combat::MODE_FAR_SIGHT != 0),
+            mode.is_some_and(|m| m.0 & crate::spell::auto_combat::MODE_FAR_SIGHT != 0),
         ),
         vehicle: live.hold.gates(&player),
     };
@@ -777,7 +821,7 @@ fn face_body_to_camera(
     let turn_bit =
         rig.world_mouse.scripted() || binds.is_some_and(|b| b.pressed(Input::TurnOrAction));
     if !(may_turn && turn_bit && standing) {
-        return;
+        return None;
     }
     // The mover's vehicle facts at the sync (`0x6023d0`): its facing clamp (`0x71c1e0`) and its
     // pitch route (`0x5fbe70` at `0x6025f4`) read the mover now.
@@ -786,15 +830,23 @@ fn face_body_to_camera(
     let facing = super::camera::body_facing_from_camera(&mut rig, &mut cam);
     let sync = super::camera::LookSync {
         facing,
-        aim_pitch: cam.pitch + rig.smart_pivot.bias(),
+        aim_pitch: super::camera::limit_sync_pitch(
+            cam.pitch + rig.smart_pivot.bias(),
+            player.auto_forward || player.auto_turning,
+            Some(store),
+            &rig,
+            &options,
+        ),
         at: clock.now(),
         held_pitch_delta: 0.0,
     };
-    let mut angles = crate::vehicle::Angles::new();
-    super::controller::apply_look_sync(&mut player, &sync, true, vehicle, &mut live, &mut angles);
-    for angle in angles {
-        commands.queue(move |world: &mut World| crate::vehicle::raise_angle(world, angle));
-    }
+    Some(super::controller::Turned {
+        sync,
+        at: sync.at,
+        vehicle,
+        turns_body: true,
+        moved: false,
+    })
 }
 
 /// The committed stand state is not standing.
@@ -819,22 +871,33 @@ pub(crate) fn end_auto_move(world: &mut World) {
     drop_auto_move(world, false);
 }
 
+/// The clear a facing or pitch set of our mover runs ahead of its event (`0x72ea86`, `0x72eb06`:
+/// `0x7272c0(0, 1)`), with anything tracked (`0x72ea6e`). The walk's own sets hold it off (bit
+/// `0x1` of `0xca1200`: `0x73161a`, `0x72ed5d`), so steering does not call this.
+pub(crate) fn set_ends_auto_move(world: &mut World) {
+    if tracking(world) {
+        end_auto_move(world);
+    }
+}
+
+/// A follow or a Click to Move walk is on (`[0xca11f4]` not `0xd`).
+fn tracking(world: &World) -> bool {
+    world
+        .get_resource::<FollowState>()
+        .is_some_and(|f| f.guid.is_some())
+        || world
+            .get_resource::<Approach>()
+            .is_some_and(Approach::active)
+}
+
 /// The tracking clear (`0x7272c0`) with its stop leg, `face` its first flag: on the active mover
 /// with an auto-move on, a follow's `AUTOFOLLOW_END` (`0x727306`), then with `face` and the tracked
 /// object in view the turn bit's set (`0x5fbe10` at `0x727379`, the sync at `0x5fbe64`; the facing
 /// global it writes at `0x727360` has no state here), then the stop leg ([`stop_leg`]).
 pub(crate) fn drop_auto_move(world: &mut World, face: bool) {
     let faces = face && tracked_in_view(world);
-    let ended = world
-        .get_resource_mut::<FollowState>()
-        .is_some_and(|mut f| f.stop());
-    if ended {
+    if crate::windows::follow::end_follow(world) {
         info!("follow: ended by the tracking clear");
-        crate::script_calls::in_call_step(world, |world| {
-            world
-                .get_resource_or_init::<UiEvents>()
-                .fire("AUTOFOLLOW_END", Vec::new());
-        });
     }
     if let Some(mut approach) = world.get_resource_mut::<Approach>() {
         if approach.active() {
@@ -865,7 +928,7 @@ fn tracked_in_view(world: &World) -> bool {
         .get_resource::<FollowState>()
         .and_then(|f| f.guid)
         .or_else(|| world.get_resource::<Approach>().and_then(Approach::tracked));
-    let index = world.get_resource::<crate::net::GuidIndex>();
+    let index = world.get_resource::<benilla_session::net::GuidIndex>();
     guid.is_some_and(|g| index.is_some_and(|i| i.0.contains_key(&g)))
 }
 
@@ -887,7 +950,7 @@ pub(super) fn stop_leg(world: &mut World, walked: bool, turned: bool) {
                     != 0
         });
         if stops {
-            crate::script_calls::in_call_step(world, |world| {
+            crate::ui_host::script_calls::in_call_step(world, |world| {
                 let time = raised(world, clock_now(world));
                 queue_at(world, MoveEvent::Stop, time);
             });
@@ -932,7 +995,7 @@ pub(crate) fn start(world: &mut World, input: benilla_ui::script::HeldInput) {
     binds.apply_script_input(benilla_ui::script::BindingInput::Start(input));
     if !was_mouse && mouse_bits(world) {
         free_look_enabled(world);
-        crate::ui_script::mouse_mode_relative(world);
+        crate::ui_host::script::mouse_mode_relative(world);
     }
     let now_both = !was_both && both_held(world);
     if !was_set && now_both {
@@ -988,7 +1051,7 @@ pub(crate) fn stop(world: &mut World, input: benilla_ui::script::BindingInput) {
 /// `0x5fa569`).
 pub(crate) fn last_mouse_bit_cleared(world: &mut World, keep: bool) {
     super::camera::free_look_disabled_in_call(world, keep);
-    crate::ui_script::mouse_mode_normal(world);
+    crate::ui_host::script::mouse_mode_normal(world);
 }
 
 /// The input control's world enter (`0x5fac60`): the whole word clears at the clock it read
@@ -998,7 +1061,7 @@ pub(crate) fn last_mouse_bit_cleared(world: &mut World, keep: bool) {
 /// action for an armed press that is no drag at that time (`0x5f9600` at `0x5fa668`, `0x4f7880` at
 /// `0x5fa68d`); an empty word clears nothing (`0x5fa463`).
 pub(crate) fn world_enter_clear(world: &mut World) {
-    let now = crate::async_clock::now(world);
+    let now = crate::host::async_clock::now(world);
     let was_mouse = mouse_bits(world);
     if let Some(mut state) = world.get_resource_mut::<BindingsState>() {
         state.clear_held();
@@ -1071,7 +1134,7 @@ pub(crate) fn mouselook(world: &mut World, on: bool) {
     }
     if on && !was_mouse {
         free_look_enabled(world);
-        crate::ui_script::mouse_mode_relative(world);
+        crate::ui_host::script::mouse_mode_relative(world);
     }
     if on && !was_both && both_held(world) {
         sync_both_channels(world);
@@ -1092,11 +1155,12 @@ pub(crate) fn jump(world: &mut World) {
     let can = world
         .run_system_cached(
             |player: Res<Player>,
-             global: Option<Res<crate::vehicle::MoverGlobal>>,
+             global: Option<Res<crate::units::vehicle::MoverGlobal>>,
+             index: Option<Res<benilla_session::net::GuidIndex>>,
              mover: Query<&ObjectStore, With<Embodied>>,
-             hold: crate::vehicle::MoverHold| {
+             hold: crate::units::vehicle::MoverHold| {
                 // The mover the global names, or nothing to jump (`0x5fbfa6`).
-                if global.is_some_and(|g| g.0 == 0) {
+                if no_mover(global.as_deref(), index.as_deref()) {
                     return None;
                 }
                 let Ok(store) = mover.single() else {
@@ -1106,7 +1170,7 @@ pub(crate) fn jump(world: &mut World) {
                 let gate = MoverInput {
                     dead: store.0.unit_is_dead(),
                     // The hold alone (`0x5fc01e`): its vehicle refuses a passenger no jump.
-                    vehicle: crate::vehicle::VehicleGates {
+                    vehicle: crate::units::vehicle::VehicleGates {
                         held: hold.gates(&player).held,
                         ..Default::default()
                     },
@@ -1127,7 +1191,7 @@ pub(crate) fn jump(world: &mut World) {
     if seated(world) {
         super::posture::set_stand(world, 0);
     }
-    crate::ui_chat::input::clear_afk(world, false);
+    crate::windows::chat::input::clear_afk(world, false);
     let time = input_time(world);
     if can_fly {
         if let Some(mut player) = world.get_resource_mut::<Player>() {
@@ -1135,7 +1199,7 @@ pub(crate) fn jump(world: &mut World) {
         }
         return;
     }
-    crate::ui_loot::close_on_move_start_now(world);
+    crate::windows::loot::close_on_move_start_now(world);
     let Ok((press, unit)) = world.run_system_cached(jump_core) else {
         return;
     };
@@ -1144,9 +1208,12 @@ pub(crate) fn jump(world: &mut World) {
         super::vertical::JumpPress::Eaten => {}
         super::vertical::JumpPress::Flourish => {
             if let Some(unit) = unit {
-                world.write_message(crate::creature_anim::MountFlourish { unit });
+                world.write_message(crate::units::creature_anim::MountFlourish { unit });
             }
-            crate::ui_items::watch::send_now(world, crate::net::ClientCommand::MountSpecial);
+            crate::windows::items::watch::send_now(
+                world,
+                benilla_session::net::ClientCommand::MountSpecial,
+            );
         }
     }
 }
@@ -1158,7 +1225,7 @@ pub(crate) fn jump(world: &mut World) {
 fn jump_core(
     player: Res<Player>,
     mover: Query<(Entity, &ObjectStore), With<Embodied>>,
-    creatures: Option<Res<crate::entities::Creatures>>,
+    creatures: Option<Res<crate::units::entities::Creatures>>,
 ) -> (super::vertical::JumpPress, Option<Entity>) {
     let unit = mover.single().ok();
     let mount_display = unit.map_or(0, |(_, s)| s.0.unit_mount_display_id());
@@ -1169,9 +1236,11 @@ fn jump_core(
         can_fly: player.modes.can_fly,
         moving,
         turning,
-        deep: player
-            .liquid_surface
-            .is_some_and(|s| s - player.pos.y > player.collision_height.0 * 0.5),
+        deep: crate::units::creature_anim::net::deep_in_liquid(
+            player.liquid_surface,
+            player.pos.y,
+            player.collision_height.0,
+        ),
     });
     (press, unit.map(|(e, _)| e))
 }
@@ -1190,11 +1259,12 @@ pub(crate) fn toggle_autorun(world: &mut World, on: bool) {
 pub(crate) fn toggle_run(world: &mut World) {
     let Ok(Some(walking)) = world.run_system_cached(
         |player: Res<Player>,
-         global: Option<Res<crate::vehicle::MoverGlobal>>,
+         global: Option<Res<crate::units::vehicle::MoverGlobal>>,
+         index: Option<Res<benilla_session::net::GuidIndex>>,
          mover: Query<&ObjectStore, With<Embodied>>,
-         hold: crate::vehicle::MoverHold| {
+         hold: crate::units::vehicle::MoverHold| {
             // The mover the global names, or nothing to toggle (`0x5fab14`).
-            if global.is_some_and(|g| g.0 == 0) {
+            if no_mover(global.as_deref(), index.as_deref()) {
                 return None;
             }
             let dead = mover.single().is_ok_and(|s| s.0.unit_is_dead());
@@ -1237,6 +1307,43 @@ mod tests {
         }
     }
 
+    /// The jump key's deep test (`0x72ec79` -> `0x718a20`) reads the level the last tick stored
+    /// and the feet unrounded: a still rider whose depth is over half its height by less than an
+    /// f32 can hold has its press eaten, not flourished.
+    #[test]
+    fn the_jump_key_s_deep_test_reads_the_depth_unrounded() {
+        use bevy::ecs::system::RunSystemOnce;
+        let field = benilla_protocol::field::FIELD_UNIT_MOUNTDISPLAYID;
+        let press = |feet: f32| {
+            let mut world = World::new();
+            world.insert_resource(Player {
+                liquid_surface: Some(f32::from_bits(0x3fa9_4251)),
+                pos: Vec3::new(0.0, feet, 0.0),
+                collision_height: crate::units::entities::CollisionHeight(2.031),
+                ..Player::default()
+            });
+            world.spawn((
+                Embodied,
+                ObjectStore(benilla_protocol::messages::ObjectFields::from_pairs(&[(
+                    field, 14,
+                )])),
+            ));
+            world.run_system_once(jump_core).unwrap().0
+        };
+        let feet = f32::from_bits(0x3e9d_19a7);
+        use super::super::vertical::JumpPress;
+        assert_eq!(
+            press(feet),
+            JumpPress::Eaten,
+            "1.01549997926 over 1.01549994946"
+        );
+        assert_eq!(
+            press(feet.next_up()),
+            JumpPress::Flourish,
+            "a hair higher, not deep"
+        );
+    }
+
     /// The forced run reads afloat off the movement block's own word (`0x74bbab`), so a vehicle
     /// that runs on only afloat (its record's `0x100`) runs from the pass it takes off in, ahead of
     /// the body's mirrors the frame's end refreshes.
@@ -1252,9 +1359,9 @@ mod tests {
                 ..Default::default()
             },
         );
-        let tables = crate::vehicle::VehicleTables::of_catalog(cat);
+        let tables = crate::units::vehicle::VehicleTables::of_catalog(cat);
         let store = ObjectStore(benilla_protocol::messages::ObjectFields::default());
-        let vehicle = crate::vehicle::Vehicle {
+        let vehicle = crate::units::vehicle::Vehicle {
             id: 1,
             raw_facing: 0.0,
         };
@@ -1414,7 +1521,7 @@ mod tests {
         use benilla_ui::script::BindingInput;
         // The key event's time, as its dispatch stores it (`0xb499a4` at `0x4943e2`).
         let now = clock_now(world);
-        world.insert_resource(crate::async_clock::InputEventTime(now));
+        world.insert_resource(crate::host::async_clock::InputEventTime(now));
         if down {
             start(world, input);
         } else {
@@ -1445,8 +1552,8 @@ mod tests {
         assert_eq!(
             kinds,
             [
-                Sent::Move(crate::net::MoveKind::StartForward),
-                Sent::Move(crate::net::MoveKind::Stop)
+                Sent::Move(benilla_session::net::MoveKind::StartForward),
+                Sent::Move(benilla_session::net::MoveKind::Stop)
             ]
         );
     }
@@ -1457,8 +1564,8 @@ mod tests {
     /// (`0x6ef870`).
     #[test]
     fn a_take_off_reports_set_fly_then_the_ascent_in_one_pass() {
-        use crate::net::MoveKind;
         use benilla_movement::flags as mf;
+        use benilla_session::net::MoveKind;
         let mut world = world_at(1000);
         {
             let mut p = world.resource_mut::<Player>();
@@ -1486,7 +1593,7 @@ mod tests {
         assert!(ran[0]
             .status
             .flags
-            .intersects(crate::creature_anim::move_flags::FLYING));
+            .intersects(crate::units::creature_anim::move_flags::FLYING));
         assert_eq!(
             player.driven.block.flags & (mf::FLYING | mf::ASCENDING),
             mf::FLYING | mf::ASCENDING
@@ -1520,9 +1627,12 @@ mod tests {
                 .map(|o| (o.kind, o.status.time))
                 .collect::<Vec<_>>(),
             [
-                (Sent::Move(crate::net::MoveKind::StartForward), Some(1003)),
                 (
-                    Sent::Move(crate::net::MoveKind::StartStrafeLeft),
+                    Sent::Move(benilla_session::net::MoveKind::StartForward),
+                    Some(1003)
+                ),
+                (
+                    Sent::Move(benilla_session::net::MoveKind::StartStrafeLeft),
                     Some(1003)
                 )
             ]
@@ -1560,5 +1670,22 @@ mod tests {
         key(&mut world, benilla_ui::script::HeldInput::MoveForward, true);
         let queued = world.resource_mut::<Player>().driven.queue.take();
         assert_eq!(queued[0].time, 1000);
+    }
+
+    /// A cast's stop behind a passenger's input stop (`0x80b4d0`, `0x80b4de`): with forward held and
+    /// the frame's time behind the last update, it still runs after the re-pressed start.
+    #[test]
+    fn a_casts_stop_runs_behind_the_re_pressed_start() {
+        let mut world = world_at(900);
+        key(&mut world, benilla_ui::script::HeldInput::MoveForward, true);
+        world.resource_mut::<Player>().driven.queue.take();
+        world.resource_mut::<Player>().driven.last_ms = Some(1000);
+        stop_input(&mut world, 900);
+        queue_stop(&mut world, 900);
+        let queued = world.resource_mut::<Player>().driven.queue.take();
+        assert_eq!(
+            queued.iter().map(|q| q.event).collect::<Vec<_>>(),
+            [MoveEvent::Stop, FWD, MoveEvent::Stop]
+        );
     }
 }

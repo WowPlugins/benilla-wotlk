@@ -58,6 +58,7 @@ pub(crate) fn read_movement_info_wotlk(r: &mut impl Read) -> io::Result<Movement
             pos,
             orientation,
             seat: read_u8(r)? as i8,
+            time: TransportTime::default(),
         };
         if flags2 & FLAG2_INTERPOLATED_MOVEMENT != 0 {
             let _transport_time_2 = read_u32_le(r)?;
@@ -248,9 +249,14 @@ impl SplineMode {
 /// The variants beyond `Pose` name the opcodes a receiver tells apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RelayVerb {
-    /// Every other relay (start, stop, strafe, turn, swim, land, facing, modes, knockback).
+    /// A start or stop of a move, a strafe, a turn, a swim or an ascent.
     #[default]
     Pose,
+    /// `MSG_MOVE_SET_RUN_MODE` and `MSG_MOVE_SET_WALK_MODE` (`0x6f10d0`).
+    RunMode,
+    /// A relay that is its status alone: the pitch starts and stop, the facing and pitch sets, the
+    /// fall landing, the slow fall and the knockback.
+    Status,
     /// `MSG_MOVE_JUMP`: the relay's jump (`0x6f0dd0`) starts the jump on the unit.
     Jump,
     /// `MSG_MOVE_HEARTBEAT`, the periodic mid-move pulse. Both reference blends apply to it; the
@@ -266,8 +272,9 @@ pub enum RelayVerb {
     Root(bool),
     /// `MSG_MOVE_SET_*_SPEED` and `MSG_MOVE_SET_COLLISION_HGT`: the value rides its own event, and
     /// the active mover takes that value alone, never the pose (`0x7406da`, `0x74072c`).
-    /// It owes no ack (`0x6edb80` for the run speed, `0x6ee7b0` for the height).
-    Value,
+    /// It owes no ack (`0x6edb80` for the run speed, `0x6ee7b0` for the height). The speed it
+    /// sets, `None` for the height.
+    Value(Option<SpeedKind>),
     /// `MSG_MOVE_UPDATE_CAN_TRANSITION_BETWEEN_SWIM_AND_FLY`: the second flags word's swim-to-fly
     /// bit, set or cleared on the unit (`0x6ef1f5`-`0x6ef20a`).
     SwimFlyTransition(bool),
@@ -298,7 +305,24 @@ impl RelayVerb {
             op::MSG_MOVE_UPDATE_CAN_TRANSITION_BETWEEN_SWIM_AND_FLY => {
                 Self::SwimFlyTransition(flags2 & FLAG2_CAN_TRANSITION_BETWEEN_SWIM_AND_FLY != 0)
             }
-            _ => Self::Pose,
+            op::MSG_MOVE_SET_RUN_MODE | op::MSG_MOVE_SET_WALK_MODE => Self::RunMode,
+            op::MSG_MOVE_START_FORWARD
+            | op::MSG_MOVE_START_BACKWARD
+            | op::MSG_MOVE_STOP
+            | op::MSG_MOVE_START_STRAFE_LEFT
+            | op::MSG_MOVE_START_STRAFE_RIGHT
+            | op::MSG_MOVE_STOP_STRAFE
+            | op::MSG_MOVE_START_TURN_LEFT
+            | op::MSG_MOVE_START_TURN_RIGHT
+            | op::MSG_MOVE_STOP_TURN
+            | op::MSG_MOVE_START_SWIM
+            | op::MSG_MOVE_STOP_SWIM
+            | op::MSG_MOVE_START_SWIM_CHEAT
+            | op::MSG_MOVE_STOP_SWIM_CHEAT
+            | op::MSG_MOVE_START_ASCEND
+            | op::MSG_MOVE_STOP_ASCEND
+            | op::MSG_MOVE_START_DESCEND => Self::Pose,
+            _ => Self::Status,
         }
     }
 }
@@ -331,6 +355,16 @@ pub struct TransportPose {
     /// The vehicle seat, `-1` (`0xff`) for none; a seated passenger's slot in its vehicle
     /// (`0x6ea1d0` reads it with the guid).
     pub seat: i8,
+    /// Filled as we send (`0x987140`); an incoming block's are read and dropped.
+    pub time: TransportTime,
+}
+
+/// The times of a transport block: the ridden transport's path clock, not the movement clock.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TransportTime {
+    pub now: u32,
+    /// The value before `now`, on the wire under `INTERPOLATED_MOVEMENT` (`0x400`).
+    pub previous: Option<u32>,
 }
 
 /// The body of every `MSG_MOVE_*`, in both directions, and of the teleport ack.
@@ -359,7 +393,8 @@ impl MovementInfo {
     /// `[packed mover guid][MovementInfo]` in 3.3.5a's layout, the shape every client movement
     /// packet opens with and [`read_movement_info_wotlk`] reads back after the guid. AzerothCore
     /// drops a packet whose guid is not the mover (`MovementHandler.cpp`, `HandleMovementOpcodes`).
-    /// Both flag words go out as held; the transport time is the move's own, and the seat is `-1`, no vehicle seat.
+    /// Both flag words go out as held, but `INTERPOLATED_MOVEMENT`, which the transport block's
+    /// second time sets (`0x987140`).
     pub(super) fn write(&self, mover: u64, w: &mut Vec<u8>) {
         crate::wire::write_packed_guid(mover, w).expect("a Vec write cannot fail");
         self.write_body(w);
@@ -368,8 +403,16 @@ impl MovementInfo {
     /// The `MovementInfo` alone, as an ack carries it after its own guid and counter.
     pub(super) fn write_body(&self, w: &mut Vec<u8>) {
         let flags = self.flags;
+        let second = self
+            .transport
+            .filter(|_| flags.contains(mf::ON_TRANSPORT))
+            .and_then(|t| t.time.previous);
+        let mut flags2 = self.flags2 & !FLAG2_INTERPOLATED_MOVEMENT;
+        if second.is_some() {
+            flags2 |= FLAG2_INTERPOLATED_MOVEMENT;
+        }
         w.extend_from_slice(&flags.bits().to_le_bytes());
-        w.extend_from_slice(&self.flags2.to_le_bytes());
+        w.extend_from_slice(&flags2.to_le_bytes());
         w.extend_from_slice(&self.timestamp.to_le_bytes());
         w.extend_from_slice(&self.position.x.to_le_bytes());
         w.extend_from_slice(&self.position.y.to_le_bytes());
@@ -386,14 +429,18 @@ impl MovementInfo {
                 },
                 orientation: 0.0,
                 seat: -1,
+                time: TransportTime::default(),
             });
             crate::wire::write_packed_guid(t.guid, w).expect("a Vec write cannot fail");
             w.extend_from_slice(&t.pos.x.to_le_bytes());
             w.extend_from_slice(&t.pos.y.to_le_bytes());
             w.extend_from_slice(&t.pos.z.to_le_bytes());
             w.extend_from_slice(&t.orientation.to_le_bytes());
-            w.extend_from_slice(&self.timestamp.to_le_bytes());
+            w.extend_from_slice(&t.time.now.to_le_bytes());
             w.push(t.seat as u8);
+            if let Some(previous) = second {
+                w.extend_from_slice(&previous.to_le_bytes());
+            }
         }
         if flags.intersects(mf::SWIMMING | mf::FLYING)
             || self.flags2 & FLAG2_ALWAYS_ALLOW_PITCHING != 0
@@ -472,6 +519,53 @@ mod tests {
         assert_eq!(bytes, want);
     }
 
+    /// A deck report: the block's own time, not the packet's, between the facing and the seat, and
+    /// the previous one behind the seat under `INTERPOLATED_MOVEMENT` (`0x4f4f96`-`0x4f4fbb`).
+    #[test]
+    fn a_deck_report_carries_the_transports_times_and_the_second_under_its_flag() {
+        let mut mi = info(mf::ON_TRANSPORT);
+        mi.transport = Some(TransportPose {
+            guid: 0x1f,
+            pos: Vector3d {
+                x: 1.0,
+                y: 2.0,
+                z: 3.0,
+            },
+            orientation: 0.5,
+            seat: -1,
+            time: TransportTime {
+                now: 7000,
+                previous: Some(6983),
+            },
+        });
+        let mut bytes = Vec::new();
+        mi.write(MOVER, &mut bytes);
+        #[rustfmt::skip]
+        let want: &[u8] = &[
+            0x03, 0xe9, 0x03,       // packed guid 0x3e9
+            0x00, 0x02, 0x00, 0x00, // flags: ON_TRANSPORT
+            0x00, 0x04,             // extra flags: INTERPOLATED_MOVEMENT
+            0x39, 0x30, 0x00, 0x00, // timestamp 12345
+            0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x40, 0x40,
+            0x00, 0x00, 0x00, 0x3F, // orientation
+            0x01, 0x1f,             // packed transport guid
+            0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x40, 0x40,
+            0x00, 0x00, 0x00, 0x3F, // transport facing
+            0x58, 0x1b, 0x00, 0x00, // transport time 7000
+            0xff,                   // seat
+            0x47, 0x1b, 0x00, 0x00, // second time 6983
+            0x2a, 0x00, 0x00, 0x00, // fall time 42
+        ];
+        assert_eq!(bytes, want);
+
+        // No second time: the extra flag is clear and the block ends at the seat.
+        mi.transport.as_mut().unwrap().time.previous = None;
+        let mut one = Vec::new();
+        mi.write(MOVER, &mut one);
+        assert_eq!(&one[7..9], &[0, 0]);
+        assert_eq!(one.len(), want.len() - 4);
+    }
+
     /// The word goes out and comes back as held: no bit is remapped.
     #[test]
     fn every_flag_bit_round_trips_as_is() {
@@ -533,6 +627,7 @@ mod tests {
             },
             orientation: 1.5,
             seat: 2,
+            time: Default::default(),
         });
         let (_, back, len) = round_trip(&riding);
         let (_, _, walking) = round_trip(&info(mf::NONE));

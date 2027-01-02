@@ -127,6 +127,9 @@ pub struct SpellDisplay {
     /// The category's `SpellCategory.dbc` flags carry `0x2`, matching every cooldown query
     /// (the cooldown info read); true only for wand Shoot's 351, whose swing sweeps the bar.
     pub category_wildcard: bool,
+    /// The category's `SpellCategory.dbc` flags carry `0x1`: its cooldown is scaled by the
+    /// main-hand weapon's delay / 1000 (`0x7fef60`).
+    pub category_weapon_speed: bool,
     /// `RecoveryTime` (column 29): the spell's own cooldown in ms.
     pub recovery_ms: u32,
     /// `InterruptFlags` (column 31): what breaks the cast; `0xf` on timed casts, `0x1` movement.
@@ -182,6 +185,8 @@ pub struct SpellDisplay {
     /// `CasterAuraState` (column 20): state n needs bit `1 << (n - 1)` of the caster's
     /// `UNIT_FIELD_AURASTATE`; 0 is none.
     pub caster_aura_state: u32,
+    /// `ExcludeCasterAuraState` (column 22, record `+0x58`): a state the caster must not hold.
+    pub exclude_caster_aura_state: u32,
     /// `CasterAuraSpell` (column 24): an aura the caster must have, through [`Self::difficulty_id`].
     pub caster_aura_spell: u32,
     /// `TargetAuraSpell` (column 25): an aura the target must have.
@@ -212,6 +217,10 @@ pub struct SpellDisplay {
     /// `RequiredAreasID` (column 224, signed): the `AreaGroup.dbc` row the caster must stand in,
     /// read only when positive.
     pub required_areas_id: i32,
+    /// `MinFactionID` and `MinReputation`: the faction, and the rank (0..=7) the caster's standing
+    /// with it must reach.
+    pub min_faction_id: u32,
+    pub min_reputation: u32,
     /// The `SpellShapeshiftForm.dbc` form: the first `SPELL_AURA_MOD_SHAPESHIFT` effect's
     /// `EffectMiscValue`, which the stance bar keys on.
     pub shapeshift_form: Option<u32>,
@@ -279,6 +288,9 @@ pub struct SpellDisplay {
     pub effect_bonus_multiplier: [f32; 3],
     /// `EffectPointsPerComboPoint[3]` (columns 119-121, float): `$b` prints it chopped.
     pub effect_points_per_combo_point: [f32; 3],
+    /// `EffectSpellClassMask[3][3]` (columns 122-130): each effect's three family-flag words,
+    /// matched against the asked spell's `SpellFamilyFlags` by `0x7fde80`/`0x7fdec0`.
+    pub effect_spell_class_mask: [[u32; 3]; 3],
     /// `EffectTriggerSpell[3]` (columns 116-118): each effect's triggered spell, 0 for none.
     pub effect_trigger_spell: [u32; 3],
     /// `EffectItemType[3]` (columns 107-109): the item a `SPELL_EFFECT_CREATE_ITEM` effect makes.
@@ -329,6 +341,7 @@ impl Default for SpellDisplay {
             dispel: 0,
             category: 0,
             category_wildcard: false,
+            category_weapon_speed: false,
             recovery_ms: 0,
             interrupt_flags: 0,
             aura_interrupt_flags: 0,
@@ -352,6 +365,7 @@ impl Default for SpellDisplay {
             stances_high: 0,
             stances_not: 0,
             caster_aura_state: 0,
+            exclude_caster_aura_state: 0,
             caster_aura_spell: 0,
             target_aura_spell: 0,
             exclude_caster_aura_spell: 0,
@@ -366,6 +380,8 @@ impl Default for SpellDisplay {
             equipped_item_inventory_type_mask: 0,
             requires_spell_focus: 0,
             required_areas_id: 0,
+            min_faction_id: 0,
+            min_reputation: 0,
             shapeshift_form: None,
             stance_bar_order: 0,
             active_icon: None,
@@ -399,6 +415,7 @@ impl Default for SpellDisplay {
             damage_multiplier: [0.0; 3],
             effect_bonus_multiplier: [0.0; 3],
             effect_points_per_combo_point: [0.0; 3],
+            effect_spell_class_mask: [[0; 3]; 3],
             effect_trigger_spell: [0; 3],
             effect_item_type: [0; 3],
             effect_misc_value: [0; 3],
@@ -534,6 +551,11 @@ impl SpellDisplay {
         self.attributes & ATTR_RANGED != 0
     }
 
+    /// `Attributes & 0x40000`: holding this cast leaves the weapons as they are (`0x738315`).
+    pub fn leaves_sheath_while_cast(&self) -> bool {
+        self.attributes & 0x0004_0000 != 0
+    }
+
     /// `AttributesEx3 & 0x8000`: damage floats melee white, not spell gold; set on the basic ranged
     /// shots (Auto Shot, Shoot Bow, Throw, wand Shoot).
     pub fn melee_white_damage(&self) -> bool {
@@ -607,14 +629,23 @@ impl SpellDisplay {
         self.effects[0] == SPELL_EFFECT_ATTACK
     }
 
-    /// The tooltip skips its cast-time and cooldown line for a passive or `Effect[0]` 47 or 78;
-    /// [`Self::passive`] must keep reading the attribute alone.
+    /// The tooltip's cast/cooldown line gate (`0x6239ae`, `0x624432`-`0x624457`): passive, `Effect[0]` 47 or 78, or `Attributes & 0x20` with effect 53, 24, 157 or 59 in any slot; [`Self::passive`] must keep reading the attribute alone.
     pub fn tooltip_omits_cast_line(&self) -> bool {
         self.passive
             || matches!(
                 self.effects[0],
                 SPELL_EFFECT_TRADE_SKILL | SPELL_EFFECT_ATTACK
             )
+            || (self.attributes & SPELL_ATTR_IS_TRADESKILL != 0
+                && self.effects.iter().any(|&e| {
+                    matches!(
+                        e,
+                        SPELL_EFFECT_ENCHANT_ITEM
+                            | SPELL_EFFECT_CREATE_ITEM
+                            | SPELL_EFFECT_CREATE_ITEM_2
+                            | SPELL_EFFECT_CREATE_RANDOM_ITEM
+                    )
+                }))
     }
 
     /// No tooltip range cell: tested before the range lookup, an on-next-swing spell or
@@ -752,7 +783,7 @@ impl SpellDisplay {
         self.attributes_ex2 & ATTR_EX2_ALLOW_WHILE_NOT_SHAPESHIFTED != 0
     }
 
-    /// The form gate as a boolean, the usable walk's form leg.
+    /// The form gate as a boolean, the usable walk's form leg before the aura-275 waiver.
     pub fn usable_in_form(&self, form: u8, form_flags: u32) -> bool {
         self.form_refusal(form, form_flags).is_none()
     }
@@ -761,8 +792,8 @@ impl SpellDisplay {
     /// `SpellShapeshiftForm` flags (0 for no row): `StancesNot`, then `Stances`; then, in a true
     /// shapeshift (`0x721ca0`: a form without flag `0x1`), `Attributes` bit 16 or the form's flag
     /// `0x400` refuses, while unshifted or in a stance `AttributesEx2` bit 19 waives the rest;
-    /// last, any `Stances` bit refuses. Not built: aura 275, which lifts every refusal for the
-    /// spells it names.
+    /// last, any `Stances` bit refuses. Each caller asks the aura-275 waiver (`0x7283a0`) at a
+    /// refusal and passes when it holds (`0x72bafd`, `0x72bb68`, `0x72bbc0`, `0x72bbf5`).
     pub fn form_refusal(&self, form: u8, form_flags: u32) -> Option<FormRefusal> {
         let stance_bit = if form == 0 { 0 } else { 1u32 << (form - 1) };
         if self.stances_not & stance_bit != 0 {
@@ -780,6 +811,28 @@ impl SpellDisplay {
         }
         (self.stances != 0 || self.stances_high != 0).then_some(FormRefusal::OnlyShapeshift)
     }
+
+    /// `0x7fde80`: effect `effect`'s three `EffectSpellClassMask` words (`None` past the third).
+    pub fn effect_class_mask(&self, effect: usize) -> Option<&[u32; 3]> {
+        self.effect_spell_class_mask.get(effect)
+    }
+
+    /// `0x7fdec0`: whether this spell is affected by `modifier`'s effect `effect`: both carry the
+    /// same `SpellFamilyName` and some family-flag word intersects that effect's class mask. A
+    /// missing effect or modifier fails, as the reference's null returns do.
+    pub fn is_affected_by(&self, modifier: &SpellDisplay, effect: usize) -> bool {
+        if self.spell_family != modifier.spell_family {
+            return false;
+        }
+        let Some(mask) = modifier.effect_class_mask(effect) else {
+            return false;
+        };
+        (0..3).any(|i| {
+            let word = (self.spell_family_flags >> (32 * i)) as u32;
+            mask[i] & word != 0
+        })
+    }
+
     /// The rank number the subtext carries, as `0x53b540` parses `SpellRec+0x224`: the first
     /// run of digits, wherever it starts ("Rank 2" is 2), and 0 when there is none ("Racial",
     /// "Apprentice", or no subtext).
@@ -1078,6 +1131,57 @@ mod tests {
             d.learn_announcement(),
             Some(LearnAnnouncement::Spell),
             "…while the SAME row still announces its learn: castUI is read after the message"
+        );
+    }
+
+    /// `0x7fdec0`: the same `SpellFamilyName`, and some family-flag word intersecting the
+    /// modifier's effect class mask for that effect.
+    #[test]
+    fn is_affected_by_matches_the_family_and_one_mask_word() {
+        let mut asked = SpellDisplay {
+            spell_family: 7,
+            spell_family_flags: 1 << 5,
+            ..SpellDisplay::default()
+        };
+        let mut modifier = SpellDisplay {
+            spell_family: 7,
+            ..SpellDisplay::default()
+        };
+        modifier.effect_spell_class_mask[0] = [1 << 5, 0, 0];
+        assert!(asked.is_affected_by(&modifier, 0));
+        // Another effect slot's mask does not apply.
+        assert!(!asked.is_affected_by(&modifier, 1));
+        assert!(!asked.is_affected_by(&modifier, 3), "no fourth effect");
+        // Any of the three words matches, in the third dword too.
+        asked.spell_family_flags = 1 << 70;
+        assert!(!asked.is_affected_by(&modifier, 0));
+        modifier.effect_spell_class_mask[2][2] = 1 << 6; // bit 70 is word 2, bit 6
+        assert!(asked.is_affected_by(&modifier, 2));
+        // The spell families must be equal, even with the same flag bit.
+        asked.spell_family = 8;
+        assert!(!asked.is_affected_by(&modifier, 2));
+    }
+
+    /// A form with no `SpellShapeshiftForm` row reads as flags 0, where 12340 faults on the null row
+    /// (`0x721cda`, `0x721ce5`).
+    #[test]
+    fn a_form_with_no_row_falls_through_to_the_stances_test() {
+        assert_eq!(SpellDisplay::default().form_refusal(2, 0), None);
+        let needs_form = SpellDisplay {
+            stances: 0x1,
+            ..SpellDisplay::default()
+        };
+        assert_eq!(
+            needs_form.form_refusal(2, 0),
+            Some(FormRefusal::OnlyShapeshift)
+        );
+        let shapeshift_only = SpellDisplay {
+            attributes: 0x0001_0000,
+            ..SpellDisplay::default()
+        };
+        assert_eq!(
+            shapeshift_only.form_refusal(2, 0),
+            Some(FormRefusal::NotShapeshift)
         );
     }
 

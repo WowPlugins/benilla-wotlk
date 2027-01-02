@@ -48,9 +48,9 @@ impl Plugin for AndroidKeyboardPlugin {
             .add_systems(
                 Update,
                 toggle_keyboard
-                    .in_set(crate::ui_script::UiPress)
-                    .after(crate::ui_tradeskill::drain_trade_skill)
-                    .before(crate::bindings::BindingSet),
+                    .in_set(crate::ui_host::script::UiPress)
+                    .after(crate::windows::tradeskill::drain_trade_skill)
+                    .before(crate::host::bindings::BindingSet),
             );
         // The IME's text is only a surface Android has: a hardware keyboard's keys arrive as key
         // events everywhere, but a phone's soft keyboard types through the input connection, which
@@ -59,9 +59,9 @@ impl Plugin for AndroidKeyboardPlugin {
         app.add_message::<bevy::window::Ime>().add_systems(
             Update,
             ime_commit
-                .in_set(crate::ui_script::UiPress)
+                .in_set(crate::ui_host::script::UiPress)
                 .before(crate::android_settings::take_typed)
-                .before(crate::bindings::BindingSet),
+                .before(crate::host::bindings::BindingSet),
         );
     }
 }
@@ -145,7 +145,7 @@ pub(crate) struct SoftKeyboardRequest(pub(crate) bool);
 /// *first* press, instead of one press spending itself un-flipping stale state.
 pub(crate) fn toggle_keyboard(
     mut visible: ResMut<SoftKeyboardVisible>,
-    capture: Res<crate::ui_script::UiKeyboardCapture>,
+    capture: Res<crate::ui_host::script::UiKeyboardCapture>,
     mut was_typing: Local<Option<bool>>,
     mut taps: MessageReader<OverlayTap>,
     mut requests: MessageReader<SoftKeyboardRequest>,
@@ -216,7 +216,7 @@ mod tests {
         let mut app = App::new();
         app.add_message::<OverlayTap>()
             .init_resource::<SoftKeyboardVisible>()
-            .init_resource::<crate::ui_script::UiKeyboardCapture>()
+            .init_resource::<crate::ui_host::script::UiKeyboardCapture>()
             .add_plugins(AndroidKeyboardPlugin);
         app
     }
@@ -229,7 +229,7 @@ mod tests {
         let mut app = keyboard_app();
         app.update();
         app.world_mut()
-            .resource_mut::<crate::ui_script::UiKeyboardCapture>()
+            .resource_mut::<crate::ui_host::script::UiKeyboardCapture>()
             .typing = true;
         app.update();
         assert!(app.world().resource::<SoftKeyboardVisible>().0);
@@ -243,7 +243,7 @@ mod tests {
         let mut app = keyboard_app();
         app.update();
         app.world_mut()
-            .resource_mut::<crate::ui_script::UiKeyboardCapture>()
+            .resource_mut::<crate::ui_host::script::UiKeyboardCapture>()
             .typing = true;
         app.update();
         assert!(app.world().resource::<SoftKeyboardVisible>().0);
@@ -260,12 +260,12 @@ mod tests {
     fn leaving_the_box_lowers_it() {
         let mut app = keyboard_app();
         app.update();
-        let mut capture = app.world_mut().resource_mut::<crate::ui_script::UiKeyboardCapture>();
+        let mut capture = app.world_mut().resource_mut::<crate::ui_host::script::UiKeyboardCapture>();
         capture.typing = true;
         app.update();
         assert!(app.world().resource::<SoftKeyboardVisible>().0);
         app.world_mut()
-            .resource_mut::<crate::ui_script::UiKeyboardCapture>()
+            .resource_mut::<crate::ui_host::script::UiKeyboardCapture>()
             .typing = false;
         app.update();
         assert!(!app.world().resource::<SoftKeyboardVisible>().0);

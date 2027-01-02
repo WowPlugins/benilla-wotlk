@@ -115,7 +115,7 @@ impl Plugin for SkyPlugin {
                         .in_set(crate::lighting::LightingConsumeSet),
                 ),
             )
-            // After propagation (`BillboardPlace`), from the camera's same-frame pose.
+            // After the animate (`BillboardPlace`), from the camera's same-frame pose.
             .add_systems(
                 PostUpdate,
                 follow_camera.in_set(crate::schedule::SkyDraw::Dome),
@@ -222,30 +222,35 @@ fn follow_camera(
     tf.translation = cam_gt.translation();
     tf.rotation = Quat::IDENTITY;
     tf.scale = Vec3::splat(far * 0.9);
-    // Propagation already ran this frame, so the direct global write is what renders.
+    // Past the animate, so the direct global write is what renders.
     *gt = GlobalTransform::from(*tf);
 }
 
 /// Hide the dome for the debug toggle, under a full-weight skybox (a zone, WMO or ghost sky model
-/// replaces the gradient) and while submerged: the reference's submerged test skips the sky render
-/// whole. The skybox gate is its weight: below 0.99, or for a sky that combines (the auroras), the
-/// dome still draws under it ([`crate::skybox::SkyboxWeight`]).
+/// replaces the gradient), while submerged and in a room with no exterior portal view: the
+/// reference skips the sky render whole for either (`0x79ac3f`-`0x79acbc`). The skybox gate is its
+/// weight: below 0.99, or for a sky that combines (the auroras), the dome still draws under it
+/// ([`crate::skybox::SkyboxWeight`]).
 fn apply_sky_visibility(
     debug: Res<DebugState>,
     skybox: Res<crate::skybox::SkyboxWeight>,
     underwater: Res<crate::liquid::Underwater>,
+    portals: Res<crate::wmo_portal::ScenePortalViews>,
     // The dome alone, never a sun, moon or star sprite, whose gates run beside it.
     mut dome: Query<&mut Visibility, (With<Sky>, crate::sun::NotCelestial)>,
 ) {
     let Ok(mut vis) = dome.single_mut() else {
         return;
     };
-    let want =
-        if debug.lighting.disable_sky_dome || skybox.replaces_celestial() || underwater.0.any() {
-            Visibility::Hidden
-        } else {
-            Visibility::Visible
-        };
+    let want = if debug.lighting.disable_sky_dome
+        || skybox.replaces_celestial()
+        || underwater.0.any()
+        || !portals.sky()
+    {
+        Visibility::Hidden
+    } else {
+        Visibility::Visible
+    };
     if *vis != want {
         *vis = want;
     }

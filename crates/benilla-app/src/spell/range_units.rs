@@ -2,21 +2,21 @@
 //! caster's auto-attack target, each as its combat reach, player bit, motion and whether the caster
 //! can assist it ([`benilla_formats::RangeUnit`]).
 
-use crate::creature_anim::move_flags::MoveFlags;
+use crate::units::creature_anim::move_flags::MoveFlags;
 use benilla_formats::{RangeUnit, UnitMotion};
 use benilla_protocol::messages::ObjectType;
 use benilla_protocol::MoveSpeeds;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
-use crate::creature_anim::select::unify;
-use crate::creature_anim::{move_flags, Engaged};
-use crate::net::{
-    current_speed, CreatureSwimming, Embodied, GuidIndex, ObjectStore, RemoteMotion, Reputations,
-    SelfPlayer, Spline, UnitMoveModes, UnitSpeeds,
-};
+use crate::net::{CreatureSwimming, RemoteMotion, Spline, UnitMoveModes};
 use crate::player::Player;
 use crate::target::{can_assist, Factions};
+use crate::units::creature_anim::select::unify;
+use crate::units::creature_anim::{move_flags, Engaged};
+use benilla_session::net::{
+    current_speed, Embodied, GuidIndex, ObjectStore, Reputations, SelfPlayer, UnitSpeeds,
+};
 
 /// The descriptor's default combat reach, before a unit's store streams.
 pub(crate) const DEFAULT_REACH: f32 = 1.5;
@@ -66,7 +66,7 @@ type UnitParts = (
 pub(crate) struct RangeUnits<'w, 's> {
     units: Query<'w, 's, UnitParts>,
     caster: Query<'w, 's, Entity, With<SelfPlayer>>,
-    /// The auto-attack target guid, `[unit+0xc48]`.
+    /// The auto-attack target guid, `[unit+0xa20]`.
     engaged: Query<'w, 's, &'static Engaged>,
     index: Option<Res<'w, GuidIndex>>,
     /// The flags word of the body we drive, [`Player::move_flags`].
@@ -75,9 +75,9 @@ pub(crate) struct RangeUnits<'w, 's> {
     factions: Option<Res<'w, Factions>>,
     reputations: Option<Res<'w, Reputations>>,
     /// The group, for the reaction's party rung; a harness without it has no group.
-    group: Option<Res<'w, crate::ui_party::GroupState>>,
+    group: Option<Res<'w, crate::windows::party::GroupState>>,
     /// The creature templates the assist check's last leg reads.
-    names: Option<Res<'w, crate::names::NameCache>>,
+    names: Option<Res<'w, crate::units::names::NameCache>>,
 }
 
 impl RangeUnits<'_, '_> {
@@ -113,6 +113,24 @@ impl RangeUnits<'_, '_> {
         } else {
             unify(None, remote, spline, None, swimming, modes).flags
         })
+    }
+
+    /// `guid`'s movement flags as [`Self::move_flags`] reads them; empty when no streamed unit has it.
+    pub(crate) fn move_flags_by_guid(&self, guid: u64) -> MoveFlags {
+        self.index
+            .as_deref()
+            .and_then(|index| index.0.get(&guid).copied())
+            .and_then(|entity| self.move_flags(entity))
+            .unwrap_or_default()
+    }
+
+    /// Whether `store`'s creature record lets it cast and fight mounted (`0x715f70`); never a player.
+    pub(crate) fn fights_mounted(&self, store: &ObjectStore) -> bool {
+        store
+            .0
+            .object_entry()
+            .and_then(|entry| self.names.as_deref()?.creature_record(entry))
+            .is_some_and(|r| r.type_flags & crate::units::names::type_flags::MOUNTED_COMBAT != 0)
     }
 
     /// The assist check (`0x7293d0`) from our caster toward `entity`, which the caster always
@@ -165,8 +183,8 @@ impl RangeUnits<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::creature_anim::move_flags as f;
-    use crate::net::UnitSpeeds;
+    use crate::units::creature_anim::move_flags as f;
+    use benilla_session::net::UnitSpeeds;
 
     fn speeds() -> MoveSpeeds {
         MoveSpeeds {
@@ -194,6 +212,7 @@ mod tests {
             facing_fixed: false,
             fall_from: None,
             cycle: None,
+            backward: false,
         }
     }
 
@@ -271,7 +290,9 @@ mod tests {
             flags,
             pitch: 0.0,
             speed: 0.0,
+            base_speed: None,
             vertical_velocity: 0.0,
+            air: None,
             jump_xy_vel: [0.0; 2],
             fall_start_z: None,
             fall: None,
@@ -425,8 +446,8 @@ mod tests {
                 MoveFlags::empty()
             }));
             world.init_resource::<crate::spell::AutoSelfCast>();
-            world.insert_resource(crate::net::Reputations(Vec::new(), Vec::new()));
-            world.insert_resource(crate::net::SelfGuid(Some(ME)));
+            world.insert_resource(benilla_session::net::Reputations::default());
+            world.insert_resource(benilla_session::net::SelfGuid(Some(ME)));
             let run = UnitSpeeds(speeds());
             world.spawn((
                 SelfPlayer,

@@ -1,10 +1,9 @@
 //! What the map's facet query (`0x7a5f20`) reads from a model, built once at load: an M2's
 //! collision header fields and a WMO's collision faces and BSP, in the movement layer's types.
 
-use std::io::Cursor;
 use std::sync::Arc;
 
-use benilla_formats::{M2Model, WmoGroupInfo, WmoPortals};
+use benilla_formats::{M2Model, WmoGroupFile, WmoGroupInfo, WmoPortals};
 use benilla_movement::liquid::GroupLiquid;
 use benilla_movement::math::{Bounds, Vec3};
 use benilla_movement::portal::{Portal, PortalRef, Portals};
@@ -52,12 +51,15 @@ pub fn m2_hull(m2: &M2Model) -> doodad::Model {
 /// MOPY flags, MOBN and MOBR, and its MLIQ as the group's read keeps it (`0x7d7c30`) under its
 /// root's MOHD flags `root_flags`; `None` for a file that does not parse as a group.
 pub fn wmo_group(bytes: &[u8], root_flags: u32) -> Option<wmo::Group> {
-    let Ok(benilla_wmo::ParsedWmo::Group(g)) = benilla_wmo::parse_wmo(&mut Cursor::new(bytes))
-    else {
-        return None;
-    };
+    WmoGroupFile::parse(bytes).map(|file| wmo_group_of(file, root_flags))
+}
+
+/// [`wmo_group`] of a group file parsed once. It takes the parse, whose face and BSP lists it keeps,
+/// so it is the last of the group's readers.
+pub fn wmo_group_of(file: WmoGroupFile<'_>, root_flags: u32) -> wmo::Group {
+    let WmoGroupFile { bytes, group: g } = file;
     let v = |p: benilla_wmo::Vec3| Vec3::new(p.x, p.y, p.z);
-    Some(wmo::Group {
+    wmo::Group {
         flags: g.flags,
         bounds: Bounds::new(v(g.bounds[0]), v(g.bounds[1])),
         vertices: g.vertex_positions.iter().map(|&p| v(p)).collect(),
@@ -91,7 +93,8 @@ pub fn wmo_group(bytes: &[u8], root_flags: u32) -> Option<wmo::Group> {
                 l.tile_flags.clone(),
             )
         }),
-    })
+        digests: wmo::Digests::default(),
+    }
 }
 
 /// A WMO root's portals (MOPT, MOPV and MOPR). One whose corners the file does not have keeps its
@@ -118,17 +121,19 @@ pub fn portals(p: &WmoPortals) -> Portals {
             .map(|r| PortalRef {
                 portal: r.portal,
                 group: r.group,
+                side: r.side,
             })
             .collect(),
     }
 }
 
 /// A WMO root as the query reads it once read (`mapObj`): the MOHD box, the MOGI boxes and flags, the
-/// materials' ground types, the portals and each group's collision, `None` for a group whose file is not there.
+/// materials' ground types and which of them are blended, the portals and each group's collision, `None` for a group whose file is not there.
 pub fn wmo_model(
     root_bytes: &[u8],
     infos: &[WmoGroupInfo],
     ground_types: Vec<u32>,
+    blended: Vec<bool>,
     root_portals: &WmoPortals,
     groups: Vec<Option<Arc<wmo::Group>>>,
 ) -> wmo::Model {
@@ -141,6 +146,7 @@ pub fn wmo_model(
             .collect(),
         group_flags: infos.iter().map(|g| g.flags).collect(),
         ground_types,
+        blended,
         portals: portals(root_portals),
         loaded: true,
         groups,

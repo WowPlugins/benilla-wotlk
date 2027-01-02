@@ -9,12 +9,13 @@
 //! floor), or with no row the cosmic sheet. Projection is the engine's (`0x544140`), so every
 //! position verb answers for the selection of the moment it is called.
 
+use crate::script::binding_abi::string;
 use std::cell::Cell;
 use std::collections::HashMap;
 
 use mlua::{Lua, MultiValue, Value};
 
-use super::binding_abi::number_arg;
+use super::binding_abi::{ftol, ftol_arg};
 
 /// A world position: the `Map.dbc` id and the world `(x, y)`, x north and y west.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -553,6 +554,16 @@ impl WorldMapState {
         } else {
             OFF
         }
+    }
+
+    /// A vehicle's point as `0x54c592`-`0x54c5da` tests it: none on the world sheet, where
+    /// `0x544140` returns false (`0x5441ff`), and none with a coordinate within 2^-22 of 0.
+    pub(crate) fn vehicle_point(&self, p: WorldMapPoint) -> Option<(f32, f32)> {
+        if self.selection.continent == -1 {
+            return None;
+        }
+        let (u, v) = self.project(p).0;
+        (u.abs() >= 2.0 * f32::EPSILON && v.abs() >= 2.0 * f32::EPSILON).then_some((u, v))
     }
 
     /// A unit's blip (`0x5444f0`): the projection, hidden on the Outland flag.
@@ -1153,11 +1164,6 @@ impl super::UiScript {
         self.model_ref().worldmap.selection
     }
 
-    /// A world position on the displayed map, `(0, 0)` off it, as `GetPlayerMapPosition` answers.
-    pub fn world_map_project(&self, p: WorldMapPoint) -> (f32, f32) {
-        self.model_ref().worldmap.blip(Some(p))
-    }
-
     /// The displayed row's world rect `(map, left, right, top, bottom)`, for a click's way back.
     pub fn world_map_displayed_rect(&self) -> Option<(u32, (f32, f32, f32, f32))> {
         let model = self.model_ref();
@@ -1379,16 +1385,11 @@ fn pair(uv: (f32, f32)) -> (f64, f64) {
     (f64::from(uv.0), f64::from(uv.1))
 }
 
-/// The `fistp`-rounded index argument (`0x544b90`, `0x545a30`, `0x545c80`).
+/// The index argument of `GetMapZones`, `ClickLandmark`, `GetMapLandmarkInfo` and
+/// `GetMapOverlayInfo`: `is-number` or the usage, then the inline cast under the chop control word
+/// (`0x544bdd`, `0x546f40`, `0x545a7d`, `0x545cce`: truncation, the qword's low dword).
 fn index_arg(lua: &Lua, v: Value, usage: &'static str) -> mlua::Result<i64> {
-    match lua.coerce_number(v)? {
-        Some(n) => Ok(n.round_ties_even() as i64),
-        None => Err(mlua::Error::RuntimeError(usage.into())),
-    }
-}
-
-fn string(lua: &Lua, s: &str) -> mlua::Result<Value> {
-    Ok(Value::String(lua.create_string(s)?))
+    super::binding_abi::chop_arg(lua, v, usage).map(i64::from)
 }
 
 /// Register the world-map globals.
@@ -1488,15 +1489,17 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "SetMapZoom",
         lua.create_function(|lua, (c, z): (Value, Value)| {
             const USAGE: &str = "Usage: SetMapZoom(continentIndex [,zoneIndex])";
-            let c = number_arg(lua, c, USAGE)?.wrapping_sub(1);
+            let c = ftol_arg(lua, c, USAGE)?.wrapping_sub(1);
             let n = with_map(lua, |wm| wm.catalog.continents.len());
             if !(c < 1 || (c as u32 as usize) < n) || c < -2 {
                 return Err(mlua::Error::RuntimeError(format!(
                     "{USAGE} .. requested continent out of bounds"
                 )));
             }
+            // `_ftol2` less one as the continent (`0x546a66`): NaN or past the i32 range is
+            // `0x7fff_ffff`.
             let z = match lua.coerce_number(z)? {
-                Some(z) => (z as i64 as i32).wrapping_sub(1),
+                Some(z) => ftol(z).wrapping_sub(1),
                 None => -1,
             };
             set_map_now(lua, c, z, -1);
@@ -1509,7 +1512,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "SetMapByID",
         lua.create_function(|lua, id: Value| {
-            let id = number_arg(lua, id, "Usage: SetMapByID(mapID)")?;
+            let id = ftol_arg(lua, id, "Usage: SetMapByID(mapID)")?;
             let target = with_map(lua, |wm| {
                 let row = wm.row(id)?;
                 for (ci, c) in wm.catalog.continents.iter().enumerate() {
@@ -1670,12 +1673,12 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "SetDungeonMapLevel",
         lua.create_function(|lua, level: Value| {
-            let level = number_arg(lua, level, "Usage: SetDungeonMapLevel(level)")?;
+            let level = ftol_arg(lua, level, "Usage: SetDungeonMapLevel(level)")?;
             let target = with_map(lua, |wm| {
                 let s = wm.selection;
                 let row = wm.row(s.direct)?;
                 let level = if row.default_dungeon_floor == -1 {
-                    level - 1
+                    level.wrapping_sub(1)
                 } else {
                     level
                 };
@@ -2012,11 +2015,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             // The UI clock at the call (`0x548700`); with no view lent, the local clock alone.
             let now = super::live::read_live(|l| l.ui_time_now())
                 .flatten()
-                .unwrap_or_else(|| {
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.as_secs() as i32)
-                });
+                .unwrap_or_else(|| crate::civil::unix_seconds() as i32);
             Ok(MultiValue::from_vec(vec![Value::Number(f64::from(
                 end.wrapping_sub(now).max(0),
             ))]))

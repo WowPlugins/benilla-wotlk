@@ -1,4 +1,4 @@
-//! The on-screen stick, drawn as [`crate::ui_pass::UiQuad`]s in the UI pass's append lane.
+//! The on-screen stick, drawn as [`crate::ui_host::pass::UiQuad`]s in the UI pass's append lane.
 //!
 //! Drawn **not** through the FrameXML/Lua engine, deliberately. The stick is part of the device's
 //! input hardware, not part of the game's interface: it must survive TOGGLEUI, it must not be
@@ -11,10 +11,10 @@
 //! and fades out when it lifts, so there is no fixed target to hunt for.
 //!
 //! The paint rides the append lane's per-frame rebuild (`UiQuads::overlays`, cleared every frame
-//! in [`crate::ui_pass::OverlayClear`]), so "hide the stick" is simply "emit no quads this frame" —
+//! in [`crate::ui_host::pass::OverlayClear`]), so "hide the stick" is simply "emit no quads this frame" —
 //! there is nothing to park off-screen and nothing to fade back in. Two circular quads (a white
 //! ring over a black disc) make the base; the knob is a third above them. The z key sits one below
-//! the capture's cursor icon ([`crate::ui_script::extract`]'s `u64::MAX`), above every FrameXML
+//! the capture's cursor icon ([`crate::ui_host::script::extract`]'s `u64::MAX`), above every FrameXML
 //! frame's key, in the UI's layer.
 
 use bevy::prelude::*;
@@ -55,18 +55,18 @@ impl Plugin for JoystickVisualsPlugin {
             // layers' (`FadeLayer`, whose members append under it) and before the cursor's, whose
             // icon is the lane's top.
             drive_stick
-                .after(crate::cinematic::FadeLayer)
-                .before(crate::cursor::SoftwareCursorPaint)
-                .in_set(crate::screen_layer::LayerPaints)
+                .after(crate::game_world::cinematic::FadeLayer)
+                .before(crate::ui_host::cursor::SoftwareCursorPaint)
+                .in_set(crate::ui_host::screen_layer::LayerPaints)
                 .in_set(crate::game_loop::RenderStep::Layers),
         );
     }
 }
 
 /// A circular quad filling `rect`, the pass's inscribed-circle mask (`UiQuad::circular`).
-fn disc(centre: Vec2, diameter: f32, color: [f32; 4], z_key: u64) -> crate::ui_pass::UiQuad {
+fn disc(centre: Vec2, diameter: f32, color: [f32; 4], z_key: u64) -> crate::ui_host::pass::UiQuad {
     let r = diameter * 0.5;
-    crate::ui_pass::UiQuad {
+    crate::ui_host::pass::UiQuad {
         rect: Rect::from_corners(centre - Vec2::splat(r), centre + Vec2::splat(r)),
         z_key,
         color,
@@ -80,7 +80,7 @@ fn drive_stick(
     cfg: Res<JoystickCfg>,
     anchor: Res<JoystickAnchor>,
     mv: Res<TouchMove>,
-    mut quads: ResMut<crate::ui_pass::UiQuads>,
+    mut quads: ResMut<crate::ui_host::pass::UiQuads>,
 ) {
     if !cfg.enabled {
         return;

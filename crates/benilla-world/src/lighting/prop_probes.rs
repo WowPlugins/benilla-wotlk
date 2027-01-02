@@ -120,6 +120,17 @@ impl PropProbes {
         self.touch(slot);
     }
 
+    /// Test-only: a slot's rows, and how many writes the table took.
+    #[cfg(test)]
+    pub(crate) fn rows_of(&self, slot: u16) -> [Vec4; PROBE_ROWS] {
+        self.rows[usize::from(slot)].map(Vec4::from_array)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn writes(&self) -> u64 {
+        self.generation
+    }
+
     fn touch(&mut self, slot: u16) {
         self.dirty.push(slot);
         self.generation += 1;
@@ -340,7 +351,8 @@ mod tests {
     /// Whether the shipped shader's `lamp_in_cells` gathers `lamp` for a model at `at`, both in WoW
     /// space: naga evaluates the function's own statements as constants.
     fn gathers(at: [f32; 3], lamp: [f32; 3]) -> bool {
-        let src = include_str!("../shaders/static_gx.wgsl").replace('\r', "");
+        let src =
+            include_str!("../../../benilla-scene/src/shaders/static_gx.wgsl").replace('\r', "");
         let head = "fn lamp_in_cells(lamp: vec3<f32>, anchor: vec3<f32>) -> bool {\n";
         let start = src.find(head).expect("the function") + head.len();
         let body = &src[start..start + src[start..].find("\n}").expect("closed")];

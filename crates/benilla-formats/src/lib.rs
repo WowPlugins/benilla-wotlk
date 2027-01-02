@@ -98,6 +98,13 @@ mod cfg_categories;
 pub use cfg_categories::{load_realm_categories, RealmCategory};
 mod cfg_configs;
 pub use cfg_configs::{load_realm_configs, RealmConfig};
+mod mail_templates;
+mod string_lookups;
+pub use mail_templates::{load_mail_templates, MailTemplate};
+mod banned_addons;
+pub use banned_addons::{load_banned_addons, BannedAddonRow};
+mod startup_strings;
+pub use startup_strings::{load_startup_strings, startup_string};
 mod wow_ini;
 pub use wow_ini::client_region;
 mod itembagfamily;
@@ -121,7 +128,7 @@ mod creature_types;
 pub use creature_types::{load_creature_type_flags, CreatureTypeFlags};
 /// The chat language scramble, as the reference does it.
 mod garble;
-pub use garble::{garble, garble_chat, sstr_hash, Garble, FLUENT_SKILL};
+pub use garble::{garble, garble_chat, plain_text, sstr_hash, Garble, FLUENT_SKILL};
 mod declined_words;
 pub use declined_words::{load_declined_words, DeclinedWordRows};
 mod languages;
@@ -190,7 +197,9 @@ pub use lock::{
 mod lock_type;
 pub use lock_type::{load_lock_type_catalog, LockTypeCatalog};
 mod chr_classes;
-pub use chr_classes::{load_chr_classes, ChrClassNames, ChrClasses, PET_NAME_TOKEN_FALLBACK};
+pub use chr_classes::{
+    load_chr_classes, read_chr_classes, ChrClassNames, ChrClasses, PET_NAME_TOKEN_FALLBACK,
+};
 mod pet_stats;
 pub use pet_stats::{
     load_pet_personalities, PetHappiness, PetPersonalities, PetPersonality, FALLBACK_PERSONALITY,
@@ -204,7 +213,7 @@ pub use item_sounds::{load_item_group_sounds, ItemGesture, ItemGroupSoundsCatalo
 mod item_visuals;
 pub use item_visuals::{
     load_enchant_catalog, load_item_visual_catalog, EnchantCatalog, EnchantCondition,
-    EnchantConditionTest, EnchantRequirement, ItemVisualCatalog, ITEM_VISUAL_SLOTS,
+    EnchantConditionTest, EnchantEffect, EnchantRequirement, ItemVisualCatalog, ITEM_VISUAL_SLOTS,
 };
 mod item_random_properties;
 pub use item_random_properties::{
@@ -213,8 +222,9 @@ pub use item_random_properties::{
 };
 mod ground_effects;
 pub use ground_effects::{
-    load_ground_effect_catalog, scatter_ground_doodads, GroundDoodadPlacement, GroundEffect,
-    GroundEffectCatalog, FRILL_DENSITY, FRILL_DENSITY_MAX,
+    load_detail_model, load_ground_effect_catalog, scatter_ground_doodads, DetailDoodad,
+    DetailModelSize, GroundDoodadPlacement, GroundEffect, GroundEffectCatalog, FRILL_DENSITY,
+    FRILL_DENSITY_MAX,
 };
 mod light;
 pub use light::{
@@ -267,6 +277,8 @@ mod footsteps;
 pub use footsteps::{load_footprint_textures, load_footstep_catalog, FootstepCatalog};
 mod death_thud;
 pub use death_thud::{load_death_thud_catalog, DeathThudCatalog};
+mod sound_advanced;
+pub use sound_advanced::{load_sound_advanced, SoundAdvancedCatalog, SoundAdvancedRow};
 mod sound_entries;
 pub use sound_entries::{load_sound_kit_catalog, sound_kit_flags, SoundKit, SoundKitCatalog};
 mod sound_provider;
@@ -293,7 +305,7 @@ mod wmo_area;
 pub use wmo_area::{load_wmo_area_catalog, WmoArea, WmoAreaCatalog};
 mod spells;
 pub use spells::{
-    cc_exemption, grants_immunity, load_shapeshift_forms, load_spell_cast_times,
+    cc_exemption, effect_points_int, grants_immunity, load_shapeshift_forms, load_spell_cast_times,
     load_spell_catalog, load_spell_description_variables, load_spell_dispel_types,
     load_spell_durations, load_spell_radii, load_spell_ranges, min_max_range,
     min_max_range_reads_units, min_max_range_with, soft_modify, substitute, Caster, CcExemption,
@@ -352,23 +364,23 @@ pub use models::{ShadowCast, ShadowRule};
 
 pub use models::{
     accumulate_wmo_group_camera_collision, accumulate_wmo_group_collision,
-    accumulate_wmo_group_detail_faces, accumulate_wmo_group_link_faces,
-    accumulate_wmo_group_pick_collision, anim_paths, authored_half_height, batch_footprint,
-    glue_art_extent, hand_grip_finger_poses, load_m2_animation_summary, load_m2_bounds,
-    load_m2_collision_hull, load_m2_mesh, load_m2_mesh_skinned, load_object_model, load_sky_model,
-    load_wmo, load_wmo_collision_tris, m2_owner_reach, m2_ribbon_emitter_count,
-    m2_sequence_visible_textures, m2_texture_transform_count, md20_version,
-    non_separable_billboard_bones, owner_last_rung, owner_last_rung_bucket, parse_m2,
-    parse_m2_animation_lookup, parse_m2_animation_summary, parse_m2_animations,
-    parse_m2_attachment_visibility, parse_m2_attachments, parse_m2_bounds, parse_m2_camera,
-    parse_m2_cch_marker, parse_m2_collision_hull, parse_m2_event_markers,
-    parse_m2_global_sequence_bones, parse_m2_lights, parse_m2_pane_camera, parse_m2_pane_cameras,
-    parse_m2_portrait_camera, parse_m2_render_submeshes, parse_m2_skeleton,
-    parse_m2_string_anchors, parse_wmo_fogs, parse_wmo_lights, parse_wmo_portals, parse_wmo_root,
-    read_m2, rotation_2x2, shipped_glue_art_extent, skin_path, skin_point, sky_band_time,
-    sync_sky_anim, uv_transform, wmo_group_antiportal_segments, wmo_group_doodad_refs,
-    wmo_group_fixed_colors, wmo_group_footprint_tris, wmo_group_has_liquid_grid, wmo_group_header,
-    wmo_group_liquid_mesh, wmo_group_raw_colors, wmo_group_submeshes, wmo_root_bbox,
+    accumulate_wmo_group_detail_faces, accumulate_wmo_group_link_faces, anim_paths,
+    authored_half_height, batch_footprint, glue_art_extent, load_m2_animation_summary,
+    load_m2_bounds, load_m2_collision_hull, load_m2_lift_decal_faces, load_m2_mesh,
+    load_m2_mesh_skinned, load_object_model, load_sky_model, load_wmo, load_wmo_collision_tris,
+    m2_owner_reach, m2_ribbon_emitter_count, m2_sequence_visible_textures,
+    m2_texture_transform_count, md20_version, non_separable_billboard_bones, owner_last_rung,
+    owner_last_rung_bucket, parse_m2, parse_m2_animation_lookup, parse_m2_animation_summary,
+    parse_m2_animations, parse_m2_attachment_visibility, parse_m2_attachments, parse_m2_bounds,
+    parse_m2_camera, parse_m2_cch_marker, parse_m2_collision_hull, parse_m2_event_markers,
+    parse_m2_global_sequence_bones, parse_m2_lift_decal_faces, parse_m2_lights,
+    parse_m2_pane_camera, parse_m2_pane_cameras, parse_m2_portrait_camera,
+    parse_m2_render_submeshes, parse_m2_skeleton, parse_m2_string_anchors, parse_wmo_fogs,
+    parse_wmo_lights, parse_wmo_portals, parse_wmo_root, read_m2, rotation_2x2,
+    shipped_glue_art_extent, skin_path, skin_point, sky_band_time, sync_sky_anim, uv_transform,
+    wmo_group_antiportal_segments, wmo_group_doodad_refs, wmo_group_fixed_colors,
+    wmo_group_footprint_tris, wmo_group_has_liquid_grid, wmo_group_header, wmo_group_liquid_mesh,
+    wmo_group_raw_colors, wmo_group_submeshes, wmo_group_submeshes_in, wmo_root_bbox,
     wmo_root_convex_volume, wmo_root_id, AlphaAnim, AlphaMap, AlphaSeq, AnimEvent, AnimFiles,
     ArtExtent, AttachmentVisibility, BatchFootprint, BatchSort, Billboard, BillboardKind, BoneKeys,
     BoneMatrix, BoneScaleAnim, CharSkinSlot, CollisionMesh, Combiner, CombinerOp, CombinerShader,
@@ -377,10 +389,10 @@ pub use models::{
     M2CameraPick, M2CameraTracks, M2Light, M2Model, M2PaneCamera, M2PortraitCamera, ModelAnimation,
     ModelBlend, ParentArm, ParentBasis, PlayableAnim, RenderSubmesh, RgbAnim, ScalarAnim, SeqLoops,
     ShippedGlueScene, Skeleton, SkeletonBone, SkyRig, SkySync, StageUv, StringAnchors, UvAnim,
-    UvRotAnim, WmoBatchClass, WmoDoodad, WmoDoodadSet, WmoEffect, WmoFog, WmoGroupHeader,
-    WmoGroupInfo, WmoLight, WmoLightLaw, WmoLiquidRule, WmoPortalInfo, WmoPortalRef, WmoPortals,
-    WmoRoot, ALPHA_KEY_REF, GLUE_AUTHORED_ASPECT, NO_GROUP_LIQUID, OWNER_RUNG_BUCKETS,
-    SHIPPED_GLUE_SCENES, VERSION_264,
+    UvRotAnim, WmoBatchClass, WmoDoodad, WmoDoodadSet, WmoEffect, WmoFog, WmoGroupFile,
+    WmoGroupHeader, WmoGroupInfo, WmoLight, WmoLightLaw, WmoLiquidRule, WmoPortalInfo,
+    WmoPortalRef, WmoPortals, WmoRoot, ALPHA_KEY_REF, GLUE_AUTHORED_ASPECT, NO_GROUP_LIQUID,
+    OWNER_RUNG_BUCKETS, SHIPPED_GLUE_SCENES, VERSION_264,
 };
 pub use models::{batch_draws, MIN_BATCH_ALPHA};
 mod terrain;
@@ -388,8 +400,9 @@ pub use terrain::{
     adt_to_tile_mesh, area_id_at, chunk_tile_of, find_tile_near, ground_effect_at,
     ground_effect_tile_of, impassable_at, load_tile_mesh, load_tile_mesh_with, load_tiles_around,
     mcsh_shadowed_at, terrain_height_at, terrain_tile_of, triangle_z_at, ChunkLiquidGrid,
-    ChunkMesh, Doodad, MapTiles, TerrainLiquid, TileMesh, WmoInstance, ALPHA_MAP_SIZE, CHUNK_SIZE,
-    MCCV_NEUTRAL, SHADOW_MAP_SIZE, STORMWIND_XY, TERRAIN_LAYER_TILES, TILE_SIZE,
+    ChunkMesh, Doodad, MapTiles, SoundEmitter, TerrainLiquid, TileMesh, WmoInstance,
+    ALPHA_MAP_SIZE, CHUNK_SIZE, MCCV_NEUTRAL, SHADOW_MAP_SIZE, STORMWIND_XY, TERRAIN_LAYER_TILES,
+    TILE_SIZE,
 };
 mod wdl;
 /// World (x, y) to ADT tile `(col, row)`; minimap `map<X>_<Y>.blp` names use the same order.
@@ -436,6 +449,10 @@ mod area_poi;
 pub use area_poi::{load_area_poi_catalog, AreaPoi, AreaPoiCatalog};
 mod world_state_ui;
 pub use world_state_ui::{load_world_state_ui_catalog, WorldStateUiCatalog, WorldStateUiRow};
+mod world_state_zone_sounds;
+pub use world_state_zone_sounds::{
+    load_world_state_zone_sounds, WorldStateZoneSoundRow, WorldStateZoneSoundsCatalog,
+};
 mod area_table;
 pub use area_table::{load_area_table_catalog, AreaTableCatalog, AreaTableRow};
 mod chat_channels;
@@ -451,7 +468,9 @@ pub use barber_shop_style::{load_barber_shop_styles, BarberShopStyle};
 mod text_filter_lists;
 pub use text_filter_lists::{load_chat_profanity, load_spam_messages, FilterPattern};
 mod race_sound;
-pub use race_sound::{load_exploration_sound_catalog, ExplorationSoundCatalog};
+pub use race_sound::{
+    load_exploration_sound_catalog, load_race_splash_sounds, ExplorationSoundCatalog,
+};
 
 mod race_creature_type;
 pub use race_creature_type::{load_race_creature_types, load_race_res_sickness_spells};
@@ -637,10 +656,19 @@ impl BlpMipChain {
     }
 
     /// Every `Rgba8Unorm` level encoded to BC1 blocks, opaque; a block chain is returned as is.
+    /// The chain ends at the first level whose shorter side is 4 or less, where the reference's
+    /// D3D9 device ends a DXT texture's levels (`0x6a5f7c`..`0x6a5faa`): its bake also encodes the
+    /// 2×2 level (`0x4e9ba0`), but that level never reaches the texture.
     pub fn into_bc1_opaque(mut self) -> Self {
         if !self.is_rgba8() {
             return self;
         }
+        let (mut side, mut levels) = (self.width.min(self.height), 1);
+        while side > 4 {
+            side >>= 1;
+            levels += 1;
+        }
+        self.mips.truncate(levels);
         for (i, level) in self.mips.iter_mut().enumerate() {
             let (w, h) = ((self.width >> i).max(1), (self.height >> i).max(1));
             for a in level.iter_mut().skip(3).step_by(4) {
@@ -782,22 +810,54 @@ mod tests {
     use super::*;
 
     /// A decoded chain encodes to BC1 level by level, opaque whatever its alpha, and decodes back.
+    /// It ends where its shorter side reaches 4, here at 8×4, as the reference's D3D9 device ends a
+    /// DXT texture: by the longer side it would run to 4×2.
     #[test]
     fn a_decoded_chain_encodes_to_opaque_bc1() {
         let red = [255, 0, 0, 0];
         let chain = BlpMipChain {
-            width: 8,
-            height: 4,
+            width: 16,
+            height: 8,
             texels: BlpTexels::Rgba8Unorm,
-            mips: vec![red.repeat(32), red.repeat(8), red.repeat(2), red.to_vec()],
+            mips: vec![
+                red.repeat(128),
+                red.repeat(32),
+                red.repeat(8),
+                red.repeat(2),
+                red.to_vec(),
+            ],
         };
         let bc1 = chain.into_bc1_opaque();
         assert_eq!(bc1.texels, BlpTexels::Bc1);
         let sizes: Vec<usize> = bc1.mips.iter().map(Vec::len).collect();
-        assert_eq!(sizes, [16, 8, 8, 8], "one 8-byte block per started 4x4");
+        assert_eq!(sizes, [64, 16], "a block per started 4x4, to 8x4");
         let back = bc1.into_rgba8();
         assert_eq!(&back.mips[0][..4], &[255, 0, 0, 255]);
-        assert_eq!(&back.mips[3][..4], &[255, 0, 0, 255]);
+        assert_eq!(&back.mips[1][..4], &[255, 0, 0, 255]);
+    }
+
+    /// A square chain, as the bake's, ends at its 4×4 level, which is encoded from its own pixels:
+    /// G 40, 90, 140, 190 across, R 100 and 140 down. The 2×2 and 1×1 levels are dropped.
+    #[test]
+    fn a_square_chain_ends_at_4x4() {
+        let four: Vec<u8> = (0..16u8)
+            .flat_map(|i| [100 + 40 * (i / 4 % 2), 40 + 50 * (i % 4), 0, 255])
+            .collect();
+        let chain = BlpMipChain {
+            width: 8,
+            height: 8,
+            texels: BlpTexels::Rgba8Unorm,
+            mips: vec![
+                [0, 0, 0, 255].repeat(64),
+                four,
+                [0, 0, 255, 255].repeat(4),
+                vec![0, 255, 0, 255],
+            ],
+        };
+        let bc1 = chain.into_bc1_opaque();
+        let block = [0xe0, 0x7d, 0x40, 0x79, 0x2d, 0x2d, 0x2d, 0x2d];
+        assert_eq!(bc1.mips.len(), 2, "8x8 and 4x4 only");
+        assert_eq!(bc1.mips[1], block);
     }
 
     /// A complete 148-byte BLP2 header, magic through `mip_sizes[16]`.

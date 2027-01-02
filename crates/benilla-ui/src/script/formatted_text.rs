@@ -1,9 +1,11 @@
 //! 3.3.5a's `SetFormattedText` formatter (`0x818070`), which is the client's own and not
-//! `string.format`. It takes `%N$` argument positions, reads each argument with `lua_tonumber` or
-//! `lua_tolstring` (so a wrong or missing one prints 0 or `(null)` and never raises), and hands
-//! each conversion to MSVC's `_vsnprintf` (`0x88bbd2`, through a printf wrapper, `0x76f070`) inside
-//! the binding's 4096-byte buffer.
+//! `string.format`. It takes `%N$` argument positions and reads the format and each `%s` argument
+//! with `luaL_checklstring` (`0x84f9f0`) and each numeric one with `luaL_checknumber`
+//! (`0x84fab0`), one at a time as the walk reaches them, so a missing or wrong argument raises
+//! `luaL_argerror`'s text (`0x84f8b0`). It hands each conversion to MSVC's `_vsnprintf`
+//! (`0x88bbd2`, through a printf wrapper, `0x76f070`) inside the binding's 4096-byte buffer.
 
+use crate::script::binding_abi::ftol;
 use mlua::{Lua, MultiValue, Value};
 
 /// The binding's stack buffer (`0x48d864`, `0x9779e5`: `0x1000`), its terminator included.
@@ -15,12 +17,12 @@ const MAX_SPEC: usize = 0x7d;
 /// `fmt, ...` formatted as `0x818070` does: `args` is the binding's stack from its second slot,
 /// the format first. The text ends at the first NUL, as the C string the setter receives does.
 pub(crate) fn format(lua: &Lua, args: &MultiValue) -> mlua::Result<String> {
-    let fmt = to_bytes(lua, args.front()).unwrap_or_default();
-    let number = |i: usize| -> f64 {
-        args.get(i)
-            .and_then(|v| lua.coerce_number(v.clone()).ok().flatten())
-            .unwrap_or(0.0)
+    let mut stack = Stack {
+        args,
+        converted: Vec::new(),
     };
+    // The format is the binding's second slot (`0x818094`).
+    let fmt = stack.string(lua, 0)?;
     // Past the end the scan reads the string's terminator.
     let at = |i: usize| fmt.get(i).copied().unwrap_or(0);
 
@@ -71,25 +73,24 @@ pub(crate) fn format(lua: &Lua, args: &MultiValue) -> mlua::Result<String> {
             p += 1;
         }
         if p - start > MAX_SPEC {
-            return Err(mlua::Error::runtime(
-                "invalid format (width or precision too long)",
-            ));
+            return Err(raise(lua, "invalid format (width or precision too long)"));
         }
         let spec = Spec::parse(&fmt[start..p]);
         let conv = at(p);
         p += 1;
         match conv {
-            // The low byte of the truncated number, written raw: no width, no padding.
-            b'c' => put(&mut out, &mut room, &[truncate(number(arg)) as u8]),
+            // `_ftol` (`0x88b9c0`) at `0x8181da` here and at `0x8181fa` for `%d` and `%i`. The low
+            // byte, written raw: no width, no padding.
+            b'c' => put(&mut out, &mut room, &[ftol(stack.number(lua, arg)?) as u8]),
             // `0x84f030` then swaps `.` and `,` between digits under a locale flag, which an
             // integer's text never holds.
             b'd' | b'i' => {
-                let v = truncate(number(arg));
+                let v = ftol(stack.number(lua, arg)?);
                 let text = spec.integer(v < 0, u64::from(v.unsigned_abs()), 10, false, true);
                 put(&mut out, &mut room, &text);
             }
             b'o' | b'u' | b'x' | b'X' => {
-                let v = truncate(number(arg)) as u32;
+                let v = truncate(stack.number(lua, arg)?) as u32;
                 let (base, upper) = match conv {
                     b'o' => (8, false),
                     b'u' => (10, false),
@@ -102,14 +103,15 @@ pub(crate) fn format(lua: &Lua, args: &MultiValue) -> mlua::Result<String> {
             // `F` is rewritten to `f` in the spec (`0x818290`).
             b'e' | b'E' | b'f' | b'F' | b'g' | b'G' => {
                 let upper = matches!(conv, b'E' | b'G');
-                let text = spec.float(conv.to_ascii_lowercase(), upper, number(arg));
+                let number = stack.number(lua, arg)?;
+                let text = spec.float(conv.to_ascii_lowercase(), upper, number);
                 put(&mut out, &mut room, &text);
             }
             b's' => {
-                let s = to_bytes(lua, args.get(arg)).unwrap_or_else(|| b"(null)".to_vec());
+                let s = stack.string(lua, arg)?;
                 put(&mut out, &mut room, &spec.string(&s));
             }
-            _ => return Err(mlua::Error::runtime("invalid option in `format'")),
+            _ => return Err(raise(lua, "invalid option in `format'")),
         }
     }
     if let Some(nul) = out.iter().position(|&b| b == 0) {
@@ -118,21 +120,117 @@ pub(crate) fn format(lua: &Lua, args: &MultiValue) -> mlua::Result<String> {
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
-/// `lua_tolstring`: a string's bytes, a number's text, else absent (a NULL `char*`).
-fn to_bytes(lua: &Lua, v: Option<&Value>) -> Option<Vec<u8>> {
-    let v = v?;
-    if !matches!(v, Value::String(_) | Value::Integer(_) | Value::Number(_)) {
-        return None;
-    }
-    lua.coerce_string(v.clone())
-        .ok()
-        .flatten()
-        .map(|s| s.as_bytes().to_vec())
+/// The binding's stack from its second slot (`args[i]` is slot `i + 2`), with the numbers that
+/// `lua_tolstring` has turned into strings in place (`0x856ea0` stores the string in the slot), so
+/// that a later conversion of the same `%N$` slot reads the string.
+struct Stack<'a> {
+    args: &'a MultiValue,
+    converted: Vec<(usize, mlua::String)>,
 }
 
-/// x87 truncation to the low dword, as `_ftol` (`0x88b9c0`) and `fistp` under a chop control word
-/// (`0x818245`) leave it: a value past 64 bits, or NaN, is the integer indefinite, whose low dword
-/// is 0.
+impl Stack<'_> {
+    fn get(&self, i: usize) -> Option<Value> {
+        match self.converted.iter().find(|(at, _)| *at == i) {
+            Some((_, s)) => Some(Value::String(s.clone())),
+            None => self.args.get(i).cloned(),
+        }
+    }
+
+    /// `luaL_checknumber` (`0x84fab0`): a number, or a string that converts to one, else raise.
+    fn number(&self, lua: &Lua, i: usize) -> mlua::Result<f64> {
+        let Some(v) = self.get(i) else {
+            return Err(arg_error(lua, i + 2, "number", "no value"));
+        };
+        match lua.coerce_number(v.clone())? {
+            Some(n) => Ok(n),
+            None => Err(arg_error(lua, i + 2, "number", type_name(&v))),
+        }
+    }
+
+    /// `luaL_checklstring` (`0x84f9f0`): a string's bytes, or a number's text (left in the slot in
+    /// its place), else raise.
+    fn string(&mut self, lua: &Lua, i: usize) -> mlua::Result<Vec<u8>> {
+        let s = match self.get(i) {
+            None => return Err(arg_error(lua, i + 2, "string", "no value")),
+            Some(Value::String(s)) => s,
+            Some(v @ (Value::Integer(_) | Value::Number(_))) => {
+                let Some(s) = lua.coerce_string(v)? else {
+                    return Err(arg_error(lua, i + 2, "string", "number"));
+                };
+                self.converted.push((i, s.clone()));
+                s
+            }
+            Some(v) => return Err(arg_error(lua, i + 2, "string", type_name(&v))),
+        };
+        Ok(s.as_bytes().to_vec())
+    }
+}
+
+/// `luaL_typename`: Lua's name of the value's type.
+fn type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Nil => "nil",
+        Value::Boolean(_) => "boolean",
+        Value::LightUserData(_) | Value::UserData(_) | Value::Error(_) => "userdata",
+        Value::Integer(_) | Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Table(_) => "table",
+        Value::Function(_) => "function",
+        Value::Thread(_) => "thread",
+        other => other.type_name(),
+    }
+}
+
+/// `luaL_argerror` (`0x84f8b0`) for stack slot `slot`: `bad argument #%d to '%s' (%s expected, got
+/// %s)`, the binding's name from its call (`?` without one), and a method call's slots counted
+/// from its first argument after the object. Lua 5.1's `getinfo "n"` names a function only from a
+/// Lua caller's call instruction, so a call from C, or from one of Benilla's Lua stand-ins for the
+/// reference's C code (a hook wrapper, `securecall`), has no name.
+fn arg_error(lua: &Lua, slot: usize, expected: &str, got: &str) -> mlua::Error {
+    let (name, method) = if super::stdlib::runs_as_c(lua, 1) {
+        (None, false)
+    } else {
+        lua.inspect_stack(0, |d| {
+            let names = d.names();
+            (
+                names.name.map(|n| n.into_owned()),
+                names.name_what == Some("method"),
+            )
+        })
+        .unwrap_or((None, false))
+    };
+    // The formatter reads slot 2 or later, so a method's count never reaches the object.
+    let narg = if method { slot - 1 } else { slot };
+    let name = name.as_deref().unwrap_or("?");
+    raise(
+        lua,
+        &format!("bad argument #{narg} to '{name}' ({expected} expected, got {got})"),
+    )
+}
+
+/// `luaL_error` (`0x84f280`): the message behind `luaL_where(L, 1)` (`0x84f210`), the calling
+/// line as `short_src:line: ` when it has one. Level 1 is the binding's caller; a C caller has no
+/// line, and neither has one of Benilla's Lua stand-ins for the reference's C code.
+fn raise(lua: &Lua, msg: &str) -> mlua::Error {
+    if super::stdlib::runs_as_c(lua, 1) {
+        return mlua::Error::runtime(msg.to_owned());
+    }
+    let at = lua
+        .inspect_stack(1, |d| {
+            let line = d.current_line().filter(|&l| l > 0)?;
+            let src = d.source();
+            Some(format!(
+                "{}:{line}: ",
+                src.short_src.as_deref().unwrap_or("")
+            ))
+        })
+        .flatten()
+        .unwrap_or_default();
+    mlua::Error::runtime(format!("{at}{msg}"))
+}
+
+/// `%o`, `%u`, `%x` and `%X`'s integer: `fistp qword` under a chop control word (`0x818245`), its low
+/// dword taken: a value past 64 bits, or NaN, is the integer indefinite, whose low dword is 0.
 fn truncate(n: f64) -> i32 {
     // 2^63, exact as a double.
     const LIMIT: f64 = 9_223_372_036_854_775_808.0;
@@ -530,22 +628,273 @@ mod tests {
         );
     }
 
-    /// `lua_tonumber` and `lua_tolstring` read each argument: nothing raises.
+    /// The error a chunk named `@Caller.lua` raises, its traceback left out.
+    fn raised(s: &UiScript, chunk: &str) -> String {
+        let err = s
+            .run_chunk_named(chunk.as_bytes(), "@Caller.lua")
+            .unwrap_err();
+        crate::script::lua_message(&err)
+    }
+
+    /// `luaL_checknumber` (`0x84fab0`) reads every numeric conversion's argument.
     #[test]
-    fn a_wrong_or_missing_argument_prints_zero_or_null() {
+    fn a_numeric_conversion_of_a_non_number_raises() {
+        let s = wotlk();
+        for conv in [
+            "c", "d", "i", "o", "u", "x", "X", "e", "E", "f", "F", "g", "G",
+        ] {
+            for (arg, got) in [
+                ("'abc'", "string"),
+                ("true", "boolean"),
+                ("{}", "table"),
+                ("nil", "nil"),
+            ] {
+                assert_eq!(
+                    raised(&s, &format!("Label:SetFormattedText('%{conv}', {arg})")),
+                    format!(
+                        "Caller.lua:1: bad argument #2 to 'SetFormattedText' \
+                         (number expected, got {got})"
+                    ),
+                    "%{conv} of {arg}"
+                );
+            }
+        }
+        assert_eq!(
+            raised(&s, "Label:SetFormattedText('%d')"),
+            "Caller.lua:1: bad argument #2 to 'SetFormattedText' (number expected, got no value)"
+        );
+    }
+
+    /// A string that converts to a number is one, as `lua_tonumber` reads it.
+    #[test]
+    fn a_numeric_string_is_a_number() {
         let s = wotlk();
         assert_eq!(
-            formatted(&s, r#""%d|%d", "12", "abc""#).as_deref(),
-            Some("12|0")
+            formatted(&s, r#""%d|%x|%.1f|%c", "12", "0x10", " 1e1 ", "65""#).as_deref(),
+            Some("12|10|10.0|A")
+        );
+    }
+
+    /// `luaL_checklstring` (`0x84f9f0`, called at `0x818304`) reads each `%s` argument: a number
+    /// prints as its text, anything else raises.
+    #[test]
+    fn a_string_conversion_of_a_non_string_raises() {
+        let s = wotlk();
+        for (arg, got) in [
+            ("nil", "nil"),
+            ("false", "boolean"),
+            ("{}", "table"),
+            ("print", "function"),
+            ("coroutine.create(function() end)", "thread"),
+        ] {
+            assert_eq!(
+                raised(&s, &format!("Label:SetFormattedText('%s', {arg})")),
+                format!(
+                    "Caller.lua:1: bad argument #2 to 'SetFormattedText' \
+                     (string expected, got {got})"
+                ),
+                "%s of {arg}"
+            );
+        }
+        assert_eq!(
+            raised(&s, "Label:SetFormattedText('%s')"),
+            "Caller.lua:1: bad argument #2 to 'SetFormattedText' (string expected, got no value)"
         );
         assert_eq!(
-            formatted(&s, r#""%d %.1f %s""#).as_deref(),
-            Some("0 0.0 (null)")
+            formatted(&s, r#""%s %s", 12, 1.5"#).as_deref(),
+            Some("12 1.5")
         );
-        assert_eq!(formatted(&s, r#""%s", {}"#).as_deref(), Some("(null)"));
-        // A nil format is an empty text, which `FontString:GetText` answers as nil.
-        assert_eq!(formatted(&s, "nil"), None);
+    }
+
+    /// The format is read the same way first (`0x818094`): a number is its text.
+    #[test]
+    fn a_format_that_is_not_a_string_raises() {
+        let s = wotlk();
+        for (arg, got) in [("nil", "nil"), ("true", "boolean"), ("{}", "table")] {
+            assert_eq!(
+                raised(&s, &format!("Label:SetFormattedText({arg})")),
+                format!(
+                    "Caller.lua:1: bad argument #1 to 'SetFormattedText' \
+                     (string expected, got {got})"
+                ),
+                "{arg}"
+            );
+        }
+        assert_eq!(
+            raised(&s, "Label:SetFormattedText()"),
+            "Caller.lua:1: bad argument #1 to 'SetFormattedText' (string expected, got no value)"
+        );
         assert_eq!(formatted(&s, "5").as_deref(), Some("5"));
+    }
+
+    /// `luaL_argerror` (`0x84f8b0`) counts the stack slot, one fewer for a method call
+    /// (`0x84f911`), names the binding as it was called (`?` from C), and `luaL_error` puts the
+    /// calling line ahead (`0x84f210`), none from C.
+    #[test]
+    fn the_bad_argument_is_counted_and_named_as_it_was_called() {
+        let s = wotlk();
+        assert_eq!(
+            raised(&s, "Label:SetFormattedText('%2$d', 1, 'x')"),
+            "Caller.lua:1: bad argument #3 to 'SetFormattedText' (number expected, got string)"
+        );
+        assert_eq!(
+            raised(&s, "Label.SetFormattedText(Label, '%d', 'x')"),
+            "Caller.lua:1: bad argument #3 to 'SetFormattedText' (number expected, got string)"
+        );
+        assert_eq!(
+            raised(&s, "local f = Label.SetFormattedText\nf(Label, '%d', 'x')"),
+            "Caller.lua:2: bad argument #3 to 'f' (number expected, got string)"
+        );
+        // The calling line is the binding's caller's, not a line further out.
+        assert_eq!(
+            raised(
+                &s,
+                "-- one\nlocal function g()\n  Label:SetFormattedText('%d', 'x')\nend\ng()"
+            ),
+            "Caller.lua:3: bad argument #2 to 'SetFormattedText' (number expected, got string)"
+        );
+        // From C (`pcall`), rethrown as it was raised.
+        assert_eq!(
+            raised(
+                &s,
+                "local _, e = pcall(Label.SetFormattedText, Label, '%d', 'x')\nerror(e, 0)"
+            ),
+            "bad argument #3 to '?' (number expected, got string)"
+        );
+        // The format's own raises take the calling line too.
+        assert_eq!(
+            raised(&s, "Label:SetFormattedText('%q', 1)"),
+            "Caller.lua:1: invalid option in `format'"
+        );
+    }
+
+    /// A hooked binding is called by the hook wrapper, a C closure in the reference (`0x817050`,
+    /// pushed at `0x817266`), and `securecall`'s call is C too (`0x816f30`): neither caller has a
+    /// line or names the binding, though Benilla writes both in Lua.
+    #[test]
+    fn a_call_from_a_hook_or_securecall_has_no_line_and_no_name() {
+        let s = wotlk();
+        for obj in ["Label", "Btn"] {
+            s.eval::<()>(&format!(
+                "hooksecurefunc({obj}, 'SetFormattedText', function() end)"
+            ))
+            .unwrap();
+            assert_eq!(
+                raised(&s, &format!("{obj}:SetFormattedText('%d', 'x')")),
+                "bad argument #3 to '?' (number expected, got string)",
+                "{obj}"
+            );
+            assert_eq!(
+                raised(&s, &format!("{obj}:SetFormattedText('%q', 1)")),
+                "invalid option in `format'",
+                "{obj}"
+            );
+            // `securecall` hands the error to the error handler; the chunk rethrows it.
+            assert_eq!(
+                raised(
+                    &s,
+                    &format!(
+                        "local got\nseterrorhandler(function(m) got = m end)\n\
+                         securecall({obj}.SetFormattedText, {obj}, '%s', nil)\nerror(got, 0)"
+                    )
+                ),
+                "bad argument #3 to '?' (string expected, got nil)",
+                "{obj}"
+            );
+        }
+    }
+
+    /// `Probe`, a button under the pointer whose `OnEnter` is set by `setup`, entered with the
+    /// error handler keeping the message; that message, rethrown as it was raised.
+    fn entered(setup: &str) -> String {
+        let mut s = wotlk();
+        s.set_screen_size(800.0, 600.0);
+        s.run(&format!(
+            r#"seterrorhandler(function(m) Got = m end)
+               local b = CreateFrame("Button", "Probe")
+               b:SetPoint("BOTTOMLEFT", 100, 100); b:SetWidth(100); b:SetHeight(20)
+               {setup}"#
+        ))
+        .unwrap();
+        s.resolve();
+        s.mouse_move(150.0, 110.0);
+        raised(&s, "assert(Got ~= nil, 'no error') error(Got, 0)")
+    }
+
+    /// A binding set as a script is run by the handler call, C in the reference (`lua_pcall` at
+    /// `0x81a176`), though Benilla writes it in Lua: no line, no name, and the format's slot is
+    /// counted as it is, `OnEnter`'s motion flag.
+    #[test]
+    fn a_binding_set_as_a_script_has_no_line_and_no_name() {
+        assert_eq!(
+            entered(r#"b:SetScript("OnEnter", b.SetFormattedText)"#),
+            "bad argument #2 to '?' (string expected, got boolean)"
+        );
+    }
+
+    /// A binding given as a script's hook is run by the hook wrapper, the C closure `0x817050`
+    /// that `HookScript` pushes too (`0x49ef21`), though Benilla writes it in Lua.
+    #[test]
+    fn a_binding_given_as_a_script_hook_has_no_line_and_no_name() {
+        assert_eq!(
+            entered(
+                r#"b:SetScript("OnEnter", function() end)
+                   b:HookScript("OnEnter", b.SetFormattedText)"#
+            ),
+            "bad argument #2 to '?' (string expected, got boolean)"
+        );
+    }
+
+    /// Each argument is read when the walk reaches its conversion: those after the last one read
+    /// are never checked, nor any past the full buffer, and a raise leaves the old text.
+    #[test]
+    fn only_the_arguments_the_walk_reaches_are_checked() {
+        let s = wotlk();
+        assert_eq!(formatted(&s, r#""%d", 1, "x", {}"#).as_deref(), Some("1"));
+        assert_eq!(formatted(&s, r#""%2$d", {}, 7"#).as_deref(), Some("7"));
+        let len: usize = s
+            .eval(
+                r#"Label:SetFormattedText(string.rep("x", 5000) .. "%d", "abc")
+                   return string.len(Label:GetText())"#,
+            )
+            .unwrap();
+        assert_eq!(len, 4095);
+        let kept: Option<String> = s
+            .eval(
+                r#"Label:SetText("old")
+                   pcall(Label.SetFormattedText, Label, "%d %d", 1, "x")
+                   return Label:GetText()"#,
+            )
+            .unwrap();
+        assert_eq!(kept.as_deref(), Some("old"));
+    }
+
+    /// `lua_tolstring` leaves a number's text in its slot (`0x856ea0`), so a later conversion of
+    /// that slot reads the text, rounded to 14 digits.
+    #[test]
+    fn a_number_read_as_text_stays_text_in_its_slot() {
+        let s = wotlk();
+        assert_eq!(
+            formatted(&s, r#""%1$.17g %1$s", 0.1 + 0.2"#).as_deref(),
+            Some("0.30000000000000004 0.3")
+        );
+        assert_eq!(
+            formatted(&s, r#""%1$s %1$.17g", 0.1 + 0.2"#).as_deref(),
+            Some("0.3 0.29999999999999999")
+        );
+    }
+
+    /// The button's `SetFormattedText` (`0x9779b0`) reads its arguments through the same code.
+    #[test]
+    fn a_button_raises_on_a_bad_argument() {
+        let s = wotlk();
+        for obj in ["Btn", "Check"] {
+            assert_eq!(
+                raised(&s, &format!("{obj}:SetFormattedText('%d %s', 1)")),
+                "Caller.lua:1: bad argument #3 to 'SetFormattedText' (string expected, got no value)",
+                "{obj}"
+            );
+        }
     }
 
     #[test]
@@ -561,32 +910,213 @@ mod tests {
         );
     }
 
+    /// `%d` and `%i` take `_ftol` (`0x88b9c0`): NaN and the infinities are the integer indefinite.
+    #[test]
+    fn a_signed_conversion_prints_nan_and_infinities_as_the_lowest_integer() {
+        let s = wotlk();
+        assert_eq!(
+            formatted(&s, r#""%d %d %i", 0/0, math.huge, -math.huge"#).as_deref(),
+            Some("-2147483648 -2147483648 -2147483648")
+        );
+    }
+
+    /// A truncation outside 32 bits is the integer indefinite too, never its low dword.
+    #[test]
+    fn a_signed_conversion_prints_a_number_past_32_bits_as_the_lowest_integer() {
+        let s = wotlk();
+        assert_eq!(
+            formatted(&s, r#""%d %i %d %d", 5e9, 4294967296, -5e9, 1e300"#).as_deref(),
+            Some("-2147483648 -2147483648 -2147483648 -2147483648")
+        );
+    }
+
+    /// Fractions truncate toward zero first, so the last ones inside the range still fit.
+    #[test]
+    fn a_signed_conversion_keeps_the_ends_of_the_32_bit_range() {
+        let s = wotlk();
+        assert_eq!(
+            formatted(
+                &s,
+                r#""%d %d %d %i", 2147483647.9, 2147483648, -2147483648.9, -2147483649"#
+            )
+            .as_deref(),
+            Some("2147483647 -2147483648 -2147483648 -2147483648")
+        );
+    }
+
+    /// `%c` writes the low byte of the same integer: 0 out of range, which ends the text.
+    #[test]
+    fn a_character_past_32_bits_ends_the_text() {
+        let s = wotlk();
+        // 2^32 + 65: its low dword's byte would be `A`.
+        assert_eq!(formatted(&s, r#""a%cb", 4294967361"#).as_deref(), Some("a"));
+        assert_eq!(formatted(&s, r#""a%cb", 0/0"#).as_deref(), Some("a"));
+    }
+
+    /// `%o %u %x %X` keep the chop store's low dword (`0x818259`), unlike `%d`.
+    #[test]
+    fn an_unsigned_conversion_keeps_the_low_dword() {
+        let s = wotlk();
+        assert_eq!(
+            formatted(&s, r#""%u %x %u %d", 5e9, 0/0, math.huge, 5e9"#).as_deref(),
+            Some("705032704 0 0 -2147483648")
+        );
+    }
+
+    /// -0.0 made at run time, so that no constant folds it into a plain 0.
+    const NEGATIVE_ZERO: &str = "-1/math.huge";
+
+    #[test]
+    fn the_negative_zero_is_negative() {
+        let s = wotlk();
+        let negative: bool = s
+            .eval(&format!("return 1/({NEGATIVE_ZERO}) == -math.huge"))
+            .unwrap();
+        assert!(negative);
+    }
+
+    /// Each edge of `_ftol`'s range: the last values inside keep their truncation; the first ones
+    /// outside, NaN and the infinities are `0x80000000`; ±0.5 and -0.0 truncate to a plain 0.
+    #[test]
+    fn a_signed_conversion_pins_each_edge_of_the_range() {
+        let s = wotlk();
+        for (value, want) in [
+            ("2147483647", "2147483647"),
+            ("2147483648", "-2147483648"),
+            ("-2147483648", "-2147483648"),
+            ("-2147483649", "-2147483648"),
+            ("0.5", "0"),
+            ("-0.5", "0"),
+            (NEGATIVE_ZERO, "0"),
+            ("0/0", "-2147483648"),
+            ("math.huge", "-2147483648"),
+            ("-math.huge", "-2147483648"),
+        ] {
+            assert_eq!(
+                formatted(&s, &format!(r#""%d", {value}"#)).as_deref(),
+                Some(want),
+                "%d of {value}"
+            );
+        }
+        // The sign printed is the integer's, so -0.0 takes a plus.
+        assert_eq!(
+            formatted(&s, &format!(r#""%+d", {NEGATIVE_ZERO}"#)).as_deref(),
+            Some("+0")
+        );
+    }
+
+    /// `%c` at the same edges: `0x80000000`'s low byte is 0, which ends the text, as is a
+    /// fraction's 0; 2^31 + 65 and -2^31 - 191 would leave an `A` in the low dword.
+    #[test]
+    fn a_character_pins_each_edge_of_the_range() {
+        let s = wotlk();
+        for value in [
+            "2147483648",
+            "2147483713",
+            "-2147483648",
+            "-2147483649",
+            "-2147483839",
+            "0.5",
+            "-0.5",
+            NEGATIVE_ZERO,
+            "0/0",
+            "math.huge",
+            "-math.huge",
+        ] {
+            assert_eq!(
+                formatted(&s, &format!(r#""a%cb", {value}"#)).as_deref(),
+                Some("a"),
+                "%c of {value}"
+            );
+        }
+        // 2147483647 still fits: its low byte, 0xFF, is written and the text goes on.
+        let text = formatted(&s, r#""a%cb", 2147483647"#).unwrap();
+        assert!(
+            text.len() > 2 && text.starts_with('a') && text.ends_with('b'),
+            "{text:?}"
+        );
+    }
+
+    /// `%u` and `%x` at the same edges keep the chop store's low dword: -2^31 - 1 is 0x7fffffff
+    /// and NaN and the infinities are 0, where `_ftol` would give 0x80000000.
+    #[test]
+    fn an_unsigned_conversion_pins_each_edge_of_the_low_dword() {
+        let s = wotlk();
+        for (value, want) in [
+            ("2147483647", "2147483647 7fffffff"),
+            ("2147483648", "2147483648 80000000"),
+            ("-2147483648", "2147483648 80000000"),
+            ("-2147483649", "2147483647 7fffffff"),
+            ("0.5", "0 0"),
+            ("-0.5", "0 0"),
+            (NEGATIVE_ZERO, "0 0"),
+            ("0/0", "0 0"),
+            ("math.huge", "0 0"),
+            ("-math.huge", "0 0"),
+        ] {
+            assert_eq!(
+                formatted(&s, &format!(r#""%u %x", {value}, {value}"#)).as_deref(),
+                Some(want),
+                "%u %x of {value}"
+            );
+        }
+    }
+
+    /// The button's `SetFormattedText` (`0x9779b0`) formats through the same code.
+    #[test]
+    fn a_button_prints_a_number_past_32_bits_as_the_lowest_integer() {
+        let s = wotlk();
+        let text: Option<String> = s
+            .eval(r#"Btn:SetFormattedText("%d %i", 5e9, 0/0) return Btn:GetText()"#)
+            .unwrap();
+        assert_eq!(text.as_deref(), Some("-2147483648 -2147483648"));
+    }
+
     #[test]
     fn a_nul_ends_the_text() {
         let s = wotlk();
         assert_eq!(formatted(&s, r#""a%cb", 0"#).as_deref(), Some("a"));
     }
 
+    /// An unknown conversion and a spec past 125 bytes raise through `luaL_error` (`0x818329`,
+    /// `0x818175`), with the calling line ahead, before their argument is read.
     #[test]
     fn an_unknown_conversion_or_a_long_spec_raises() {
         let s = wotlk();
+        let long = format!("'%{}d', 'x'", "1".repeat(126));
         for (args, msg) in [
-            (r#""%q", 1"#, "invalid option in `format'"),
-            (r#""50%""#, "invalid option in `format'"),
+            ("'%q', 'x'", "invalid option in `format'"),
+            ("'50%'", "invalid option in `format'"),
             (
-                &format!(r#""%{}d", 1"#, "1".repeat(126)) as &str,
+                &long as &str,
                 "invalid format (width or precision too long)",
             ),
         ] {
-            let err = s
-                .eval::<()>(&format!("Label:SetFormattedText({args})"))
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains(msg), "{args}: {err}");
+            assert_eq!(
+                raised(&s, &format!("Label:SetFormattedText({args})")),
+                format!("Caller.lua:1: {msg}"),
+                "{args}"
+            );
         }
         // 125 is the longest spec taken.
         let long = formatted(&s, &format!(r#""%{}d", 1"#, "0".repeat(124) + "8"));
         assert_eq!(long.map(|t| t.len()), Some(8));
+    }
+
+    /// The font check (`0x48d838`) comes before the formatter: a fontless string raises it,
+    /// whatever its arguments.
+    #[test]
+    fn a_fontless_string_raises_font_not_set_before_a_bad_argument() {
+        let s = wotlk();
+        s.eval::<()>(r#"NoFont = Holder:CreateFontString("NoFont", "ARTWORK")"#)
+            .unwrap();
+        for args in ["'%d', 'x'", "nil", "'%q'"] {
+            let err = raised(&s, &format!("NoFont:SetFormattedText({args})"));
+            assert!(
+                err.ends_with("NoFont:SetFormattedText(): Font not set"),
+                "{args}: {err}"
+            );
+        }
     }
 
     /// The 4096-byte buffer holds 4095 bytes and the terminator.

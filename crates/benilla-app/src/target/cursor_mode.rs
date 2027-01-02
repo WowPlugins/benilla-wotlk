@@ -5,7 +5,9 @@
 
 use bevy::prelude::*;
 
-use crate::net::{ObjectStore, Reputations, SelfPlayer};
+use crate::spell::usable::{group_test, UnitStoreLookup};
+use crate::units::unit_auras::UnitAuras;
+use benilla_session::net::{ObjectStore, Reputations, SelfPlayer};
 
 use super::ring::Factions;
 use super::{go_is_nearest, Hovered, HoveredObject};
@@ -221,29 +223,30 @@ const UNIT_FLAG_PACIFIED: u32 = 0x0002_0000;
 /// click (`0x7313a3`): the skinning spell lookup's (`0x53bce0`) slot for it, refused for a player
 /// that the assist check passes (`0x7313c5`, `0x4f7e3a`), so a friendly body takes no skin leg.
 pub(super) fn unit_skin_spell(
-    learned: &crate::ui_action::LearnedAbilities,
+    learned: &crate::windows::action::LearnedAbilities,
     store: &ObjectStore,
     self_store: Option<&ObjectStore>,
     factions: Option<&Factions>,
     reputations: &Reputations,
     party: &dyn super::GroupMembers,
-    names: Option<&crate::names::NameCache>,
+    names: Option<&crate::units::names::NameCache>,
 ) -> Option<u32> {
     skin_leg_spell(
         learned,
-        crate::ui_action::SkinSubject::of(store, names),
+        crate::windows::action::SkinSubject::of(store, names),
         || super::can_assist(Some(store), factions, reputations, party, self_store, names),
     )
 }
 
 /// [`unit_skin_spell`] past the object reads: `can_assist` is asked of a player only.
 fn skin_leg_spell(
-    learned: &crate::ui_action::LearnedAbilities,
-    subject: crate::ui_action::SkinSubject,
+    learned: &crate::windows::action::LearnedAbilities,
+    subject: crate::windows::action::SkinSubject,
     can_assist: impl FnOnce() -> bool,
 ) -> Option<u32> {
     let spell = learned.skinning_spell(subject)?;
-    (subject != crate::ui_action::SkinSubject::PlayerOrCorpse || !can_assist()).then_some(spell)
+    (subject != crate::windows::action::SkinSubject::PlayerOrCorpse || !can_assist())
+        .then_some(spell)
 }
 
 /// The skin leg's cursor: a player's body takes the insignia by the player's side (`0x4f7e6f`), a
@@ -251,10 +254,10 @@ fn skin_leg_spell(
 /// herb, Mine(11) for rock and bolts.
 fn skin_cursor(
     store: &ObjectStore,
-    names: Option<&crate::names::NameCache>,
+    names: Option<&crate::units::names::NameCache>,
     side: Option<u8>,
 ) -> CursorKind {
-    use crate::ui_action::SkinSubject;
+    use crate::windows::action::SkinSubject;
     match SkinSubject::of(store, names) {
         SkinSubject::PlayerOrCorpse => insignia_cursor(side),
         SkinSubject::Creature { type_flags } => skin_cursor_kind(type_flags),
@@ -297,7 +300,7 @@ fn in_skin_reach(max_range: f32, dist_sq: f32) -> bool {
 }
 
 fn skin_cursor_kind(type_flags: u32) -> CursorKind {
-    match crate::ui_action::skinning_type(type_flags) {
+    match crate::windows::action::skinning_type(type_flags) {
         1 => CursorKind::GatherHerbs,
         2 | 3 => CursorKind::Mine,
         _ => CursorKind::Skin,
@@ -307,8 +310,10 @@ fn skin_cursor_kind(type_flags: u32) -> CursorKind {
 /// The hovered unit is one the unit dispatcher forks to its attack arm for: alive or feigning,
 /// refused by the interact check and passed by the attack check. The sword also needs the player's
 /// own legs ([`player_attack_legs`]), which the arm tests again inside.
+/// Where the seat or view refuses the unit cursor (`0x4f7ab1`), the second is our own attack-now
+/// verdict, which the new-target validation reads in the sword's place.
 #[derive(Resource, Default, Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct AttackFork(pub(crate) bool);
+pub(crate) struct AttackFork(pub(crate) bool, pub(crate) Option<bool>);
 
 /// The player's legs of the classifier's attack leg (`0x4f7a50`), after the NPC, loot and skin
 /// arms: the attack-now check (`0x729a70`), not pacified, in control. Any failure clears to Point.
@@ -391,6 +396,10 @@ pub(crate) const GO_TYPE_TEXT: i32 = 9;
 /// MAILBOX(19) shows Mail. RITUAL(18) keeps the base cursor in 3.3.5a (its type `0x712080`
 /// overrides only the use check), so a summoning stone shows the gear; 1.12 shared the mailbox's.
 pub(super) const GO_TYPE_MAILBOX: i32 = 19;
+/// `GAMEOBJECT_TYPE_SUMMONING_RITUAL` (18): its use check adds [`ritual_refuses`].
+const GO_TYPE_RITUAL: i32 = 18;
+/// The `UNIT_FIELD_FLAGS` bit the in-combat test reads beside auto-attack (`0x71afb0`).
+const UNIT_FLAG_PET_IN_COMBAT: u32 = 0x0000_0800;
 /// `GAMEOBJECT_TYPE_GUILD_BANK` (34), a guild vault: 3.3.5a gives it a strategy of its own
 /// (`0x712ac0`), whose cursor is Buy, grayed out of reach (`0x70b910`).
 pub(super) const GO_TYPE_GUILD_BANK: i32 = 34;
@@ -487,7 +496,7 @@ const GO_DYNFLAG_NO_USE: u32 = 0x4;
 /// so a data gap never blanks the world.
 fn go_type_admits(type_id: i32, reaction: Option<u8>, trap_open: bool) -> bool {
     if type_id == GO_TYPE_TRAP {
-        trap_open && reaction.is_none_or(|r| r == 1)
+        trap_open && reaction.is_none_or(|r| r <= 1)
     } else {
         reaction.is_none_or(|r| r > 1)
     }
@@ -512,25 +521,6 @@ pub(crate) fn go_can_use(
 
 /// `GAMEOBJECT_TYPE_TRAP` (6), the one type with its own arm and an inverted faction term.
 const GO_TYPE_TRAP: i32 = 6;
-
-/// A GameObject's reaction toward us on the 1/3/4 scale: the reference's chain, the GameObject's
-/// template toward the player's. No faction is neutral; `None` when unresolvable, which callers
-/// pass. Only the template comparator runs: every shipped GameObject faction (114, 35, 14 and 1375)
-/// resolves through it, so the reference's reputation arm and a `GAMEOBJECT_CREATED_BY` creator's
-/// reaction are not applied.
-pub(crate) fn go_reaction(
-    factions: Option<&Factions>,
-    go_faction: u32,
-    self_store: Option<&ObjectStore>,
-) -> Option<u8> {
-    if go_faction == 0 {
-        return Some(benilla_formats::Reaction::Neutral as u8);
-    }
-    let catalog = factions?.catalog();
-    let go_tpl = catalog.template(go_faction)?;
-    let self_tpl = catalog.template(self_store?.0.unit_faction_template()?)?;
-    Some(go_tpl.reaction_toward(self_tpl) as u8)
-}
 
 /// Whether a picked object becomes the mouseover at all (`[vtbl+0x54]`): false publishes the null
 /// mouseover, so no tooltip, brighten or cursor. For a GameObject it is the type's slot `+0xc`, not
@@ -592,7 +582,7 @@ pub(crate) fn fishing_channel_owned(
 /// may use it (`0x710410`, property `0x5e`, a CHAIR's `data[2]`) refuses everyone whose guid is
 /// not its `GAMEOBJECT_CREATED_BY`. A template not yet answered, or no guid of our own, passes.
 pub(crate) fn creator_only_refuses(
-    template: Option<&crate::go_templates::GoTemplate>,
+    template: Option<&crate::game_world::go_templates::GoTemplate>,
     store: &ObjectStore,
     self_store: Option<&ObjectStore>,
 ) -> bool {
@@ -617,8 +607,8 @@ fn cursor_kind_from_lock_name(name: &str) -> Option<CursorKind> {
 /// (`[lockRow+0x24]`, no scan), then that `LockType.dbc` row's CursorName.
 fn go_lock_cursor(
     lock_id: u32,
-    locks: Option<&crate::go_templates::Locks>,
-    lock_types: Option<&crate::go_templates::LockTypes>,
+    locks: Option<&crate::game_world::go_templates::Locks>,
+    lock_types: Option<&crate::game_world::go_templates::LockTypes>,
 ) -> Option<CursorKind> {
     if lock_id == 0 {
         return None;
@@ -629,14 +619,106 @@ fn go_lock_cursor(
     cursor_kind_from_lock_name(name)
 }
 
-/// A highlightable GameObject's cursor: TEXT and the Mail types by type, any other its lock's
-/// data-named cursor or the gear.
+/// A highlightable GameObject's cursor (`0x4f59f0`): TEXT and the Mail types by type, any other
+/// its lock's data-named cursor or the gear.
 fn go_cursor_kind(type_id: i32, lock_cursor: Option<CursorKind>) -> CursorKind {
     match type_id {
         GO_TYPE_TEXT => CursorKind::Inspect,
         GO_TYPE_MAILBOX => CursorKind::Mail,
         GO_TYPE_GUILD_BANK => CursorKind::Buy,
         _ => lock_cursor.unwrap_or(CursorKind::Interact),
+    }
+}
+
+/// The ritual's use check (`0x712080`) ahead of the shared one, `true` to refuse: its spell is
+/// barred from combat and we are in it unwaived by aura 262, or a player made the object who is
+/// not streamed or not in our party or raid.
+fn ritual_refuses(
+    spell_id: u32,
+    go: &ObjectStore,
+    me: &ObjectStore,
+    engaged: bool,
+    spells: Option<&benilla_formats::SpellCatalog>,
+    names: Option<&crate::units::names::NameCache>,
+    party: &dyn super::GroupMembers,
+    units: &dyn UnitStoreLookup,
+) -> bool {
+    // In combat is `0x71afb0`'s test, not `UNIT_FLAG_IN_COMBAT`: flag `0x800` or an auto-attack.
+    let in_combat = me.0.unit_flags() & UNIT_FLAG_PET_IN_COMBAT != 0 || engaged;
+    if let Some((spells, spell)) = spells.and_then(|c| Some((c, c.get(spell_id)?))) {
+        let mine = me.0.object_guid().and_then(|g| units.auras(g));
+        let unit = |guid| {
+            let store = units.store(guid)?;
+            store.0.is_unit().then(|| (store, units.auras(guid)))
+        };
+        if spell.attributes & benilla_formats::ATTR_NOT_IN_COMBAT != 0
+            && in_combat
+            && !crate::spell::aura_waiver::waives_aura_state((me, mine), unit, spells, spell)
+        {
+            return true;
+        }
+    }
+    let Some(creator) =
+        go.0.gameobject_created_by()
+            .filter(|&g| benilla_protocol::guid::is_player(g))
+    else {
+        return false;
+    };
+    // The party-or-raid test (`0x718d70`) passes all the party test (`0x718ca0`) does.
+    !units
+        .store(creator)
+        .is_some_and(|c| group_test(me, c, true, names, party, Some(units), me.0.object_guid()))
+}
+
+/// What [`ritual_refuses`] reads beside the object, for the cursor and the click.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(super) struct RitualCheck<'w, 's> {
+    auras: Query<'w, 's, &'static UnitAuras>,
+    /// The server's attack start on us or our swing sent: the guid `[player+0xa20]`.
+    self_attack: Query<'w, 's, (), SelfAttacking>,
+}
+
+impl RitualCheck<'_, '_> {
+    /// Whether the object `go` is a ritual whose own use check refuses `me`.
+    pub(super) fn refuses(
+        &self,
+        go: &ObjectStore,
+        template: Option<&crate::game_world::go_templates::GoTemplate>,
+        me: &ObjectStore,
+        inputs: &super::lock::GoLockInputs,
+        names: Option<&crate::units::names::NameCache>,
+        party: &dyn super::GroupMembers,
+    ) -> bool {
+        go.0.gameobject_type_id() == GO_TYPE_RITUAL
+            && ritual_refuses(
+                template.map_or(0, |t| t.ritual_spell),
+                go,
+                me,
+                !self.self_attack.is_empty(),
+                inputs.spells.as_deref().map(|s| &s.catalog),
+                names,
+                party,
+                &CursorUnits {
+                    objects: &inputs.objects,
+                    auras: &self.auras,
+                },
+            )
+    }
+}
+
+/// The streamed units [`ritual_refuses`] looks up.
+struct CursorUnits<'a, 'w, 's> {
+    objects: &'a crate::net::Objects<'w, 's>,
+    auras: &'a Query<'w, 's, &'static UnitAuras>,
+}
+
+impl UnitStoreLookup for CursorUnits<'_, '_, '_> {
+    fn store(&self, guid: u64) -> Option<&ObjectStore> {
+        self.objects.store(guid)
+    }
+
+    fn auras(&self, guid: u64) -> Option<&UnitAuras> {
+        self.auras.get(self.objects.entity(guid)?).ok()
     }
 }
 
@@ -782,7 +864,7 @@ pub(super) struct CursorInputs<'w, 's> {
     factions: Option<Res<'w, Factions>>,
     reputations: Res<'w, Reputations>,
     /// The group, for the reaction's party rung; none without the party plugin.
-    group: Option<Res<'w, crate::ui_party::GroupState>>,
+    group: Option<Res<'w, crate::windows::party::GroupState>>,
     // `control_lost` is the attack leg's clear.
     player: Res<'w, crate::player::Player>,
     approach: Res<'w, crate::player::Approach>,
@@ -793,36 +875,47 @@ pub(super) struct CursorInputs<'w, 's> {
         (
             &'static Transform,
             Option<&'static ObjectStore>,
-            Option<&'static crate::go_anim::GoAnim>,
+            Option<&'static crate::game_world::go_anim::GoAnim>,
         ),
     >,
     self_q: Query<'w, 's, (&'static Transform, &'static ObjectStore), With<SelfPlayer>>,
-    self_guid: Option<Res<'w, crate::net::SelfGuid>>,
+    self_guid: Option<Res<'w, benilla_session::net::SelfGuid>>,
     go_inputs: super::lock::GoLockInputs<'w, 's>,
     go_range: super::use_range::GoUseRange<'w, 's>,
-    player_actions: Res<'w, crate::ui_action::PlayerActions>,
+    player_actions: Res<'w, crate::windows::action::PlayerActions>,
     // The skin legs' learned-spell slots.
-    learned: Res<'w, crate::ui_action::LearnedAbilities>,
+    learned: Res<'w, crate::windows::action::LearnedAbilities>,
     // The skin legs' range lookup (`0x802c30`): the spell rows, their modifiers and the units.
-    spells: Option<Res<'w, crate::ui_action::Spells>>,
+    spells: Option<Res<'w, crate::windows::action::Spells>>,
     spell_mods: Option<Res<'w, crate::spell::SpellModifiers>>,
     range_units: crate::spell::RangeUnits<'w, 's>,
-    player_vehicles: crate::vehicle::PlayerVehicles<'w, 's>,
-    quest: Res<'w, crate::ui_quest::QuestStatuses>,
-    loot_cfg: Res<'w, crate::ui_loot::LootConfig>,
+    player_vehicles: crate::units::vehicle::PlayerVehicles<'w, 's>,
+    interaction: crate::units::vehicle::UnitInteraction<'w, 's>,
+    quest: Res<'w, crate::windows::quest::QuestStatuses>,
+    loot_cfg: Res<'w, crate::windows::loot::LootConfig>,
     keys: Res<'w, ButtonInput<KeyCode>>,
     // `[player+0x1d28/2c]`, the object whose loot window is open.
-    loot_latch: Res<'w, crate::ui_loot::LootLatch>,
+    loot_latch: Res<'w, crate::windows::loot::LootLatch>,
     // The creature records, whose cursor name `0x715ea0` reads; absent reads no name.
-    names: Option<Res<'w, crate::names::NameCache>>,
+    names: Option<Res<'w, crate::units::names::NameCache>>,
     // The attack-now check's auto-dismount CVars (`0x71b0c0`).
     auto_dismount: Option<Res<'w, crate::spell::cast_target::AutoDismount>>,
     auto: crate::spell::AutoChecks<'w>,
+    ritual: RitualCheck<'w, 's>,
 }
+
+/// Our player with its attack guid set.
+type SelfAttacking = (
+    With<SelfPlayer>,
+    Or<(
+        With<crate::units::creature_anim::Engaged>,
+        With<crate::units::creature_anim::AttackSent>,
+    )>,
+);
 
 /// The skinning spell's max range toward `target` (`0x802c30`), 0 for a spell with no row.
 pub(super) fn spell_max_range(
-    spells: Option<&crate::ui_action::Spells>,
+    spells: Option<&crate::windows::action::Spells>,
     spell_mods: Option<&crate::spell::SpellModifiers>,
     range_units: &crate::spell::RangeUnits,
     spell_id: u32,
@@ -834,7 +927,7 @@ pub(super) fn spell_max_range(
 /// A spell's min and max range from our caster toward `target` (`0x802c30`), `None` for a spell
 /// with no row.
 pub(crate) fn spell_range(
-    spells: Option<&crate::ui_action::Spells>,
+    spells: Option<&crate::windows::action::Spells>,
     spell_mods: Option<&crate::spell::SpellModifiers>,
     range_units: &crate::spell::RangeUnits,
     spell_id: u32,
@@ -880,10 +973,12 @@ pub(super) fn classify(
         spell_mods,
         range_units,
         player_vehicles,
+        interaction,
         auto_dismount,
         auto,
         go_range,
         self_guid,
+        ritual,
     } = inputs;
     let party = super::party_of(group.as_deref());
     let skin_max_range = |spell_id: u32, target: Option<benilla_formats::RangeUnit>| -> f32 {
@@ -905,11 +1000,18 @@ pub(super) fn classify(
         let (go_tf, store, anim) = units.get(hovered_object.target?).ok()?;
         let store = store?;
         let (self_tf, self_store) = self_q.single().ok()?;
-        let reaction = go_reaction(
+        let creator = store
+            .0
+            .gameobject_created_by()
+            .and_then(|g| go_inputs.objects.store(g));
+        let reaction = Some(super::ring::gameobject_reaction(
             factions.as_deref(),
+            reputations,
+            party,
+            creator,
             store.0.gameobject_faction(),
             Some(self_store),
-        );
+        ));
         let tmpl = hovered_object.guid.and_then(|g| go_inputs.templates.get(g));
         let traps = super::trap::TrapViewer {
             locks: go_inputs.locks.as_deref().map(|l| &l.0),
@@ -935,10 +1037,16 @@ pub(super) fn classify(
             go_inputs.lock_types.as_deref(),
         );
         let kind = go_cursor_kind(store.0.gameobject_type_id(), lock_cursor);
+        // The ritual's own check (`0x712080`), then the shared one.
+        let ritual_refused =
+            ritual.refuses(store, tmpl, self_store, go_inputs, names.as_deref(), party);
         // `usable`'s lock arm then range arm; its player-state arm is not applied. The lock arm
         // needs `GO_FLAG_LOCKED`, so an herb the player cannot gather stays lit and refuses on the
         // click, while a padlocked door grays.
-        let facts = super::lock::go_facts(Some((store, crate::go_anim::go_state(anim, store))));
+        let facts = super::lock::go_facts(Some((
+            store,
+            crate::game_world::go_anim::go_state(anim, store),
+        )));
         let lock_unmet = go_inputs
             .locks
             .as_deref()
@@ -957,7 +1065,8 @@ pub(super) fn classify(
                 .blocks_usable(facts.flag_locked)
             });
         let unable = kind != CursorKind::PickLock
-            && (lock_unmet
+            && (ritual_refused
+                || lock_unmet
                 || !go_range.within(
                     hovered_object.target?,
                     hovered_object.guid,
@@ -971,6 +1080,7 @@ pub(super) fn classify(
     // The reference picks once over all objects; benilla picks units and GameObjects apart and
     // classifies whichever is nearer under the cursor.
     let attack_fork = std::cell::Cell::new(false);
+    let refused_attack = std::cell::Cell::new(None);
     let resolve_unit = || {
         let (unit_tf, store, _) = units.get(hovered.target?).ok()?;
         let store = store?;
@@ -978,6 +1088,31 @@ pub(super) fn classify(
         let dist_sq = unit_tf.translation.distance_squared(self_tf.translation);
         let reach = melee_reach(store, self_store);
         let in_melee = dist_sq <= reach * reach;
+
+        // A refusing seat or view (`0x4f7a7f`-`0x4f7aaf`) leaves the possessed unit's sword,
+        // never grayed, else Point (`0x4f7ab1`-`0x4f7aeb`).
+        if interaction.gate() != crate::units::vehicle::UnitGate::Open {
+            let alive = !store.0.unit_is_dead() || store.0.unit_dynflag_dead();
+            let fork = alive
+                && super::can_attack(
+                    Some(store),
+                    factions.as_deref(),
+                    reputations,
+                    party,
+                    Some(self_store),
+                );
+            attack_fork.set(fork);
+            let mounted = crate::spell::validator::MountedGate::player(
+                player.move_flags(),
+                auto_dismount.as_deref(),
+            );
+            refused_attack.set(Some(
+                fork && player_attack_legs(self_store, player.control_lost, mounted),
+            ));
+            return interaction
+                .possessed_can_attack(store, factions.as_deref(), reputations, party)
+                .then_some((CursorKind::Attack, false));
+        }
 
         let dead = store.0.unit_is_dead();
         if dead {
@@ -1105,13 +1240,16 @@ pub(super) fn classify(
         resolve_unit()
     };
     let (kind, unable) = resolved.unwrap_or((CursorKind::Point, false));
-    (WorldCursor { kind, unable }, AttackFork(attack_fork.get()))
+    (
+        WorldCursor { kind, unable },
+        AttackFork(attack_fork.get(), refused_attack.get()),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::creature_anim::move_flags::MoveFlags;
+    use crate::units::creature_anim::move_flags::MoveFlags;
     use benilla_protocol::messages::dialog_status;
 
     /// The skinning spell lookup (`0x53bce0`) and the click's player refusal (`0x7313c5`), for a
@@ -1119,7 +1257,7 @@ mod tests {
     /// (`0x5420c7`).
     #[test]
     fn the_skin_leg_reads_the_corpses_own_slot() {
-        use crate::ui_action::{LearnedAbilities, SkinSubject};
+        use crate::windows::action::{LearnedAbilities, SkinSubject};
         const SKINNING: u32 = 8613;
         const MINING: u32 = 32606;
         const REMOVE_INSIGNIA: u32 = 22027;
@@ -1380,9 +1518,9 @@ mod tests {
     /// (`0x71b0c0`) allows: a grounded flyer with the default CVars, not an airborne one.
     #[test]
     fn a_grounded_flying_mount_keeps_the_sword() {
-        use crate::creature_anim::move_flags::FLYING;
         use crate::spell::cast_target::AutoDismount;
         use crate::spell::validator::MountedGate;
+        use crate::units::creature_anim::move_flags::FLYING;
         use benilla_protocol::field::FIELD_UNIT_MOUNTDISPLAYID;
         use benilla_protocol::ObjectFields;
         let own = |mount| {
@@ -1749,7 +1887,7 @@ mod tests {
         use benilla_protocol::field::{FIELD_GAMEOBJECT_CREATED_BY, FIELD_OBJECT_GUID};
         use benilla_protocol::messages::ObjectFields;
         const CHAIR: i32 = 7;
-        let mut templates = crate::go_templates::GameObjectTemplates::default();
+        let mut templates = crate::game_world::go_templates::GameObjectTemplates::default();
         let mut data = [0i32; 24];
         data[0] = 1;
         templates.insert(1, 7, 1, "Bench".into(), &data);
@@ -1813,6 +1951,8 @@ mod tests {
             );
             assert_eq!(go_can_use(GO_TYPE_TRAP, 0, 0, hostile, open), open);
         }
+        // Hated, a standing's or a creator's rank under hostile, passes too (`0x711300`).
+        assert!(go_can_use(GO_TYPE_TRAP, 0, 0, Some(0), true));
         // The open arm still asks for a hostile reaction, and the shared flags still apply.
         assert!(!go_can_use(GO_TYPE_TRAP, 0, 0, Some(3), true));
         assert!(!go_can_use(GO_TYPE_TRAP, 0x10, 0, Some(1), true));
@@ -2084,5 +2224,137 @@ mod tests {
                 format!("Unable{stem}")
             );
         }
+    }
+
+    const ME: u64 = 0x10;
+    const OTHER: u64 = 0x20;
+    const RITUAL_SPELL: u32 = 700;
+    const WAIVER: u32 = 701;
+
+    struct RitualUnits(Vec<(u64, ObjectStore)>, Option<UnitAuras>);
+
+    impl UnitStoreLookup for RitualUnits {
+        fn store(&self, guid: u64) -> Option<&ObjectStore> {
+            self.0.iter().find(|(g, _)| *g == guid).map(|(_, s)| s)
+        }
+
+        fn auras(&self, guid: u64) -> Option<&UnitAuras> {
+            self.1.as_ref().filter(|_| guid == ME)
+        }
+    }
+
+    struct RitualGroup(Vec<u64>);
+
+    impl crate::target::GroupMembers for RitualGroup {
+        fn is_member(&self, guid: u64) -> bool {
+            self.0.contains(&guid)
+        }
+    }
+
+    /// A player-controlled player with `flags` besides.
+    fn ritual_player(guid: u64, flags: u32) -> ObjectStore {
+        use crate::spell::group_relation::fixture::{store, CONTROLLED, FLAGS, PLAYER_TYPE, TYPE};
+        let guid_field = benilla_protocol::field::FIELD_OBJECT_GUID;
+        store(&[
+            (guid_field, guid as u32),
+            (guid_field + 1, (guid >> 32) as u32),
+            (TYPE, PLAYER_TYPE),
+            (FLAGS, CONTROLLED | flags),
+        ])
+    }
+
+    fn ritual_go(creator: u64) -> ObjectStore {
+        let field = benilla_protocol::field::FIELD_GAMEOBJECT_CREATED_BY;
+        crate::spell::group_relation::fixture::store(&[
+            (field, creator as u32),
+            (field + 1, (creator >> 32) as u32),
+        ])
+    }
+
+    fn ritual_spells(attributes: u32) -> benilla_formats::SpellCatalog {
+        let ritual = benilla_formats::SpellDisplay {
+            attributes,
+            spell_family: 5,
+            spell_family_flags: 1,
+            ..Default::default()
+        };
+        let mut waiver = benilla_formats::SpellDisplay {
+            spell_family: 5,
+            ..Default::default()
+        };
+        waiver.effect_apply_aura[0] = 262;
+        waiver.effect_spell_class_mask[0] = [1, 0, 0];
+        benilla_formats::SpellCatalog::from_displays(
+            [(RITUAL_SPELL, ritual), (WAIVER, waiver)]
+                .into_iter()
+                .collect(),
+        )
+    }
+
+    fn refused(
+        attributes: u32,
+        creator: u64,
+        me: ObjectStore,
+        engaged: bool,
+        units: &RitualUnits,
+        group: &[u64],
+    ) -> bool {
+        ritual_refuses(
+            RITUAL_SPELL,
+            &ritual_go(creator),
+            &me,
+            engaged,
+            Some(&ritual_spells(attributes)),
+            None,
+            &RitualGroup(group.to_vec()),
+            units,
+        )
+    }
+
+    /// `0x71210e`-`0x712123`: a spell barred from combat refuses on flag `0x800` or an auto-attack.
+    #[test]
+    fn a_no_combat_ritual_refuses_in_combat() {
+        let none = RitualUnits(Vec::new(), None);
+        let barred = benilla_formats::ATTR_NOT_IN_COMBAT;
+        let idle = || ritual_player(ME, 0);
+        let fighting = || ritual_player(ME, UNIT_FLAG_PET_IN_COMBAT);
+        assert!(refused(barred, 0, fighting(), false, &none, &[]));
+        assert!(refused(barred, 0, idle(), true, &none, &[]));
+        assert!(!refused(barred, 0, idle(), false, &none, &[]));
+        assert!(!refused(0, 0, fighting(), true, &none, &[]));
+        // `UNIT_FLAG_IN_COMBAT` alone is not what `0x71afb0` reads.
+        let flagged = ritual_player(ME, crate::player::UNIT_FLAG_IN_COMBAT);
+        assert!(!refused(barred, 0, flagged, false, &none, &[]));
+    }
+
+    /// `0x71212e`: our aura 262 over the ritual's spell lifts the combat refusal.
+    #[test]
+    fn aura_262_waives_the_rituals_combat_refusal() {
+        let waived = RitualUnits(Vec::new(), Some(UnitAuras::of(ME, &[(0, WAIVER, 1)])));
+        let barred = benilla_formats::ATTR_NOT_IN_COMBAT;
+        let me = ritual_player(ME, UNIT_FLAG_PET_IN_COMBAT);
+        assert!(!refused(barred, 0, me, false, &waived, &[]));
+    }
+
+    /// `0x712172`-`0x712199`: a player's ritual needs its creator streamed and in our group.
+    #[test]
+    fn a_players_ritual_refuses_an_outsider() {
+        let me = || ritual_player(ME, 0);
+        let seen = RitualUnits(vec![(ME, me()), (OTHER, ritual_player(OTHER, 0))], None);
+        assert!(refused(0, OTHER, me(), false, &seen, &[]));
+        assert!(!refused(0, OTHER, me(), false, &seen, &[OTHER]));
+        assert!(!refused(0, ME, me(), false, &seen, &[]));
+        // A member out of view refuses too.
+        let unseen = RitualUnits(vec![(ME, me())], None);
+        assert!(refused(0, OTHER, me(), false, &unseen, &[OTHER]));
+    }
+
+    /// `0x712145`-`0x71215d`: no creator, or one that is no player, passes to the shared check.
+    #[test]
+    fn a_ritual_no_player_made_passes() {
+        let none = RitualUnits(Vec::new(), None);
+        let me = || ritual_player(ME, 0);
+        assert!(!refused(0, 0, me(), false, &none, &[]));
+        assert!(!refused(0, 0xf130_0000_060c_281e, me(), false, &none, &[]));
     }
 }

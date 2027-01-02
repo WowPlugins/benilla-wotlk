@@ -54,7 +54,7 @@ pub(super) fn spawn_lights_for(
     root: Option<Entity>,
     out: &mut Vec<Entity>,
 ) {
-    for light in lights {
+    for (index, light) in lights.iter().enumerate() {
         if !light.spawns() {
             continue; // directional lights feed the ambient; a light no sequence shows is dark
         }
@@ -64,9 +64,10 @@ pub(super) fn spawn_lights_for(
         let Some(&e) = out.last() else {
             continue;
         };
-        commands
-            .entity(e)
-            .insert(crate::lighting::LightOwner::placed(owner.clone(), root));
+        commands.entity(e).insert((
+            crate::lighting::LightOwner::placed(owner.clone(), root),
+            crate::lighting::ModelLightIndex(index as u16),
+        ));
         if let Some(anim) = &light.anim {
             commands
                 .entity(e)
@@ -77,7 +78,7 @@ pub(super) fn spawn_lights_for(
 
 /// A placed model's one draw-set gate, shared by its mesh, emitters, ribbons, lights and anim host.
 /// `fade` is `(radius, size, model-space centre)`; `None` or empty `groups` means no room gate.
-pub(super) fn emitter_fade(
+pub fn emitter_fade(
     transform: Transform,
     fade: (f32, f32, Vec3),
     instance: Option<Entity>,
@@ -126,7 +127,7 @@ pub(super) fn spawn_emitters_for(
                 link_root: host.map(|h| h.root),
                 ..default()
             },
-            // A placed doodad re-rolls its variation every play window, so its emitters read the
+            // A placed doodad rolls its variation at each pass end, so its emitters read the
             // slot and clip time off the host's live player, as the reference's animate kernel does
             // for every model.
             match arm {
@@ -149,6 +150,7 @@ pub(super) fn spawn_ribbons_for(
     sort_group: u64,
     host: Option<&super::assemble::PlacementHost>,
     fallback_owner: Option<Entity>,
+    fade: &particles::EmitterFade,
 ) {
     let arm = host.and_then(|h| h.arm);
     for rb in ribbons {
@@ -161,7 +163,7 @@ pub(super) fn spawn_ribbons_for(
         };
         // The `+0xc0` enable gate reads the live sequence, as the emitters do; an unanimated
         // placement has no clock and rests in `Stand`.
-        crate::ribbons::spawn_ribbon_linked(
+        let trail = crate::ribbons::spawn_ribbon_linked(
             commands,
             rb,
             owner,
@@ -171,7 +173,7 @@ pub(super) fn spawn_ribbons_for(
                 crate::ribbons::RibbonSeq::Fixed(0),
                 crate::ribbons::RibbonSeq::Host,
             ),
-            // No model-alpha source: a placed prop / effect instance is always drawn.
+            // A placed model's alpha is its distance fade alone, inserted below as on its emitters.
             None,
             true,
             host.map(|h| h.root),
@@ -180,5 +182,45 @@ pub(super) fn spawn_ribbons_for(
                 crate::model_render::SortOrigin::Fixed(transform.translation),
             )),
         );
+        if let Some(e) = trail {
+            commands.entity(e).insert(fade.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::ecs::system::RunSystemOnce;
+
+    /// A placed model's trails carry its fade, as its emitters do.
+    #[test]
+    fn a_placed_models_trail_carries_its_fade() {
+        let mut world = World::new();
+        let owner = world.spawn_empty().id();
+        let ribbon = benilla_assets::ModelRibbon {
+            def: crate::testing::plain_ribbon_def(),
+            texture: Some(Handle::default()),
+            bone_pivot: [0.0; 3],
+            owner_reach: 0.0,
+            water_bound: (Vec3::ZERO, 0.0),
+        };
+        let center = Vec3::new(1.0, 2.0, 3.0);
+        world
+            .run_system_once(move |mut commands: Commands| {
+                spawn_ribbons_for(
+                    &mut commands,
+                    std::slice::from_ref(&ribbon),
+                    Transform::IDENTITY,
+                    1,
+                    None,
+                    Some(owner),
+                    &particles::EmitterFade::sphere(1.0, center),
+                );
+            })
+            .unwrap();
+        let mut trails =
+            world.query_filtered::<&particles::EmitterFade, With<crate::ribbons::RibbonTrail>>();
+        assert_eq!(trails.single(&world).unwrap().center, center);
     }
 }

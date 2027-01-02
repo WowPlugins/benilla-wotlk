@@ -90,8 +90,9 @@ pub fn spawn_model_entities(
     // An interior M2 prop's probe slot, carried in `MeshTag` on every batch, cards included.
     interior_slot: Option<u16>,
     // The placement's draw-set gate, shared with its emitters, ribbons, lights and anim host: a
-    // meshless prop's only verdict. `None` on the entity-hosted lane, as a mover has no baked
-    // world point to measure from; the mesh lane then builds a bare sphere from `radius`.
+    // meshless prop's only verdict. On the entity-hosted lane it names the groups that list the
+    // prop, or is `None`, as a mover has no baked world point to measure from; the mesh lane then
+    // builds a bare sphere from `radius`.
     fade: Option<&crate::particles::EmitterFade>,
     radius: f32,
     local_center: Vec3,
@@ -117,7 +118,7 @@ pub fn spawn_model_entities(
     // The retained-pass collector and site on the world-static lanes; `None` on a mover and on a
     // prop without an instance entity.
     mut staticgx: Option<(
-        &mut crate::static_gx::StaticGx,
+        &mut crate::static_gx::StaticGxHandle,
         crate::static_gx::GxSite<'_>,
     )>,
     mode: SpawnMode<'_>,
@@ -158,14 +159,21 @@ pub fn spawn_model_entities(
     let rig_root = host.as_ref().map(|h| h.root);
     // The root whose player arms the loader-idle chain, which the sequence-keyed consumers read.
     let arm = host.as_ref().and_then(|h| h.seq.map(|_| h.root));
+    // Under def flag `0x800` nothing but the class of its chunk's cull cuts a doodad (`0x7999bc`),
+    // so all of it rides a root that cull judges: the static lanes and the stored cards cut by
+    // the doodad's own distance.
+    let classed = fade.no_fade && m2.is_some();
     // An emitter-, ribbon- or light-bearing placement with no anim host still gets a root the
     // scene culls judge as every map doodad (`0x799a79` -> `0x799aab`/`0x799a8c`), so its effects
     // tick and its lights link only while it is on the list.
     let synthetic_root = (host.is_none()
         && !dormant
-        && !entity_hosted
+        && (!entity_hosted || fade.instance.is_some())
         && m2.is_some_and(|(m, _)| {
-            !m.emitters.is_empty() || !m.ribbons.is_empty() || m.lights.iter().any(|l| l.spawns())
+            classed
+                || !m.emitters.is_empty()
+                || !m.ribbons.is_empty()
+                || m.lights.iter().any(|l| l.spawns())
         }))
     .then(|| {
         commands
@@ -179,7 +187,8 @@ pub fn spawn_model_entities(
     if let Some(root) = synthetic_root {
         out.push(root);
     }
-    let mut skinned_meshes: Vec<Entity> = Vec::new();
+    // The batches the host's verdict draws, a not-yet-skinned part's too.
+    let mut judged: Vec<Entity> = Vec::new();
     // The parts with a `SkinnedTwin`, which the lazy rig's wake promotes to skinned.
     let mut lazy_parts: Vec<Entity> = Vec::new();
     // Every `continue` below leaves its batch's `None` in place.
@@ -197,6 +206,8 @@ pub fn spawn_model_entities(
             .map(|s| s.geometry.section)
             .collect::<Vec<_>>(),
     );
+    // The scope a WMO group's batches share their lamp slot in, taken at its first batch.
+    let mut lamp_scope: Option<crate::lighting::LampScope> = None;
     for (batch_idx, sub) in submeshes.iter().enumerate() {
         // A missing form is a broken caller contract: skip the batch rather than panic.
         let Some((stat_mesh, stat_aabb)) = forms.stat.get(batch_idx) else {
@@ -229,6 +240,17 @@ pub fn spawn_model_entities(
             || sub.rgb_seq.is_some()
             || stage1.as_ref().is_some_and(|s| s.seqs.is_some());
         let seq_owner = per_seq.then_some(rig_root).flatten();
+        // A texture transform that turns or scales: 12340 builds all three channels for every
+        // model (`0x82d7ab`-`0x82d8c7`), a placed doodad's too.
+        let turns = sub.uv_rot_seq.is_some() || sub.uv_scale_seq.is_some();
+        let uv_turn = crate::model_render::uv_turn_key(sub);
+        // Whether the tick samples the batch's material: the registration's own predicate, so a
+        // stored card and a spawned part cannot disagree with it.
+        let anim_mat = sub.uv_anim.as_ref().is_some_and(|a| a.period > 0.0)
+            || turns
+            || sub.rgb_anim.as_ref().is_some_and(|a| a.period > 0.0)
+            || seq_owner.is_some()
+            || stage1.as_ref().is_some_and(|s| s.animates());
         let cutout = model_material(
             mat_cache,
             materials,
@@ -248,6 +270,7 @@ pub fn spawn_model_entities(
             shade,
             batch_order,
             sub.uv_anim.as_ref(),
+            uv_turn,
             sub.rgb_anim.as_ref(),
             sub.wmo_batch,
             sub.sidn,
@@ -286,6 +309,7 @@ pub fn spawn_model_entities(
                 shade,
                 batch_order,
                 sub.uv_anim.as_ref(),
+                uv_turn,
                 sub.rgb_anim.as_ref(),
                 sub.wmo_batch,
                 sub.sidn,
@@ -301,10 +325,12 @@ pub fn spawn_model_entities(
         // One classification for the census tally and the diverts, so the two cannot drift.
         let class = crate::static_merge::BatchClass {
             excluded: animated
+                || classed
                 || sub.billboard.is_some()
                 || sub.alpha_anim.is_some()
                 || seq_owner.is_some()
                 || sub.uv_anim.is_some()
+                || turns
                 || sub.rgb_anim.is_some()
                 // The merged lanes draw one stage on the first UV set.
                 || sub.geometry.combiner.is_some()
@@ -383,7 +409,6 @@ pub fn spawn_model_entities(
                             size: fade.size,
                             local_center,
                             radius: fade.radius,
-                            no_fade: fade.no_fade,
                             stat_mesh: stat_mesh.clone(),
                             aabb: *stat_aabb,
                             cutout: cutout.clone(),
@@ -429,7 +454,6 @@ pub fn spawn_model_entities(
                             size: fade.size,
                             local_center,
                             radius: fade.radius,
-                            no_fade: fade.no_fade,
                             stat_mesh: stat_mesh.clone(),
                             aabb: *stat_aabb,
                             cutout: cutout.clone(),
@@ -515,30 +539,36 @@ pub fn spawn_model_entities(
         }
         // Register both materials for the UV scroll (idempotent per material). A per-sequence set
         // replaces the shared loop when there is a host to read; a period-0 loop is a constant the
-        // seed already wrote, so it stays out.
-        if let (Some(seqs), Some(host)) = (sub.uv_seq.as_ref(), seq_owner) {
-            for id in [cutout.id(), blend.id()] {
-                crate::doodad_anim::register_uv(
-                    uv_reg,
-                    anim_table,
-                    materials,
-                    id,
-                    crate::doodad_anim::UvLoop::PerSeq {
-                        seqs: seqs.clone(),
-                        host,
-                    },
-                );
+        // seed already wrote, so it stays out, unless the transform turns or scales: those rows
+        // hang on a translation row, and the constant's is its seed.
+        let lane = || {
+            if let (Some(seqs), Some(host)) = (sub.uv_seq.as_ref(), seq_owner) {
+                Some(crate::doodad_anim::UvLoop::PerSeq {
+                    seqs: seqs.clone(),
+                    host,
+                })
+            } else if let Some(anim) = sub.uv_anim.as_ref().filter(|a| turns || a.period > 0.0) {
+                Some(crate::doodad_anim::UvLoop::Shared(Some(anim.clone())))
+            } else {
+                // No translation at all, so its seed is zero.
+                turns.then_some(crate::doodad_anim::UvLoop::Shared(None))
             }
-        } else if let Some(anim) = sub.uv_anim.as_ref().filter(|a| a.period > 0.0) {
-            for id in [cutout.id(), blend.id()] {
-                crate::doodad_anim::register_uv(
-                    uv_reg,
-                    anim_table,
-                    materials,
-                    id,
-                    crate::doodad_anim::UvLoop::Shared(Some(anim.clone())),
-                );
-            }
+        };
+        for id in [cutout.id(), blend.id()] {
+            let Some(lane) = lane() else {
+                break;
+            };
+            crate::doodad_anim::register_uv(uv_reg, anim_table, materials, id, lane);
+            // The rotation and scale ride the translation's clocks: the host's slot and clip time
+            // on a per-sequence lane, else slot 0 on the scene clock.
+            crate::doodad_anim::attach_affine(
+                uv_reg,
+                anim_table,
+                materials,
+                id,
+                sub.uv_rot_seq.clone(),
+                sub.uv_scale_seq.clone(),
+            );
         }
         // The combiner's stage-1 transform, on the same clocks.
         if let Some(s1) = &stage1 {
@@ -625,7 +655,7 @@ pub fn spawn_model_entities(
             }
             let entity = part_entity.id();
             lazy_parts.push(entity);
-            skinned_meshes.push(entity);
+            judged.push(entity);
             (entity, local_center)
         } else if let Some(info) = &sub.billboard {
             // An animated doodad's card follows its billboard bone's anchor; a static one keeps
@@ -642,6 +672,7 @@ pub fn spawn_model_entities(
             let storable = crate::card_store::enabled()
                 && card.follows().is_none()
                 && !entity_hosted
+                && !classed
                 && sub.alpha_anim.is_none()
                 && crate::model_fade::fade_band(fade.size).is_some();
             if storable {
@@ -667,16 +698,13 @@ pub fn spawn_model_entities(
                         size: fade.size,
                         local_center: Vec3::ZERO,
                         sphere: Some((fade.center, fade.radius)),
-                        no_fade: fade.no_fade,
+                        no_fade: false,
                         cutout,
                         blend,
                         always_transparent: sub.geometry.always_transparent,
                     },
                     probe: probe_slot.is_some(),
-                    anim_mat: sub.uv_anim.as_ref().is_some_and(|a| a.period > 0.0)
-                        || sub.rgb_anim.as_ref().is_some_and(|a| a.period > 0.0)
-                        || seq_owner.is_some()
-                        || stage1.as_ref().is_some_and(|s| s.animates()),
+                    anim_mat,
                 });
                 continue;
             }
@@ -713,6 +741,20 @@ pub fn spawn_model_entities(
             let skinned_mesh = animated
                 .then(|| forms.skin.and_then(|s| s.get(batch_idx)).cloned())
                 .flatten();
+            // A WMO batch on the entity path lights with its group's four lamps, whose slot its
+            // tag carries (`0x7964a0`); the batches of one group here, at the one transform, share
+            // it.
+            let lamps = is_wmo
+                .then(|| {
+                    let scope =
+                        *lamp_scope.get_or_insert_with(crate::lighting::WmoLampSlot::spawn_scope);
+                    crate::lighting::WmoLampSlot::for_batch(scope, &sub.geometry)
+                })
+                .flatten();
+            let mesh_tag = match &lamps {
+                Some(l) => MeshTag(l.tag(mesh_tag.0)),
+                None => mesh_tag,
+            };
             let mut part_entity = commands.spawn((
                 Mesh3d(stat_mesh.clone()),
                 MeshMaterial3d(cutout.clone()),
@@ -725,6 +767,9 @@ pub fn spawn_model_entities(
                 crate::interact::PickMesh(sub.geometry.clone()),
                 mesh_tag,
             ));
+            if let Some(lamps) = lamps {
+                part_entity.insert(lamps);
+            }
             if let Some(sort) = crate::model_render::M2BatchSort::of(&sub.geometry, sort_group) {
                 part_entity.insert(sort);
             }
@@ -749,12 +794,14 @@ pub fn spawn_model_entities(
                 commands
                     .entity(entity)
                     .insert(crate::rig_palette::RigPart(root));
-                // The draw gate's list is about visibility, so a not-yet-skinned part counts.
-                skinned_meshes.push(entity);
+                judged.push(entity);
             }
             (entity, local_center)
         };
         by_batch[batch_idx] = Some(entity);
+        if classed && !judged.contains(&entity) {
+            judged.push(entity);
+        }
         // Says the payload is a probe slot, so the exterior-payload writer passes it by; cards too,
         // as `entity_shade` reaches a card by walking up from its owner.
         if probe_slot.is_some() {
@@ -765,18 +812,17 @@ pub fn spawn_model_entities(
         // On the entity-hosted lane the batch is lit by its own doodad def, not its host; set
         // here as only this site reaches every batch, cards included.
         if entity_hosted {
-            commands
-                .entity(entity)
-                .insert(crate::entity_shade::DoodadDefLit);
+            let mut batch = commands.entity(entity);
+            batch.insert(crate::entity_shade::DoodadDefLit);
+            // Drawn with the groups that list the prop (`0x7bf7e4`).
+            if let Some(room) = fade.room_tag() {
+                batch.insert(room);
+            }
         }
         // The scan marker, by the registration's own predicate, so `tick_anim_materials` visits
         // only marked parts. A batch whose colour alpha animates or dims gets its own sampler,
         // which the visibility authority composes into the tag and the full-alpha floor skip.
-        if sub.uv_anim.as_ref().is_some_and(|a| a.period > 0.0)
-            || sub.rgb_anim.as_ref().is_some_and(|a| a.period > 0.0)
-            || seq_owner.is_some()
-            || stage1.as_ref().is_some_and(|s| s.animates())
-        {
+        if anim_mat {
             commands
                 .entity(entity)
                 .insert(crate::doodad_anim::AnimMatPart);
@@ -849,34 +895,31 @@ pub fn spawn_model_entities(
             }
         }
         commands.entity(h.root).insert(DoodadAnimHost {
-            meshes: skinned_meshes,
+            meshes: std::mem::take(&mut judged),
             // The caller's gate itself, not a second construction of it.
             fade: fade.clone(),
-            clip: h.clip,
-            armed_at: now,
-            // Born expired, so frame one runs the holder's `variationIdx = -1` arm over the
-            // loader's var-0 seed, the reference's two-stage load.
-            window_hi: f32::NEG_INFINITY,
-            anim_id: h.anim_id,
             // Born unlinked and undrawn: this frame's culls and draw gate decide the state.
             linked: false,
             kept: true,
             active: false,
             drawn: false,
             parked_at: now,
-            fade_out: None,
         });
-        // On a mover `fade` is host-relative (`transform` is the prop's local placement), so the
-        // gate re-places the model-space sphere through the root each frame. Tested against the
-        // host-relative point, a transport's wheel parks with world rows frozen where the boat was.
+        // A prop its GameObject's groups list is visited by their culls, on a sphere placed through
+        // the root. On any other mover `fade` is host-relative (`transform` is the prop's local
+        // placement), so the gate re-places the model-space sphere through the root each frame.
+        // Tested against the host-relative point, a transport's wheel parks with world rows frozen
+        // where the boat was.
         if entity_hosted {
             let scale = transform.scale.max_element();
-            commands
-                .entity(h.root)
-                .insert(crate::doodad_anim::MoverGate {
-                    center: local_center,
-                    radius: if scale > 0.0 { radius / scale } else { radius },
-                });
+            let center = local_center;
+            let radius = if scale > 0.0 { radius / scale } else { radius };
+            let mut root = commands.entity(h.root);
+            if fade.instance.is_some() {
+                root.insert(crate::doodad_anim::ObjectProp { center, radius });
+            } else {
+                root.insert(crate::doodad_anim::MoverGate { center, radius });
+            }
         }
         // The lazy rig, only with skinnable parts: an emitter-only host never takes a slot.
         if !lazy_parts.is_empty() {
@@ -892,19 +935,23 @@ pub fn spawn_model_entities(
     });
     let placement_host = placement_host.or_else(|| {
         let root = synthetic_root?;
+        if entity_hosted {
+            let scale = transform.scale.max_element();
+            commands
+                .entity(root)
+                .insert(crate::doodad_anim::ObjectProp {
+                    center: local_center,
+                    radius: if scale > 0.0 { radius / scale } else { radius },
+                });
+        }
         commands.entity(root).insert(DoodadAnimHost {
-            meshes: Vec::new(),
+            meshes: judged,
             fade: fade.clone(),
-            clip: None,
-            armed_at: 0.0,
-            window_hi: f32::NEG_INFINITY,
-            anim_id: None,
             linked: false,
             kept: true,
             active: false,
             drawn: false,
             parked_at: 0.0,
-            fade_out: None,
         });
         Some(PlacementHost {
             anchors: Vec::new(),
@@ -1044,5 +1091,406 @@ mod tests {
             shared_geometry(&[None, Some(0), Some(0), None]),
             vec![false, true, true, false]
         );
+    }
+
+    /// Spawns a one-batch map doodad with no animation, under def flag `0x800` or not, and answers
+    /// its batches with what its host judges.
+    fn spawned(no_fade: bool, dormant: bool) -> (SpawnedModel, World) {
+        spawned_in(World::new(), no_fade, dormant, None)
+    }
+
+    /// [`spawned`] in `world`, or as the glow card of an object's prop that `hosted`'s groups list,
+    /// following its anchor.
+    fn spawned_in(
+        world: World,
+        no_fade: bool,
+        dormant: bool,
+        hosted: Option<(crate::wmo_portal::WmoGroupVis, Entity)>,
+    ) -> (SpawnedModel, World) {
+        let (spawned, world, _) = spawned_with(world, no_fade, dormant, hosted, |_| {});
+        (spawned, world)
+    }
+
+    /// [`spawned_in`] with the batch as `edit` leaves it, and the UV lane it registered on.
+    fn spawned_with(
+        mut world: World,
+        no_fade: bool,
+        dormant: bool,
+        hosted: Option<(crate::wmo_portal::WmoGroupVis, Entity)>,
+        edit: impl FnOnce(&mut ModelSubmesh),
+    ) -> (SpawnedModel, World, crate::doodad_anim::UvAnimMaterials) {
+        use bevy::ecs::system::RunSystemOnce;
+        // A store of its own: a built material parks by id for the whole process.
+        world.insert_resource(crate::model_render::tests::materials_with_own_ids());
+        let mut model = crate::particles::animate_list_tests::recursion_model(Vec::new());
+        model.submeshes = vec![crate::model_forms::tests::sub(3)];
+        edit(&mut model.submeshes[0]);
+        if hosted.is_some() {
+            model.submeshes[0].billboard = Some(benilla_assets::BillboardInfo {
+                pivot: Vec3::ZERO,
+                bone: 0,
+                kind: benilla_formats::BillboardKind::Spherical,
+                scale_anim: None,
+                seq_translations: Vec::new(),
+            });
+        }
+        let spawned = world
+            .run_system_once(
+                move |mut commands: Commands, mut materials: ResMut<Assets<WowModelMaterial>>| {
+                    let (device, _queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor::default());
+                    let light = Buffer::from(device.create_buffer(&wgpu::BufferDescriptor {
+                        label: None,
+                        size: 16,
+                        usage: wgpu::BufferUsages::STORAGE,
+                        mapped_at_creation: false,
+                    }));
+                    struct AcceptAllGx;
+                    impl crate::interact::PickSource for AcceptAllGx {
+                        fn cast_objects(
+                            &self,
+                            _: Ray3d,
+                            _: bool,
+                            _: &mut Vec<(
+                                std::sync::Arc<crate::interact::WorldObject>,
+                                crate::interact::RayHit,
+                            )>,
+                        ) {
+                        }
+                    }
+                    impl crate::static_gx::StaticGxPass for AcceptAllGx {
+                        fn as_any(&self) -> &dyn std::any::Any {
+                            self
+                        }
+                        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+                            self
+                        }
+                        fn divert(&mut self, _: crate::static_gx::GxBatch<'_>) -> bool {
+                            true
+                        }
+                        fn tally_prop_declined(&mut self, _: bool) {}
+                        fn undrawn_regions(&self) -> usize {
+                            0
+                        }
+                        fn release_owner(&mut self, _: (i32, i32)) {}
+                        fn flush_now(&mut self) {}
+                        fn clear(&mut self) {}
+                        fn has_wmo_region(&self, _: Entity) -> bool {
+                            false
+                        }
+                        fn cast_doodad_occluders(&self, _: Ray3d, _: f32) -> Option<f32> {
+                            None
+                        }
+                        fn wmo_census(&self) -> (usize, usize, usize) {
+                            (0, 0, 0)
+                        }
+                        fn draw_census(&self) -> (usize, usize, usize) {
+                            (0, 0, 0)
+                        }
+                    }
+                    let mut gx = crate::static_gx::StaticGxHandle(Box::new(AcceptAllGx));
+                    let mut fade = crate::particles::EmitterFade::sphere(1.0, Vec3::ZERO);
+                    fade.no_fade = no_fade;
+                    fade.room = hosted.as_ref().map(|(room, _)| room.clone());
+                    let on_map = hosted.is_none();
+                    let mut uv_reg = crate::doodad_anim::UvAnimMaterials::default();
+                    let spawned = spawn_model_entities(
+                        &mut commands,
+                        &mut MaterialCache::default(),
+                        &mut materials,
+                        &light,
+                        &model.submeshes,
+                        crate::model_forms::FormSlices {
+                            stat: &[(Handle::default(), None)],
+                            skin: None,
+                            billboard: None,
+                        },
+                        Transform::IDENTITY,
+                        &std::sync::Arc::new(crate::interact::WorldObject {
+                            kind: crate::model_render::ModelKind::Doodad,
+                            label: "World\\test\\fence.m2".into(),
+                            id: 7,
+                            detail: String::new(),
+                        }),
+                        ShadeSel::Matte,
+                        None,
+                        Some(&fade),
+                        1.0,
+                        Vec3::ZERO,
+                        None,
+                        Some((&model, 0.0)),
+                        &mut uv_reg,
+                        &mut Default::default(),
+                        &mut Default::default(),
+                        !on_map,
+                        hosted.as_ref().map(|&(_, anchor)| anchor),
+                        None,
+                        on_map.then_some((
+                            &mut gx,
+                            crate::static_gx::GxSite::Doodad { owner: (0, 0) },
+                        )),
+                        if dormant {
+                            SpawnMode::DivertOnly
+                        } else {
+                            SpawnMode::Full
+                        },
+                    );
+                    (spawned, uv_reg)
+                },
+            )
+            .unwrap();
+        let (spawned, uv_reg) = spawned;
+        (spawned, world, uv_reg)
+    }
+
+    /// Def flag `0x800` leaves the cut to the class of the chunk's cull (`0x7999bc`), so the
+    /// doodad's batches ride a host that cull judges, not a lane that cuts by its own distance.
+    #[test]
+    fn an_unanimated_no_feather_doodad_rides_a_host_its_chunks_cull_judges() {
+        let (bare, _) = spawned(false, false);
+        assert!(bare.host.is_none() && bare.by_batch == [None], "baked");
+        let (classed, world) = spawned(true, false);
+        let batch = classed.by_batch[0].expect("an entity");
+        let host = world
+            .get::<DoodadAnimHost>(classed.host.expect("a host").root)
+            .unwrap();
+        assert_eq!(host.batches(), [batch]);
+        assert!(host.fade.no_fade);
+        let (asleep, _) = spawned(true, true);
+        assert!(asleep.host.is_none() && asleep.by_batch == [None]);
+        assert_eq!(asleep.entity_batches, [true], "left for its wake");
+    }
+
+    /// Every batch of an object's prop is drawn with the groups that list it (`0x7bf7e4`), a glow
+    /// card that follows its anchor among them.
+    #[test]
+    fn a_glow_card_is_drawn_with_its_props_groups() {
+        let mut world = World::new();
+        let instance = world.spawn_empty().id();
+        let anchor = world.spawn(Transform::IDENTITY).id();
+        let room = crate::wmo_portal::WmoGroupVis {
+            instance,
+            groups: [3].into(),
+        };
+        let (prop, world) = spawned_in(world, false, false, Some((room, anchor)));
+        let card = prop.by_batch[0].expect("an entity");
+        assert!(world.get::<BillboardCard>(card).is_some());
+        let tag = world.get::<crate::wmo_portal::WmoGroupVis>(card).unwrap();
+        assert_eq!((tag.instance, &*tag.groups), (instance, &[3][..]));
+    }
+
+    /// A quarter turn about z over 2 s in slot 0, keyed by sequence (`gseq == false`), as the
+    /// Coilfang lights and the rune crystal key theirs.
+    fn quarter_turn() -> std::sync::Arc<benilla_formats::SeqLoops<[f32; 4]>> {
+        let r = std::f32::consts::FRAC_1_SQRT_2;
+        std::sync::Arc::new(
+            benilla_formats::SeqLoops::new(vec![Some(benilla_formats::KeyAnim {
+                period: 2.0,
+                step: false,
+                wrap: true,
+                gseq: false,
+                keys: vec![(0.0, [0.0, 0.0, 0.0, 1.0]), (2.0, [0.0, 0.0, r, r])],
+            })])
+            .expect("one animating slot"),
+        )
+    }
+
+    /// Half size and back over 2 s in slot 0.
+    fn pulse() -> std::sync::Arc<benilla_formats::SeqLoops<[f32; 2]>> {
+        std::sync::Arc::new(
+            benilla_formats::SeqLoops::new(vec![Some(benilla_formats::UvAnim {
+                period: 2.0,
+                step: false,
+                wrap: true,
+                gseq: false,
+                keys: vec![(0.0, [1.0, 1.0]), (1.0, [0.5, 0.5]), (2.0, [1.0, 1.0])],
+            })])
+            .expect("one animating slot"),
+        )
+    }
+
+    /// The batch's entity, its registered materials and their affine rows at `t`, checked
+    /// against the sampled loops: the world lane must carry what 12340 builds for every model
+    /// (`0x82d7ab`-`0x82d8c7`), the rotation and scale beside the translation.
+    fn assert_turns_on_the_world_lane(
+        edit: impl FnOnce(&mut ModelSubmesh),
+        rot: Option<&benilla_formats::SeqLoops<[f32; 4]>>,
+        scale: Option<&benilla_formats::SeqLoops<[f32; 2]>>,
+    ) -> crate::doodad_anim::UvAnimMaterials {
+        let (spawned, world, uv_reg) = spawned_with(World::new(), false, false, None, edit);
+        let batch = spawned.by_batch[0].expect("an entity, not baked into the static pass");
+        assert!(
+            world
+                .get::<crate::doodad_anim::AnimMatPart>(batch)
+                .is_some(),
+            "marked, so the tick samples it"
+        );
+        assert!(!uv_reg.0.is_empty(), "registered on the UV lane");
+        let materials = world.resource::<Assets<WowModelMaterial>>();
+        for (id, entry) in &uv_reg.0 {
+            for t in [0.0f32, 0.5, 1.0, 1.5] {
+                let (slot, row) = entry.affine(t, f64::from(t), None).expect("an affine row");
+                let q = rot
+                    .and_then(|r| r.seq(None))
+                    .map_or([0.0, 0.0, 0.0, 1.0], |l| l.sample(t));
+                let s = scale
+                    .and_then(|r| r.seq(None))
+                    .map_or([1.0, 1.0], |l| l.sample(t));
+                assert_eq!(row, crate::mat_anim_table::affine_row(q, s), "at {t} s");
+                let wired = crate::model_render::lazy::with_material(materials, *id, |m| {
+                    m.extension.anim_slots.z
+                });
+                assert_eq!(wired, Some(f32::from(slot)), "the material reads that row");
+            }
+        }
+        uv_reg
+    }
+
+    /// A placed doodad whose texture transform only turns (`G_ScryingBowl.m2`, the rune crystal,
+    /// the Coilfang lights) is drawn as an entity and turns. It had no row, so it was baked into
+    /// the static pass, or merged, and stood still.
+    #[test]
+    fn a_rotate_only_doodad_batch_turns_on_the_world_lane() {
+        let rot = quarter_turn();
+        let reg = assert_turns_on_the_world_lane(
+            |sub| sub.uv_rot_seq = Some(rot.clone()),
+            Some(&rot),
+            None,
+        );
+        let entry = reg.0.values().next().expect("an entry");
+        // Halfway, a quarter turn has gone 45°.
+        let (_, row) = entry.affine(1.0, 1.0, None).expect("an affine row");
+        assert!(row[1] > 0.6 && row[1] < 0.75, "{row:?}");
+        // No translation: its row is zero, the seed too.
+        assert_eq!(entry.delta(1.0, 1.0, None), [0.0; 4]);
+    }
+
+    /// The rune crystal's turn (`G_ScourgeRuneCircleCrystal.m2`, transform 0: five linear keys a
+    /// quarter turn apart over 3333 ms) turns its texture without shrinking it, because 12340
+    /// normalises the lerped quaternion (`0x982570`). Its glyphs are a ring of the texture
+    /// between radii 0.43 and 0.49, which the batch's UVs (0.435 to 0.498) cover exactly. A raw
+    /// lerp shrinks the turn to `√(1 − 4z²(1 − |q|²))` of the size, 0.749 at its least, so for
+    /// about 1.05 s of each loop (1.03 to 1.55 s and 1.78 to 2.30 s) the batch samples only the
+    /// empty middle and draws nothing. 12340's sizes stay within 2e-3 of 1 between 0.4 and 2.9 s.
+    #[test]
+    fn the_rune_crystals_turn_keeps_its_glyphs_on_the_world_lane() {
+        let r = std::f32::consts::FRAC_1_SQRT_2;
+        let rot = std::sync::Arc::new(
+            benilla_formats::SeqLoops::new(vec![Some(benilla_formats::KeyAnim {
+                period: 3.333,
+                step: false,
+                wrap: true,
+                gseq: false,
+                keys: vec![
+                    (0.0, [0.0, 0.0, 0.0, 1.0]),
+                    (0.833, [0.0, 0.0, r, r]),
+                    (1.667, [0.0, 0.0, 1.0, 0.0]),
+                    (2.5, [0.0, 0.0, r, -r]),
+                    (3.333, [0.0, 0.0, 0.0, -1.0]),
+                ],
+            })])
+            .expect("one animating slot"),
+        );
+        let reg = assert_turns_on_the_world_lane(
+            |sub| sub.uv_rot_seq = Some(rot.clone()),
+            Some(&rot),
+            None,
+        );
+        for entry in reg.0.values() {
+            // The capture's three shots fall 1.0, 1.5 and 2.0 s into the loop.
+            for t in [0.4f32, 1.0, 1.25, 1.5, 2.0, 2.1, 2.9] {
+                let (_, row) = entry.affine(t, f64::from(t), None).expect("an affine row");
+                let size = (1.0 + row[0]).hypot(row[1]);
+                // 12340's approximation keeps 0.9985 to 0.9999 of the size here; a raw lerp
+                // keeps 0.82 at 1.5 s and 0.75 at 2.0 s.
+                assert!((size - 1.0).abs() < 2e-3, "size {size} at {t} s: {row:?}");
+            }
+        }
+    }
+
+    /// A scale-only transform (the Netherstorm biodomes, `Coldarra`'s camouflage bubbles) too.
+    #[test]
+    fn a_scale_only_doodad_batch_scales_on_the_world_lane() {
+        let scale = pulse();
+        let reg = assert_turns_on_the_world_lane(
+            |sub| sub.uv_scale_seq = Some(scale.clone()),
+            None,
+            Some(&scale),
+        );
+        let (_, row) = reg
+            .0
+            .values()
+            .next()
+            .unwrap()
+            .affine(1.0, 1.0, None)
+            .unwrap();
+        assert_eq!(row, [0.0, 0.0, -0.5, -0.5], "half size at 1 s");
+    }
+
+    /// A constant translation beside a turn keeps its offset: the row it hangs on is measured from
+    /// the seed, so it stays zero. A moving one scrolls under the turn on the same clock.
+    #[test]
+    fn a_turn_keeps_the_translation_it_rides_on() {
+        let rot = quarter_turn();
+        let held = std::sync::Arc::new(benilla_formats::UvAnim {
+            period: 0.0,
+            step: false,
+            wrap: true,
+            gseq: false,
+            keys: vec![(0.0, [0.25, 0.0])],
+        });
+        let reg = assert_turns_on_the_world_lane(
+            |sub| {
+                sub.uv_rot_seq = Some(rot.clone());
+                sub.uv_anim = Some(held.clone());
+            },
+            Some(&rot),
+            None,
+        );
+        for entry in reg.0.values() {
+            assert_eq!(entry.seed, [0.25, 0.0]);
+            assert_eq!(
+                entry.delta(1.3, 1.3, None),
+                [0.0; 4],
+                "the offset is the seed"
+            );
+        }
+        let scroll = std::sync::Arc::new(benilla_formats::UvAnim {
+            period: 2.0,
+            step: false,
+            wrap: true,
+            gseq: false,
+            keys: vec![(0.0, [0.0, 0.0]), (2.0, [1.0, 0.0])],
+        });
+        let reg = assert_turns_on_the_world_lane(
+            |sub| {
+                sub.uv_rot_seq = Some(rot.clone());
+                sub.uv_anim = Some(scroll.clone());
+            },
+            Some(&rot),
+            None,
+        );
+        for entry in reg.0.values() {
+            assert_eq!(entry.delta(0.5, 0.5, None), [0.25, 0.0, 0.0, 0.0]);
+        }
+    }
+
+    /// A translation alone keeps no affine row, and a static batch is still baked.
+    #[test]
+    fn a_batch_that_only_scrolls_or_holds_takes_no_affine_row() {
+        let scroll = std::sync::Arc::new(benilla_formats::UvAnim {
+            period: 2.0,
+            step: false,
+            wrap: true,
+            gseq: false,
+            keys: vec![(0.0, [0.0, 0.0]), (2.0, [1.0, 0.0])],
+        });
+        let (spawned, _, reg) = spawned_with(World::new(), false, false, None, |sub| {
+            sub.uv_anim = Some(scroll)
+        });
+        assert!(spawned.by_batch[0].is_some());
+        assert!(reg.0.values().all(|e| e.affine(1.0, 1.0, None).is_none()));
+        let (still, _, reg) = spawned_with(World::new(), false, false, None, |_| {});
+        assert_eq!(still.by_batch, [None], "baked");
+        assert!(reg.0.is_empty());
     }
 }

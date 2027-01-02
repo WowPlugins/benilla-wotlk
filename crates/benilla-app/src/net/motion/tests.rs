@@ -1,14 +1,14 @@
 //! Tests for the motion kernels: the spline sampler, dead-reckoning, jump ballistics, the relay
 //! chain, facing and gameobject placement.
 
-use crate::creature_anim::move_flags::MoveFlags;
+use crate::units::creature_anim::move_flags::MoveFlags;
 use std::time::{Duration, Instant};
 
 use benilla_protocol::{JumpInfo, MonsterMoveFacing};
 use bevy::prelude::Quat;
 
-use crate::creature_anim::move_flags;
 use crate::player::{GRAVITY, TERMINAL_VELOCITY};
+use crate::units::creature_anim::move_flags;
 
 use super::facing::resolve_facing;
 use super::relay::RelayChain;
@@ -40,7 +40,9 @@ fn motion(flags: MoveFlags, orientation: f32) -> RemoteMotion {
         flags,
         pitch: 0.0,
         speed: 0.0,
+        base_speed: None,
         vertical_velocity: 0.0,
+        air: None,
         jump_xy_vel: [0.0, 0.0],
         fall_start_z: None,
         fall: None,
@@ -55,7 +57,7 @@ fn motion(flags: MoveFlags, orientation: f32) -> RemoteMotion {
 fn a_relayed_swimmer_renders_pitched_and_the_gates_render_level() {
     use bevy::math::EulerRot;
 
-    use crate::creature_anim::swim_body_rotation;
+    use crate::units::creature_anim::swim_body_rotation;
 
     // (yaw, pitch, roll).
     let decompose = |flags: MoveFlags, pitch: f32, yaw: f32| {
@@ -195,6 +197,7 @@ fn spline_interpolates_constant_speed_and_faces_travel() {
         catmull_rom: false,
         end_facing: benilla_protocol::MonsterMoveFacing::None,
         cycle: None,
+        backward: false,
     };
     let close = |a: [f32; 3], b: [f32; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 0.05);
 
@@ -251,6 +254,7 @@ fn lap(secs: u64, enter: bool, start: Instant) -> Spline {
             duration_mod: 1.0,
             duration_mod_next: 1.0,
         }),
+        backward: false,
     }
 }
 
@@ -363,7 +367,7 @@ fn a_torn_down_unit_stops_where_it_stands() {
             lap(10, false, Instant::now()),
             WalkEndFacing(MonsterMoveFacing::Angle(1.0)),
             motion(move_flags::FORWARD, 0.0),
-            crate::net::Guid(7),
+            benilla_session::net::Guid(7),
         ))
         .id();
     crate::net::tear_down(world.entity_mut(unit));
@@ -371,7 +375,7 @@ fn a_torn_down_unit_stops_where_it_stands() {
     assert!(unit.get::<Spline>().is_none());
     assert!(unit.get::<WalkEndFacing>().is_none());
     assert!(unit.get::<RemoteMotion>().is_none());
-    assert!(unit.get::<crate::net::Guid>().is_none());
+    assert!(unit.get::<benilla_session::net::Guid>().is_none());
     assert!(unit.get::<DespawnFade>().is_some());
 }
 
@@ -445,6 +449,7 @@ fn spline_travel_pitch_is_the_segment_climb_angle() {
         catmull_rom: false,
         end_facing: benilla_protocol::MonsterMoveFacing::None,
         cycle: None,
+        backward: false,
     };
     let (_, f, pitch) = s.sample(start + Duration::from_secs(1));
     assert!(f.unwrap().abs() < 1e-3, "facing is the horizontal heading");
@@ -474,6 +479,7 @@ fn monster_move_carries_every_waypoint() {
         None,
         benilla_protocol::MonsterMoveFacing::None,
         None,
+        false,
     )
     .expect("a moving monster-move yields a spline");
     assert_eq!(
@@ -546,6 +552,7 @@ fn monster_move_flying_spline_is_not_grounded() {
         None,
         benilla_protocol::MonsterMoveFacing::None,
         None,
+        false,
     )
     .expect("a flying monster-move still yields a spline");
     assert!(
@@ -569,6 +576,7 @@ fn monster_move_stop_clears_the_spline() {
             None,
             benilla_protocol::MonsterMoveFacing::None,
             None,
+            false,
         )
         .is_none(),
         "a Stop move snaps and clears, never builds a path"
@@ -590,6 +598,7 @@ fn monster_move_zero_duration_clears_the_spline() {
             None,
             benilla_protocol::MonsterMoveFacing::None,
             None,
+            false,
         )
         .is_none(),
         "a zero-duration move would divide by ~0 when sampled; treat as stationary"
@@ -611,6 +620,7 @@ fn monster_move_without_a_travelable_path_clears_the_spline() {
             None,
             benilla_protocol::MonsterMoveFacing::None,
             None,
+            false,
         )
         .is_none(),
         "a single point is nowhere to travel — no spline"

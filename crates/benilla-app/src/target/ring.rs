@@ -8,15 +8,15 @@ use benilla_formats::{load_faction_catalog, reputation_rank, FactionCatalog, Rea
 use benilla_protocol::EntityKind;
 use bevy::prelude::*;
 
-use crate::net::{Guid, NetEntity, ObjectStore, Reputations, SelfPlayer};
-use crate::ui_party::GroupState;
+use crate::windows::party::GroupState;
 use benilla_assets::{LockRecover, WorldAssets};
+use benilla_session::net::{Guid, NetEntity, ObjectStore, Reputations, SelfPlayer};
 use benilla_world::decal::{DecalFrame, ReceiverStamp, WorldDecal};
 use benilla_world::particles::buffer::EffectVertex;
 
-use super::click::{clear, deselect};
+use super::click::clear;
 use super::{CombatFlash, Selection};
-use crate::creature_anim::Engaged;
+use crate::units::creature_anim::Engaged;
 use benilla_world::view::WorldCamera;
 
 /// The ring record: `verts` is rebuilt when the [`RingKey`] changes, `color` every frame.
@@ -46,6 +46,30 @@ pub(super) struct MoveRingState {
     center: Vec3,
     shown: bool,
 }
+
+/// The ring under our pet's target for a second after the pet's target moves (`0x725bf0`):
+/// its projection, rebuilt each frame of that second, and the alpha of its diffuse.
+#[derive(Resource, Default)]
+pub(super) struct PetRingState {
+    verts: Vec<EffectVertex>,
+    feet: Vec3,
+    alpha: f32,
+    shown: bool,
+}
+
+/// When a unit's `UNIT_FIELD_TARGET` last moved, by the frame clock in milliseconds
+/// (`[unit+0x9e4]`, stamped by the field's mirror handler `0x716900`). A unit without it never
+/// moved its target since it came into view: its constructor starts the stamp a full window back
+/// (`0x73fbba`), so it opens none.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+#[component(storage = "SparseSet")]
+pub(crate) struct TargetMovedAt(pub(crate) u128);
+
+/// The ring under the pet's target lasts while `0 <= now - stamp < 1000` ms (`0x725c57`,
+/// `0x725c65`).
+const PET_RING_MS: u128 = 1000;
+/// Its diffuse, `0x6060FF` with the alpha of [`pet_ring_shape`] (`0x725c92`-`0x725cad`).
+const PET_RING_COLOR: [f32; 3] = [0.376, 0.376, 1.0];
 
 /// The ring texture; the draw waits until it loads.
 #[derive(Resource)]
@@ -144,6 +168,7 @@ pub(super) fn setup_ring(mut commands: Commands, asset_server: Res<AssetServer>)
     commands.insert_resource(RingAssets { texture });
     commands.init_resource::<RingState>();
     commands.init_resource::<MoveRingState>();
+    commands.init_resource::<PetRingState>();
 }
 
 /// Load FactionTemplate.dbc once the MPQ chain is open; on failure the resource stays absent.
@@ -166,7 +191,7 @@ pub(super) fn load_factions(mut commands: Commands, world_assets: Option<Res<Wor
 /// setter steps.
 pub(crate) fn update_ring(world: &mut World) {
     super::setter_step(world, |world| {
-        crate::script_calls::step_ran(world.run_system_cached(ring_step));
+        crate::ui_host::script_calls::step_ran(world.run_system_cached(ring_step));
     });
 }
 
@@ -183,13 +208,10 @@ fn ring_step(
     // Kept so a straight-down camera holds the last fade angle.
     mut fade_angle: Local<f32>,
     mut logged_guid: Local<Option<u64>>,
-    // Last frame's (guid, dead), tracked every frame: a respawned creature reuses its guid, so
-    // state armed only on a selection change would miss its second death.
-    mut last_vitals: Local<Option<(u64, bool)>>,
     // The clears' seam, and the queue their raises join, fired as the step's one-shot returns.
     (mut seam, mut signals): (
-        crate::creature_anim::AttackSeam,
-        crate::ui_action::signals::QueuedSignals,
+        crate::units::creature_anim::AttackSeam,
+        crate::windows::action::signals::QueuedSignals,
     ),
     // Net entities are roots, so `Transform` is this frame's world position. `.0` filters on
     // `Guid`, which a torn-down unit sheds at the teardown while its model fades on. `.1` gives a
@@ -200,20 +222,20 @@ fn ring_step(
                 &Transform,
                 Option<&ObjectStore>,
                 Option<&NetEntity>,
-                Option<&crate::entities::mount::MountChild>,
+                Option<&crate::units::entities::mount::MountChild>,
             ),
             With<Guid>,
         >,
-        Query<&NetEntity, With<crate::entities::mount::MountBody>>,
+        Query<&NetEntity, With<crate::units::entities::mount::MountBody>>,
         // The group roster: the reaction's party rung and the highlight's party colour.
-        Res<crate::ui_party::GroupState>,
+        Res<crate::windows::party::GroupState>,
         // The friend list: the highlight's friend colour.
-        Res<crate::ui_social::SocialState>,
+        Res<crate::windows::social::SocialState>,
         // The active battlefield's arena test, which drops the highlight's PvP flag.
-        crate::ui_arena::ArenaInstance,
+        crate::windows::arena::ArenaInstance,
         // The highlight's viewer: the possessed unit or the flagged seat's vehicle (`0x521ded`).
-        crate::far_sight::Viewer,
-        Option<Res<crate::entities::Creatures>>,
+        crate::player::far_sight::Viewer,
+        Option<Res<crate::units::entities::Creatures>>,
     ),
     self_store: Query<&ObjectStore, With<SelfPlayer>>,
     // Our auto-attack; both clear paths end it, as the reference's death and teardown edges do.
@@ -228,12 +250,10 @@ fn ring_step(
 ) {
     let (approach, time, mut move_ring) = walk;
     // A group member out of view keeps the selection by guid, ahead of the teardown clear below.
-    roster.follow(
-        &mut selection,
-        Some(&*targets.2),
-        |e| targets.0.contains(e),
-        &seam.net,
-    );
+    if roster.follow(&mut selection, Some(&*targets.2), |e| targets.0.contains(e)) {
+        clear(&mut selection, &mut seam, !engaged.is_empty(), &mut signals);
+        signals.flush(&mut seam.ecs);
+    }
     update_move_ring(
         approach.as_deref(),
         &time,
@@ -245,7 +265,6 @@ fn ring_step(
     let state = &mut *state;
     let hide = match selection.target {
         None => {
-            *last_vitals = None;
             *logged_guid = None;
             true
         }
@@ -297,23 +316,6 @@ fn ring_step(
                 });
                 let is_player = net.is_some_and(|n| n.kind == EntityKind::Player);
                 let is_dead = store.is_some_and(|s| s.0.unit_is_dead());
-                // The alive-to-dead edge clears the target, as the reference's health handler does
-                // (which sends `CMSG_SET_SELECTION 0`); a corpse selected afterwards stays
-                // selected, gray.
-                let died = is_dead
-                    && selection
-                        .guid
-                        .is_some_and(|g| *last_vitals == Some((g, false)));
-                *last_vitals = selection.guid.map(|g| (g, is_dead));
-                if died {
-                    // The selection set to nothing, so the dead target becomes the last one.
-                    deselect(&mut selection, &mut seam, !engaged.is_empty(), &mut signals);
-                    signals.flush(&mut seam.ecs);
-                    *last_vitals = None;
-                    state.shown = false;
-                    state.verts.clear();
-                    return;
-                }
                 if selection.guid != *logged_guid {
                     *logged_guid = selection.guid;
                     info!(
@@ -343,7 +345,6 @@ fn ring_step(
             Err(_) => {
                 clear(&mut selection, &mut seam, !engaged.is_empty(), &mut signals);
                 signals.flush(&mut seam.ecs);
-                *last_vitals = None;
                 *logged_guid = None;
                 true
             }
@@ -359,7 +360,7 @@ fn ring_step(
 /// by `UNIT_FIELD_MOUNTDISPLAYID` (`0x71eddc`), and by its true scale, which carries the mount's
 /// (`0x71c0e0`).
 fn unit_ring_radius(
-    creatures: Option<&crate::entities::Creatures>,
+    creatures: Option<&crate::units::entities::Creatures>,
     display: Option<u32>,
     store: Option<&ObjectStore>,
     scale: f32,
@@ -433,6 +434,8 @@ fn ring_frame(feet: Vec3, radius: f32, fade_angle: f32) -> DecalFrame {
         max_y: vert,
         // Mode 1 for the selection and the click-to-move ring (`0x725a6d`, `0x727716`).
         down_faces: false,
+        // And bit 0: the lifts in a building take it too.
+        lifts: true,
     }
 }
 
@@ -446,11 +449,21 @@ fn project_ring(
     radius: f32,
     fade_angle: f32,
 ) -> bool {
-    let frame = ring_frame(feet, radius, fade_angle);
+    project_ring_frame(out, decals, &ring_frame(feet, radius, fade_angle), radius)
+}
+
+/// [`project_ring`] through a given box of the ring's `radius`, the same alpha law over its own
+/// height.
+fn project_ring_frame(
+    out: &mut Vec<EffectVertex>,
+    decals: &WorldDecal<'_, '_>,
+    frame: &DecalFrame,
+    radius: f32,
+) -> bool {
     let vert = frame.max_y;
     decals.project(
         out,
-        &frame,
+        frame,
         |p| ((vert - p.y.abs()) / (1.5 * radius)).clamp(0.0, 1.0),
         |x, z| frame.rect_uv(x, z),
     )
@@ -461,13 +474,14 @@ pub(super) fn push_ring(
     assets: Option<Res<RingAssets>>,
     state: Option<Res<RingState>>,
     move_ring: Option<Res<MoveRingState>>,
-    world_ui: Res<crate::ui_script::WorldUiShown>,
+    pet_ring: Option<Res<PetRingState>>,
+    world_ui: Res<crate::ui_host::script::WorldUiShown>,
     (circle, selection, me): (
         Res<super::SelectionCircle>,
         Res<Selection>,
-        Res<crate::net::SelfGuid>,
+        Res<benilla_session::net::SelfGuid>,
     ),
-    mover: Query<Entity, With<crate::net::ActiveMover>>,
+    mover: Query<Entity, With<benilla_session::net::ActiveMover>>,
     scene: benilla_world::scene_draw::SceneShown,
     cam: Query<Entity, With<WorldCamera>>,
     mut draw: benilla_world::particles::buffer::WorldEffectDraw,
@@ -476,7 +490,7 @@ pub(super) fn push_ring(
         return;
     };
     let Ok(cam) = cam.single() else { return };
-    let mut push = |verts: &[EffectVertex], anchor: Vec3, tint: [f32; 3]| {
+    let mut push = |verts: &[EffectVertex], anchor: Vec3, tint: [f32; 3], alpha: f32| {
         let mut batch = draw
             .batch(cam, assets.texture.id())
             .additive()
@@ -488,8 +502,9 @@ pub(super) fn push_ring(
         batch.extend(verts.iter().map(|v| EffectVertex {
             pos: v.pos,
             uv: v.uv,
-            // The tint as each vertex's diffuse, as in the reference; alpha is the fade.
-            color: [tint[0], tint[1], tint[2], v.color[3]],
+            // The tint as each vertex's diffuse, as in the reference; alpha is the fade, times the
+            // diffuse's own alpha.
+            color: [tint[0], tint[1], tint[2], v.color[3] * alpha],
         }));
         batch.tris();
     };
@@ -503,26 +518,161 @@ pub(super) fn push_ring(
             &state.verts,
             state.key.feet,
             [tint.red, tint.green, tint.blue],
+            1.0,
         );
+    }
+    // The pet's target's ring follows the target's in the same pass (`0x4f6fda`), reading neither
+    // the hidden UI nor `ObjectSelectionCircle` (`0x725bf0` has no such test, and `0x743f17`
+    // collects it apart from `0x743ef9`).
+    if let Some(ring) = pet_ring.filter(|r| r.shown && !r.verts.is_empty()) {
+        push(&ring.verts, ring.feet, PET_RING_COLOR, ring.alpha);
     }
     // The walk's ring is a step of drawing the body it moves (`0x793ac5`), so it goes with a body
     // the culls leave out.
     let walker_kept = mover.iter().any(|e| scene.kept(e));
     if let Some(ring) = move_ring.filter(|r| walker_kept && r.shown && !r.verts.is_empty()) {
-        push(&ring.verts, ring.center, MOVE_RING_COLOR);
+        push(&ring.verts, ring.center, MOVE_RING_COLOR, 1.0);
     }
 }
 
-/// The target's reaction toward our player as a rank `0..=6`, the direction every NPC colour uses
-/// (ask `UnitReaction` with the unit as `this`). The player-vs-player rungs ([`pvp_rungs`]) decide
-/// first: the unit itself is friendly, then, when both carry `UNIT_FIELD_FLAGS` bit 3, a duel, one
-/// controller, the party and mutual FFA. Then: a reaction the server forces on the target's faction
-/// answers first (`0x71f822`, the forced-reaction lookup at `0x5d06a0`); then a faction with a
-/// reputation slot answers with our reputation rank, even in GM mode; any other goes to the
-/// template comparator. Neutral when anything is missing. The reference caps that answer at 6, so
-/// Revered and Exalted both read 6. A party rung lands on this same generic leg, `0x71f770` with
-/// the unit as `this` and the player as the actor ([`generic_reaction`]). Not applied: the summon
-/// tail.
+/// Stamps [`TargetMovedAt`] on each unit whose `UNIT_FIELD_TARGET` moved this frame, either dword
+/// (`0x716900`, registered for the field's 8 bytes at `0x741fb1`).
+pub(super) fn stamp_target_moves(
+    mut commands: Commands,
+    mut edges: MessageReader<benilla_session::net::FieldChanged>,
+    time: Res<Time>,
+) {
+    use benilla_protocol::field::FIELD_UNIT_TARGET;
+    let now = time.elapsed().as_millis();
+    for e in edges.read() {
+        if e.unit_field(FIELD_UNIT_TARGET) || e.unit_field(FIELD_UNIT_TARGET + 1) {
+            if let Ok(mut unit) = commands.get_entity(e.entity) {
+                unit.try_insert(TargetMovedAt(now));
+            }
+        }
+    }
+}
+
+/// How far into the pet ring's window `now` is, from the stamp of the unit `0x725bf0` reads: the
+/// pet off our descriptor, `UNIT_FIELD_CHARM` else `UNIT_FIELD_SUMMON` (`0x725c11`-`0x725c22`).
+/// `None` outside `0..1000` ms, or with no stamp.
+fn pet_ring_elapsed(now: u128, stamp: Option<TargetMovedAt>) -> Option<u128> {
+    let elapsed = now.checked_sub(stamp?.0)?;
+    (elapsed < PET_RING_MS).then_some(elapsed)
+}
+
+/// The pet ring's radius and diffuse alpha at `elapsed` ms into its second, for the unit's ring
+/// radius `base` (`[unit+0xb0c]`, the selection ring's): with `t = elapsed / 1000`, it closes from
+/// `1.5 * base + 2.3` to `base` as `base + (0.5 * base + 2.3) * (1 - t)^3`; its alpha byte rises as
+/// `255 * (4t)^2` over the first quarter, holds 255, and falls as `255 * (1 - (4 (t - 0.75))^2)`
+/// over the last, truncated (`0x725c76`-`0x725d46`).
+fn pet_ring_shape(base: f32, elapsed: u128) -> (f32, f32) {
+    let t = elapsed as f32 * 0.001;
+    let rest = 1.0 - t;
+    let radius = base + (base * 1.5 + 2.3 - base) * (rest * rest * rest);
+    let byte = if t > 0.75 {
+        let q = (t - 0.75) * 4.0;
+        ((1.0 - q * q) * 255.0) as u8
+    } else if t < 0.25 {
+        let q = t * 4.0;
+        (q * q * 255.0) as u8
+    } else {
+        255
+    };
+    (radius, byte as f32 / 255.0)
+}
+
+/// The pet ring's box: the selection ring's square for its radius, reaching two radii up and down,
+/// as the reference's half-heights are `(r, r, 2r)` around the feet (`0x725d4b`-`0x725d62`, the
+/// box by `0x6fc150`).
+fn pet_ring_frame(feet: Vec3, radius: f32, fade_angle: f32) -> DecalFrame {
+    let vert = 2.0 * radius;
+    DecalFrame {
+        min_y: -vert,
+        max_y: vert,
+        ..ring_frame(feet, radius, fade_angle)
+    }
+}
+
+/// The ring under our pet's target (`0x725bf0`, the unit's vtable `+0x70`, called from the render
+/// at `0x4f700a`): the unit whose guid is the target of the head of our pet list, unless it is our
+/// own character (`0x743f17`-`0x743f42`), for a second after our pet's target moved.
+#[allow(clippy::type_complexity)] // one Bevy system's full input set
+pub(super) fn update_pet_ring(
+    pets: Res<crate::windows::pet::PetList>,
+    (index, me): (
+        Res<benilla_session::net::GuidIndex>,
+        Res<benilla_session::net::SelfGuid>,
+    ),
+    time: Res<Time>,
+    units: Query<
+        (
+            &Transform,
+            Option<&ObjectStore>,
+            Option<&NetEntity>,
+            Option<&crate::units::entities::mount::MountChild>,
+            Option<&TargetMovedAt>,
+        ),
+        With<Guid>,
+    >,
+    mounts: Query<&NetEntity, With<crate::units::entities::mount::MountBody>>,
+    creatures: Option<Res<crate::units::entities::Creatures>>,
+    self_store: Query<&ObjectStore, With<SelfPlayer>>,
+    camera: Query<&GlobalTransform, With<WorldCamera>>,
+    decals: WorldDecal,
+    mut fade_angle: Local<f32>,
+    mut state: ResMut<PetRingState>,
+) {
+    let unit = |guid: u64| index.0.get(&guid).and_then(|&e| units.get(e).ok());
+    // The window, off the stamp of the pet on our descriptor.
+    let elapsed = self_store
+        .single()
+        .ok()
+        .and_then(|s| s.0.unit_pet_guid())
+        .and_then(unit)
+        .and_then(|(.., stamp)| pet_ring_elapsed(time.elapsed().as_millis(), stamp.copied()));
+    // The pet list's head's target (`0x5d33c0`), never ourselves.
+    let target = pets
+        .head()
+        .and_then(unit)
+        .and_then(|(_, store, ..)| store?.0.unit_target())
+        .filter(|&g| me.0 != Some(g));
+    state.verts.clear();
+    state.shown = false;
+    let (Some(elapsed), Some((tf, store, net, mount_child, _))) = (elapsed, target.and_then(unit))
+    else {
+        return;
+    };
+    let mount_scale = mount_child
+        .and_then(|mc| mounts.get(mc.0).ok())
+        .map_or(1.0, |mount| mount.scale);
+    let base = unit_ring_radius(
+        creatures.as_deref(),
+        net.and_then(|n| n.display_id),
+        store,
+        tf.scale.x * mount_scale,
+    );
+    let (radius, alpha) = pet_ring_shape(base, elapsed);
+    *fade_angle = ring_fade_angle(&camera).unwrap_or(*fade_angle);
+    let frame = pet_ring_frame(tf.translation, radius, *fade_angle);
+    state.feet = tf.translation;
+    state.alpha = alpha;
+    state.shown = project_ring_frame(&mut state.verts, &decals, &frame, radius);
+}
+
+/// The target's reaction toward our player as a rank `0..=7`, Hated to Exalted, the direction
+/// every NPC colour uses (ask `UnitReaction` with the unit as `this`). The player-vs-player rungs
+/// ([`pvp_rungs`]) decide first: the unit itself is friendly, then, when both carry
+/// `UNIT_FIELD_FLAGS` bit 3, a duel, one controller, the party and mutual FFA. Then: a reaction the
+/// server forces on the target's faction answers first (`0x71f822`, the forced-reaction lookup at
+/// `0x5d06a0`); then a faction with a reputation slot answers with our reputation rank, even in GM
+/// mode; any other goes to the template comparator. Neutral when anything is missing.
+///
+/// The only cap is the generic tail's (`0x7254cb`-`0x7254d0`, `cmp eax,7` / `jl` / `mov eax,7`),
+/// above Exalted, so a standing rank is never cut and only a forced reaction above 7 is. The
+/// party rung lands on the same generic leg, `0x71f770` with the unit as `this` and the player as
+/// the actor ([`generic_reaction`]), but returns its answer as it stands (`0x725333`), uncapped.
+/// Not applied: the summon tail.
 pub(crate) fn ring_reaction(
     factions: Option<&Factions>,
     reputations: &Reputations,
@@ -530,40 +680,21 @@ pub(crate) fn ring_reaction(
     target_store: Option<&ObjectStore>,
     self_store: Option<&ObjectStore>,
 ) -> u8 {
+    let generic = || {
+        target_store
+            .and_then(|t| t.0.unit_faction_template())
+            .map_or(Reaction::Neutral as u8, |id| {
+                generic_reaction(factions, reputations, id, self_store)
+            })
+    };
     if let (Some(target), Some(own)) = (target_store, self_store) {
-        if let PvpRung::Rank(rank) = pvp_rungs(&target.0, &own.0, party) {
-            return rank;
+        match pvp_rungs(&target.0, &own.0, party) {
+            PvpRung::Rank(rank) => return rank,
+            PvpRung::Party => return generic(),
+            PvpRung::None => {}
         }
     }
-    let template = target_store.and_then(|t| t.0.unit_faction_template());
-    // A clamp (`cmp esi,6` / `jl` / `mov esi,6`) caps the reference's answer: Exalted's 7 reads 6.
-    template
-        .map_or(Reaction::Neutral as u8, |id| {
-            generic_reaction(factions, reputations, id, self_store)
-        })
-        .min(REACTION_CAP)
-}
-
-/// The vendor's reaction toward our player (`0x7251c0`) capped at 7 (Exalted), as
-/// `0x7279a0` reads it for the 5%/10%/15%/20% standing discount.
-pub(super) fn unit_reaction_for_discount(
-    factions: Option<&Factions>,
-    reputations: &Reputations,
-    party: &dyn GroupMembers,
-    target_store: Option<&ObjectStore>,
-    self_store: Option<&ObjectStore>,
-) -> u8 {
-    if let (Some(target), Some(own)) = (target_store, self_store) {
-        if let PvpRung::Rank(rank) = pvp_rungs(&target.0, &own.0, party) {
-            return rank;
-        }
-    }
-    let template = target_store.and_then(|t| t.0.unit_faction_template());
-    template
-        .map_or(Reaction::Neutral as u8, |id| {
-            generic_reaction(factions, reputations, id, self_store)
-        })
-        .min(7)
+    generic().min(GENERIC_TAIL_CAP)
 }
 
 /// `UNIT_FIELD_FLAGS_2` bit `0x4`: the viewer's reputation is not asked (`0x71f845`).
@@ -600,13 +731,7 @@ pub(crate) fn generic_reaction(
             }
             if own.unit_flags2() & UNIT_FLAG2_IGNORE_REPUTATION == 0 {
                 if let Some(info) = catalog.reputation_faction(tpl.faction) {
-                    let standing = reputations
-                        .0
-                        .get(info.rep_index as usize)
-                        .map_or(0, |&(_flags, s)| s);
-                    let race = own.unit_race().unwrap_or(0);
-                    let class = own.unit_class().unwrap_or(0);
-                    return Some(reputation_rank(info.base_for(race, class) + standing));
+                    return Some(reputation_rank(reputations.standing(info.rep_index)));
                 }
             }
         }
@@ -646,8 +771,9 @@ pub(crate) fn can_interact_with_gameobject(self_store: Option<&ObjectStore>, rea
     !ghost && reaction >= Reaction::Neutral as u8
 }
 
-/// Revered, the highest rank `UnitReaction`'s generic leg answers.
-const REACTION_CAP: u8 = 6;
+/// Exalted, the cap of `UnitReaction`'s generic tail (`0x7254cb`): the highest standing rank
+/// (`0x5d0647`, 42000 and up), so it only ever cuts a forced reaction.
+const GENERIC_TAIL_CAP: u8 = 7;
 
 /// `UNIT_FIELD_FLAGS` bit 3, player-controlled in behaviour: players and their pets carry it, wild
 /// creatures do not. `UnitReaction` needs it on both sides before any player-vs-player rung, and
@@ -847,10 +973,11 @@ pub(crate) fn reaction_from_player(
     let resolved = (|| {
         let catalog = &factions?.0;
         let target_tpl = catalog.template(target_store?.0.unit_faction_template()?)?;
-        // A forced reaction, for a player-controlled viewer; capped as every answer is (`0x7254cb`).
+        // A forced reaction, for a player-controlled viewer, returned as it stands (`0x725439`-
+        // `0x72544e`): this leg never reaches the generic tail's cap.
         if self_store?.0.unit_flags() & UNIT_FLAG_PVP_ATTACKABLE != 0 {
             if let Some(forced) = reputations.forced_reaction(target_tpl.faction) {
-                return Some(u8::try_from(forced.min(7)).unwrap_or(7));
+                return Some(u8::try_from(forced).unwrap_or(u8::MAX));
             }
         }
         // Leg 3: a reputation faction answers by the at-war bit alone.
@@ -908,11 +1035,7 @@ pub(crate) fn can_interact_from_player(
         && reaction_from_player(factions, reputations, party, target_store, self_store) >= NEUTRAL
 }
 
-/// The attack check from the local player (`0x729740`), every leg in the reference's order; the
-/// V-plate category turns on it. Not a reaction threshold: an unflagged opposite-faction player on
-/// a PvE realm is hostile yet not attackable, a same-faction duel opponent friendly yet attackable.
-/// Not applied: the vehicle leg (`0x7298a9`–`0x7298db`) and the controller resolve (`0x729976`),
-/// which takes the controller-less arm for a charmed unit.
+/// The attack check from the local player: [`attack_check`] with us as the attacker.
 pub(crate) fn can_attack_from_player(
     factions: Option<&Factions>,
     reputations: &Reputations,
@@ -924,15 +1047,42 @@ pub(crate) fn can_attack_from_player(
     let (Some(target), Some(own)) = (target_store, self_store) else {
         return false; // fields not streamed yet; the reference's null path refuses too
     };
+    attack_check(
+        own,
+        target,
+        target_is_player,
+        0,
+        || reaction_from_player(factions, reputations, party, target_store, self_store),
+        || ring_reaction(factions, reputations, party, target_store, self_store),
+    )
+}
+
+/// The attack check (`0x729740`), `attacker` upon `target`, every leg in the reference's order.
+/// `toward` is the attacker's reaction to the target, `back` the reverse. Not a reaction
+/// threshold: an unflagged opposite-faction player on a PvE realm is hostile yet not attackable, a
+/// same-faction duel opponent friendly yet attackable. Not applied: the vehicle leg
+/// (`0x7298a9`-`0x7298db`) and the controller resolve (`0x729976`), which takes the
+/// controller-less arm for a charmed unit.
+pub(crate) fn attack_check(
+    attacker: &ObjectStore,
+    target: &ObjectStore,
+    target_is_player: bool,
+    attacker_type_flags: u32,
+    toward: impl Fn() -> u8,
+    back: impl Fn() -> u8,
+) -> bool {
     // The actor's own refusal (`0x72975d`).
-    if own.0.player_flags() & PLAYER_FLAGS_NO_ATTACK != 0 {
+    if attacker.0.player_flags() & PLAYER_FLAGS_NO_ATTACK != 0 {
         return false;
     }
-    let (tflags, oflags) = (target.0.unit_flags(), own.0.unit_flags());
+    let (tflags, oflags) = (target.0.unit_flags(), attacker.0.unit_flags());
     // (a) The ghost gate (`0x729789`): only a creature whose type flags carry `0x2` may attack a
-    // ghost player, so the local player never can.
+    // ghost player.
     const PLAYER_FLAGS_GHOST: u32 = 0x10;
-    if target_is_player && target.0.player_flags() & PLAYER_FLAGS_GHOST != 0 {
+    if target_is_player
+        && target.0.player_flags() & PLAYER_FLAGS_GHOST != 0
+        && attacker_type_flags & 0x2 == 0
+    {
         return false;
     }
     // (b) Five target-flag disqualifiers.
@@ -952,25 +1102,24 @@ pub(crate) fn can_attack_from_player(
         return false;
     }
     // (d) The three terminal arms, selected by the two bit-3 flags.
-    let toward_target =
-        || reaction_from_player(factions, reputations, party, target_store, self_store);
-    let (tbyte, obyte) = (target.0.unit_byte2_flags(), own.0.unit_byte2_flags());
+    // "Friendly" to the check (`0x514050`): the reaction, or a raid-unit creature attacking.
+    let friendly = || {
+        toward() >= Reaction::Friendly as u8
+            || attacker_type_flags & super::relations::TYPE_FLAG_TREAT_AS_RAID_UNIT != 0
+    };
+    let (tbyte, obyte) = (target.0.unit_byte2_flags(), attacker.0.unit_byte2_flags());
     let no_sanctuary = obyte & BYTE2_SANCTUARY == 0 && tbyte & BYTE2_SANCTUARY == 0;
     match (o_controlled, t_controlled) {
         // Neither player-controlled: hostile in either direction suffices.
-        (false, false) => {
-            toward_target() <= Reaction::Hostile as u8
-                || ring_reaction(factions, reputations, party, target_store, self_store)
-                    <= Reaction::Hostile as u8
-        }
+        (false, false) => toward() <= Reaction::Hostile as u8 || back() <= Reaction::Hostile as u8,
         // Both (`0x72994e`): a friendly reaction refuses; else a live duel; else the target's PvP
         // bit; else both free-for-all; else either side's contested bit. Sanctuary on either
         // side refuses the flag arms (`0x7299b5`–`0x729a0b`).
         (true, true) => {
-            if toward_target() >= Reaction::Friendly as u8 {
+            if friendly() {
                 return false;
             }
-            if matches!(duel_rung(&target.0, &own.0), DuelRung::Engaged { .. }) {
+            if matches!(duel_rung(&target.0, &attacker.0), DuelRung::Engaged { .. }) {
                 return true;
             }
             if tbyte & BYTE2_PVP != 0 {
@@ -981,14 +1130,45 @@ pub(crate) fn can_attack_from_player(
                 (obyte | tbyte) & BYTE2_CONTESTED != 0 && no_sanctuary
             }
         }
-        // Mixed, the player against an ordinary NPC: refused when the uncontrolled side is in a
-        // sanctuary (`0x729a2d`, `0x729a48`), else attackable when worse than friendly.
+        // Mixed (`0x729a21`): refused when the uncontrolled side is in a sanctuary (`0x729a2d`,
+        // `0x729a48`), else attackable when not friendly.
         _ => {
             !(o_controlled && tbyte & BYTE2_SANCTUARY != 0)
                 && !(t_controlled && obyte & BYTE2_SANCTUARY != 0)
-                && toward_target() < Reaction::Friendly as u8
+                && !friendly()
         }
     }
+}
+
+/// `0x7251c0`, `a`'s reaction toward `b`, for any two held units; `me` is the active player's
+/// guid. The forced, at-war and standing legs run only on a side we control (`0x7253ca`,
+/// `0x71f7ee`), and the party rung only for a pair with one of ours (`0x72528e`).
+pub(crate) fn reaction_between(
+    factions: Option<&Factions>,
+    reputations: &Reputations,
+    party: &dyn GroupMembers,
+    a: &ObjectStore,
+    b: &ObjectStore,
+    me: Option<u64>,
+) -> u8 {
+    let ours =
+        |u: &ObjectStore| me.is_some() && (u.0.object_guid() == me || controller(&u.0) == me);
+    if ours(a) {
+        return reaction_from_player(factions, reputations, party, Some(b), Some(a));
+    }
+    if ours(b) {
+        return ring_reaction(factions, reputations, party, Some(a), Some(b));
+    }
+    if let PvpRung::Rank(rank) = pvp_rungs(&b.0, &a.0, &NoGroup) {
+        return rank;
+    }
+    let comparator = (|| {
+        let catalog = &factions?.0;
+        let from = catalog.template(a.0.unit_faction_template()?)?;
+        let to = catalog.template(b.0.unit_faction_template()?)?;
+        Some(from.reaction_toward(to) as u8)
+    })();
+    comparator.unwrap_or(Reaction::Neutral as u8)
 }
 
 /// A unit's `FactionTemplate` faction-group mask (`row + 0xc`), the one number the cooperation
@@ -1131,6 +1311,257 @@ mod tests {
         NoGroup, UNIT_FLAG_PVP_ATTACKABLE,
     };
 
+    /// The pet ring lasts from the stamp to 999 ms after it (`0x725c57`, `0x725c65`), and needs a
+    /// stamp: a unit's constructor starts it a full window back (`0x73fbba`).
+    #[test]
+    fn the_pet_ring_lasts_one_second_from_the_stamp() {
+        use super::{pet_ring_elapsed, TargetMovedAt};
+        let at = Some(TargetMovedAt(5_000));
+        assert_eq!(pet_ring_elapsed(4_999, at), None, "before the stamp");
+        assert_eq!(pet_ring_elapsed(5_000, at), Some(0));
+        assert_eq!(pet_ring_elapsed(5_999, at), Some(999));
+        assert_eq!(pet_ring_elapsed(6_000, at), None, "a second on");
+        assert_eq!(pet_ring_elapsed(5_500, None), None, "no stamp");
+    }
+
+    /// The pet ring closes from `1.5 R + 2.3` to `R` as the cube of the time left, and its alpha
+    /// byte rises as `255 (4t)^2`, holds 255 from a quarter in to three quarters in, and falls as
+    /// `255 (1 - (4 (t - 0.75))^2)`, truncated (`0x725c76`-`0x725d46`).
+    #[test]
+    fn the_pet_ring_closes_in_and_fades_in_and_out() {
+        use super::pet_ring_shape;
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        let (r, a) = pet_ring_shape(2.0, 0);
+        assert!(close(r, 5.3), "1.5 * 2 + 2.3: {r}");
+        assert_eq!(a, 0.0);
+        let (r, _) = pet_ring_shape(2.0, 500);
+        assert!(close(r, 2.0 + 3.3 * 0.125), "{r}");
+        let (r, _) = pet_ring_shape(0.0, 900);
+        assert!(close(r, 2.3 * 0.001), "{r}");
+        let byte = |ms| (pet_ring_shape(1.0, ms).1 * 255.0).round() as u32;
+        assert_eq!(byte(100), 40, "255 * 0.16 = 40.8, truncated");
+        assert_eq!(byte(249), 252);
+        assert_eq!(byte(250), 255);
+        assert_eq!(byte(750), 255);
+        assert_eq!(byte(800), 244, "255 * (1 - 0.2^2) = 244.8, truncated");
+        assert_eq!(byte(999), 2, "255 * (1 - 0.996^2) = 2.03");
+    }
+
+    /// The pet ring's box reaches two radii up and down from the feet and one across, the
+    /// reference's half-heights `(r, r, 2r)` (`0x725d4b`-`0x725d62`), with the selection ring's
+    /// square, turn and mode.
+    #[test]
+    fn the_pet_rings_box_reaches_two_radii_up_and_down() {
+        let feet = bevy::prelude::Vec3::new(1.0, 2.0, 3.0);
+        let ring = super::ring_frame(feet, 1.5, 0.3);
+        let pet = super::pet_ring_frame(feet, 1.5, 0.3);
+        assert_eq!((pet.min_y, pet.max_y), (-3.0, 3.0));
+        assert_eq!(
+            (pet.min_x, pet.max_x, pet.min_z, pet.max_z),
+            (-1.5, 1.5, -1.5, 1.5)
+        );
+        assert_eq!(
+            (pet.center, pet.sin, pet.cos),
+            (ring.center, ring.sin, ring.cos)
+        );
+        assert!(pet.lifts && !pet.down_faces, "mode 1 too (`0x725db1`)");
+    }
+
+    /// Either dword of `UNIT_FIELD_TARGET` moving stamps its unit with the frame clock
+    /// (`0x716900`); another field, or another class's same index, stamps nothing.
+    #[test]
+    fn a_moved_target_field_stamps_its_unit() {
+        use benilla_protocol::field::{FIELD_UNIT_HEALTH, FIELD_UNIT_TARGET};
+        use benilla_protocol::messages::ObjectType;
+        use bevy::prelude::*;
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_message::<benilla_session::net::FieldChanged>()
+            .add_systems(Update, super::stamp_target_moves);
+        let mut edge = |index: u16, kind: ObjectType| {
+            let entity = app.world_mut().spawn_empty().id();
+            app.world_mut()
+                .write_message(benilla_session::net::FieldChanged {
+                    entity,
+                    guid: 1,
+                    kind,
+                    index,
+                    old: 0,
+                    new: 9,
+                });
+            app.update();
+            app.world().get::<super::TargetMovedAt>(entity).is_some()
+        };
+        assert!(edge(FIELD_UNIT_TARGET, ObjectType::Unit), "low dword");
+        assert!(
+            edge(FIELD_UNIT_TARGET + 1, ObjectType::Player),
+            "high dword, a player"
+        );
+        assert!(!edge(FIELD_UNIT_HEALTH, ObjectType::Unit), "another field");
+        assert!(
+            !edge(FIELD_UNIT_TARGET, ObjectType::GameObject),
+            "not a unit block"
+        );
+    }
+
+    /// One `update_pet_ring` pass at 5300 ms over flat ground. Our character's descriptor holds
+    /// `charm` and `summon`, the units in `stamped` moved their target at 5000 ms, and the pet
+    /// list's head targets `target`; we and the summoned pet target [`OTHER`] all along. Where the
+    /// ring lies, when it is shown.
+    fn pet_ring_at(
+        charm: u64,
+        summon: u64,
+        stamped: &[u64],
+        target: u64,
+    ) -> Option<bevy::prelude::Vec3> {
+        use benilla_protocol::field::{
+            FIELD_OBJECT_TYPE, FIELD_UNIT_CHARM, FIELD_UNIT_SUMMON, FIELD_UNIT_TARGET,
+        };
+        use benilla_protocol::messages::ObjectType;
+        use benilla_protocol::ObjectFields;
+        use benilla_session::net::{Guid, GuidIndex, ObjectStore, SelfGuid, SelfPlayer};
+        use bevy::ecs::system::RunSystemOnce;
+        use bevy::prelude::*;
+
+        let mut world = World::new();
+        let mut map = benilla_world::terrain_stream::FacetMap::default();
+        map.add_floor(Vec3::ZERO, 50.0);
+        world.insert_resource(map);
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_millis(5_300));
+        world.insert_resource(time);
+        world.init_resource::<super::PetRingState>();
+        let mut index = GuidIndex::default();
+        let units = [
+            (
+                ME,
+                0.0,
+                0x19,
+                vec![
+                    (FIELD_UNIT_CHARM, charm as u32),
+                    (FIELD_UNIT_SUMMON, summon as u32),
+                    (FIELD_UNIT_TARGET, OTHER as u32),
+                ],
+            ),
+            (HEAD, 2.0, 0x9, vec![(FIELD_UNIT_TARGET, target as u32)]),
+            (CHARMED, 4.0, 0x9, vec![]),
+            (SUMMONED, 6.0, 0x9, vec![(FIELD_UNIT_TARGET, OTHER as u32)]),
+            (MOB, 8.0, 0x9, vec![]),
+            (OTHER, 10.0, 0x9, vec![]),
+        ];
+        for (guid, x, kind, mut fields) in units {
+            fields.push((FIELD_OBJECT_TYPE, kind));
+            let class = if guid == ME {
+                ObjectType::Player
+            } else {
+                ObjectType::Unit
+            };
+            let mut unit = world.spawn((
+                Guid(guid),
+                Transform::from_xyz(x, 0.0, 0.0),
+                ObjectStore(ObjectFields::from_pairs(&fields).into_created(class)),
+            ));
+            if guid == ME {
+                unit.insert(SelfPlayer);
+            }
+            if stamped.contains(&guid) {
+                unit.insert(super::TargetMovedAt(5_000));
+            }
+            let entity = unit.id();
+            index.0.insert(guid, entity);
+        }
+        world.insert_resource(index);
+        world.insert_resource(SelfGuid(Some(ME)));
+        world.insert_resource(crate::windows::pet::PetList(vec![HEAD]));
+        world.run_system_once(super::update_pet_ring).unwrap();
+        let ring = world.resource::<super::PetRingState>();
+        ring.shown.then_some(ring.feet)
+    }
+
+    const ME: u64 = 1;
+    const HEAD: u64 = 2;
+    const CHARMED: u64 = 3;
+    const SUMMONED: u64 = 4;
+    const MOB: u64 = 5;
+    const OTHER: u64 = 6;
+    /// A guid that no object answers to.
+    const MISSING: u64 = 99;
+
+    /// The ring lies under the target of the head of our pet list (`0x5d33c0`), not ours nor the
+    /// summoned pet's, and never under our own character (`0x743f24`-`0x743f37`).
+    #[test]
+    fn the_pet_ring_lies_under_the_pet_list_heads_target_never_ours() {
+        let at = |target| pet_ring_at(0, SUMMONED, &[SUMMONED], target).map(|p| p.x);
+        assert_eq!(at(MOB), Some(8.0), "the head's target");
+        assert_eq!(at(CHARMED), Some(4.0), "another of the head's targets");
+        assert_eq!(at(ME), None, "our own character");
+        assert_eq!(at(0), None, "no target");
+    }
+
+    /// The window is the stamp of the pet on our descriptor, `UNIT_FIELD_CHARM` before
+    /// `UNIT_FIELD_SUMMON` (`0x725c11`-`0x725c22`).
+    #[test]
+    fn the_pet_rings_window_is_the_charms_stamp_before_the_summons() {
+        let shown =
+            |charm, summon, stamped: &[u64]| pet_ring_at(charm, summon, stamped, MOB).is_some();
+        assert!(shown(0, SUMMONED, &[SUMMONED]), "the summon, with no charm");
+        assert!(
+            !shown(0, SUMMONED, &[CHARMED]),
+            "a stamp on a unit we do not hold"
+        );
+        assert!(shown(CHARMED, SUMMONED, &[CHARMED]), "the charm");
+        assert!(
+            !shown(CHARMED, SUMMONED, &[SUMMONED]),
+            "the charm comes first"
+        );
+        assert!(!shown(0, 0, &[CHARMED, SUMMONED]), "no pet");
+        assert!(
+            !shown(MISSING, SUMMONED, &[SUMMONED]),
+            "a charm with no object draws none, and does not fall back to the summon"
+        );
+    }
+
+    /// `push_ring` draws the pet ring with the UI hidden and `ObjectSelectionCircle` at 0
+    /// (`0x725bf0` reads neither; `0x743ef9` gates only the target's ring).
+    #[test]
+    fn the_pet_ring_draws_with_the_ui_hidden_and_the_circle_off() {
+        use benilla_world::particles::buffer::EffectVertex;
+        let corner = EffectVertex {
+            pos: [0.0; 3],
+            uv: [0.0; 2],
+            color: [1.0; 4],
+        };
+        let drawn = |ui: bool, circle: bool, shown: bool| {
+            rings_drawn(false, false, |world| {
+                world.insert_resource(crate::ui_host::script::WorldUiShown(ui));
+                world.insert_resource(super::super::SelectionCircle(circle));
+                world.insert_resource(super::PetRingState {
+                    verts: vec![corner; 3],
+                    alpha: 1.0,
+                    shown,
+                    ..Default::default()
+                });
+            })
+        };
+        for (ui, circle) in [(true, true), (false, true), (true, false), (false, false)] {
+            assert_eq!(
+                drawn(ui, circle, true),
+                3,
+                "UI {ui}, ObjectSelectionCircle {circle}"
+            );
+        }
+        assert_eq!(drawn(true, true, false), 0, "not shown");
+    }
+
+    /// The selection ring and the click-to-move ring have mode 1 (`0x725a6d`, `0x727716`): bit 0,
+    /// so they land on the lifts in a building (`0x7e35f6`), and not on faces that point down.
+    #[test]
+    fn the_rings_land_on_lifts() {
+        let frame = super::ring_frame(bevy::prelude::Vec3::ZERO, 1.0, 0.3);
+        assert!(frame.lifts);
+        assert!(!frame.down_faces);
+    }
+
     /// A reaction forced on the target's faction answers both directions ahead of every other leg
     /// for a player-controlled viewer, and not for one without the flag (`0x71f822`, `0x725439`).
     /// The pulse: 0.625 yd at the period's start, 0.75 a quarter in, 0.5 three quarters in.
@@ -1149,19 +1580,16 @@ mod tests {
     fn a_ring_leaves_out_a_face_that_points_down() {
         use bevy::ecs::system::RunSystemOnce;
         use bevy::prelude::*;
-        let landed = |face: [u32; 3]| {
+        let landed = |face: [usize; 3]| {
+            let corners = [
+                Vec3::new(-9.0, 0.5, -9.0),
+                Vec3::new(9.0, 0.5, -9.0),
+                Vec3::new(0.0, 0.5, 9.0),
+            ];
+            let mut map = benilla_world::terrain_stream::FacetMap::default();
+            map.add_faces(&[face.map(|i| corners[i])], 0x20);
             let mut world = World::new();
-            world.spawn((
-                benilla_world::collision::GroundDecalSurface,
-                avian3d::prelude::Collider::trimesh(
-                    vec![
-                        Vec3::new(-9.0, 0.5, -9.0),
-                        Vec3::new(9.0, 0.5, -9.0),
-                        Vec3::new(0.0, 0.5, 9.0),
-                    ],
-                    vec![face],
-                ),
-            ));
+            world.insert_resource(map);
             world
                 .run_system_once(|decals: super::WorldDecal| {
                     super::project_ring(&mut Vec::new(), &decals, Vec3::ZERO, 1.0, 0.0)
@@ -1172,14 +1600,71 @@ mod tests {
         assert!(!landed([0, 1, 2]), "a ceiling");
     }
 
+    /// Both rings turn with the camera (`0x744150`), wherever it looks: their texture's top lies away
+    /// from the viewer, and its left edge at the viewer's right (`0x7e2eb0`).
+    #[test]
+    fn a_rings_texture_lies_mirrored_before_the_viewer() {
+        use bevy::ecs::system::RunSystemOnce;
+        use bevy::prelude::*;
+
+        let (mut app, mob, _rx) = teardown::client_with_selected_mob();
+        let world = app.world_mut();
+        let feet = world.get::<Transform>(mob).unwrap().translation;
+        world.init_resource::<crate::player::Player>();
+        world.resource_mut::<crate::player::Approach>().enabled = true;
+        assert!(world
+            .run_system_once(
+                move |mut auto: crate::player::AutoMove| auto.walk_to_ground(feet + Vec3::X)
+            )
+            .unwrap());
+        world
+            .get_resource_or_init::<benilla_world::terrain_stream::FacetMap>()
+            .add_floor(feet, 20.0);
+        let camera = world
+            .spawn((super::WorldCamera, GlobalTransform::default()))
+            .id();
+        // The way the camera looks, and the viewer's left: north, west, south, east, between.
+        let d = std::f32::consts::FRAC_1_SQRT_2;
+        for (ahead, left) in [
+            (Vec3::NEG_Z, Vec3::NEG_X),
+            (Vec3::NEG_X, Vec3::Z),
+            (Vec3::Z, Vec3::X),
+            (Vec3::X, Vec3::NEG_Z),
+            (Vec3::new(-d, 0.0, -d), Vec3::new(-d, 0.0, d)),
+        ] {
+            let eye = Transform::default().looking_to(ahead - Vec3::Y * 0.5, Vec3::Y);
+            *world.get_mut::<GlobalTransform>(camera).unwrap() = eye.into();
+            super::update_ring(world);
+            let rings = [
+                &world.resource::<super::RingState>().verts,
+                &world.resource::<super::MoveRingState>().verts,
+            ];
+            for (ring, verts) in ["selection", "destination"].into_iter().zip(rings) {
+                // The corner of the ring that lies furthest one way.
+                let uv = |way: Vec3| {
+                    let reach = |v: &&super::EffectVertex| Vec3::from(v.pos).dot(way);
+                    let furthest = verts
+                        .iter()
+                        .max_by(|a, b| reach(a).total_cmp(&reach(b)))
+                        .expect(ring);
+                    furthest.uv.map(f32::round)
+                };
+                let case = format!("{ring} ring, looking to {ahead}");
+                assert_eq!(uv(ahead + left), [1.0, 0.0], "far left: {case}");
+                assert_eq!(uv(ahead - left), [0.0, 0.0], "far right: {case}");
+                assert_eq!(uv(left - ahead), [1.0, 1.0], "near left: {case}");
+                assert_eq!(uv(-left - ahead), [0.0, 1.0], "near right: {case}");
+            }
+        }
+    }
+
     /// Both rings land on a GameObject's world model (`0x7a6997`), not on a hidden one
     /// (`0x7a6a11`), and are gathered again at every draw (`0x7e35f0`): under a target that stands
     /// still the selection ring follows a deck that arrives, moves, hides, shows and leaves, and a
     /// ship that sails elsewhere leaves its projection as it is.
     #[test]
     fn the_rings_follow_a_deck_under_a_still_target() {
-        use avian3d::prelude::Collider;
-        use benilla_world::decal::PosedDecalSurface;
+        use benilla_world::terrain_stream::FacetMap;
         use bevy::ecs::system::RunSystemOnce;
         use bevy::prelude::*;
 
@@ -1214,48 +1699,39 @@ mod tests {
         let none: [Vec<i32>; 2] = Default::default();
         let both = |y: i32| [vec![y], vec![y]];
         assert_eq!(heights(world), none, "no ground");
-        let faces = Collider::trimesh(
-            vec![
-                Vec3::new(-20.0, 0.0, -20.0),
-                Vec3::new(20.0, 0.0, -20.0),
-                Vec3::new(20.0, 0.0, 20.0),
-                Vec3::new(-20.0, 0.0, 20.0),
-            ],
-            vec![[0, 2, 1], [0, 3, 2]],
-        );
-        let pose = |x: f32, y: f32| Transform::from_translation(feet + Vec3::new(x, y, 0.0));
-        let ship = world
-            .spawn((
-                PosedDecalSurface(faces.clone()),
-                pose(0.0, 0.5),
-                Visibility::Inherited,
-            ))
-            .id();
+        // The ship that comes under the target, and one that sails elsewhere.
+        const SHIP: u64 = 1;
+        const OTHER: u64 = 2;
+        let put = |world: &mut World, guid: u64, x: f32, y: f32, shown: bool| {
+            let pose = Transform::from_translation(feet + Vec3::new(x, y, 0.0));
+            let mut map = world.get_resource_or_init::<FacetMap>();
+            map.put_deck(guid, 20.0, pose, shown);
+        };
+        put(world, SHIP, 0.0, 0.5, true);
         assert_eq!(heights(world), both(50), "arrived");
-        *world.get_mut::<Transform>(ship).unwrap() = pose(0.0, 0.25);
+        put(world, SHIP, 0.0, 0.25, true);
         assert_eq!(heights(world), both(25), "moved");
-        *world.get_mut::<Visibility>(ship).unwrap() = Visibility::Hidden;
+        put(world, SHIP, 0.0, 0.25, false);
         assert_eq!(heights(world), none, "hidden");
-        *world.get_mut::<Visibility>(ship).unwrap() = Visibility::Inherited;
+        put(world, SHIP, 0.0, 0.25, true);
         assert_eq!(heights(world), both(25), "shown again");
 
         // A mark in the cached triangles, which a new projection takes away.
-        let other = world
-            .spawn((PosedDecalSurface(faces), pose(300.0, 0.0)))
-            .id();
+        put(world, OTHER, 300.0, 0.0, true);
         world.resource_mut::<super::RingState>().verts[0].uv = [9.0; 2];
         let marked = |world: &mut World| {
             super::update_ring(world);
             world.resource::<super::RingState>().verts[0].uv == [9.0; 2]
         };
         for x in [280.0, 100.0] {
-            *world.get_mut::<Transform>(other).unwrap() = pose(x, 0.0);
+            put(world, OTHER, x, 0.0, true);
             assert!(marked(world), "a ship {x} yards off");
         }
-        *world.get_mut::<Transform>(other).unwrap() = pose(15.0, 0.0);
+        put(world, OTHER, 15.0, 0.0, true);
         assert!(!marked(world), "the ship under the target");
-        world.despawn(other);
-        world.despawn(ship);
+        for guid in [OTHER, SHIP] {
+            world.resource_mut::<FacetMap>().take_object(guid);
+        }
         assert_eq!(heights(world), none, "left");
     }
 
@@ -1266,14 +1742,14 @@ mod tests {
         use benilla_protocol::field::FIELD_UNIT_MOUNTDISPLAYID;
         const RIDER: u32 = 7;
         const MOUNT: u32 = 9;
-        let creatures = crate::entities::Creatures::from_catalog(
+        let creatures = crate::units::entities::Creatures::from_catalog(
             benilla_formats::CreatureCatalog::from_geo_boxes([
                 (RIDER, 0.0, [[-0.4, -2.0, 0.0], [0.4, 2.0, 2.0]]),
                 (MOUNT, 1.5, [[-2.0, -0.5, 0.0], [1.0, 0.5, 1.8]]),
             ]),
         );
         let store = |mount: u32| {
-            crate::net::ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[(
+            benilla_session::net::ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[(
                 FIELD_UNIT_MOUNTDISPLAYID,
                 mount,
             )]))
@@ -1289,8 +1765,8 @@ mod tests {
 
     #[test]
     fn a_forced_reaction_answers_ahead_of_the_comparator() {
-        use crate::net::{ObjectStore, Reputations};
         use benilla_protocol::ObjectFields;
+        use benilla_session::net::{ObjectStore, Reputations};
 
         let data = benilla_formats::wow_data_or_skip!();
         let mut chain = benilla_formats::open_chain(&data).expect("open chain");
@@ -1308,7 +1784,11 @@ mod tests {
             ),
         ]));
         let faction = factions.0.template(31).expect("template 31").faction;
-        let forced = Reputations(Vec::new(), vec![(faction + 1, 4), (faction, 1)]);
+        let forced = Reputations(
+            Vec::new(),
+            vec![(faction + 1, 4), (faction, 1)],
+            Default::default(),
+        );
         let both = |reps: &Reputations, me: &ObjectStore| {
             (
                 ring_reaction(Some(&factions), reps, &NoGroup, Some(&chicken), Some(me)),
@@ -1334,12 +1814,78 @@ mod tests {
         );
     }
 
+    /// `0x7251c0` caps only its generic tail, at Exalted (`0x7254cb`). A reaction forced above
+    /// Exalted reads 7 there, but the party rung's leg (`0x725333`) and the player-as-`this`
+    /// forced leg (`0x725445`) return it as it stands, and `UnitReaction` adds one to it.
+    #[test]
+    fn only_the_generic_tail_caps_a_forced_reaction_at_exalted() {
+        use super::GroupMembers;
+        use benilla_protocol::field::{
+            FIELD_OBJECT_GUID, FIELD_OBJECT_TYPE, FIELD_UNIT_FACTIONTEMPLATE, FIELD_UNIT_FLAGS,
+        };
+        use benilla_protocol::ObjectFields;
+        use benilla_session::net::{ObjectStore, Reputations};
+
+        struct Mate(u64);
+        impl GroupMembers for Mate {
+            fn is_member(&self, guid: u64) -> bool {
+                guid == self.0
+            }
+        }
+
+        let data = benilla_formats::wow_data_or_skip!();
+        let mut chain = benilla_formats::open_chain(&data).expect("open chain");
+        let factions = Factions(benilla_formats::load_faction_catalog(&mut chain).expect("dbc"));
+        let player = |guid: u32, template: u32| {
+            ObjectStore(ObjectFields::from_pairs(&[
+                (FIELD_OBJECT_GUID, guid),
+                (FIELD_OBJECT_TYPE, 0x19),
+                (FIELD_UNIT_FACTIONTEMPLATE, template),
+                (FIELD_UNIT_FLAGS, UNIT_FLAG_PVP_ATTACKABLE),
+            ]))
+        };
+        let me = player(7, 1);
+        // A grouped player of the Chicken's template 31, whose faction the server forces to 9.
+        let mate = player(8, 31);
+        let chicken = ObjectStore(ObjectFields::from_pairs(&[(
+            FIELD_UNIT_FACTIONTEMPLATE,
+            31,
+        )]));
+        let faction = factions.0.template(31).expect("template 31").faction;
+        let forced = Reputations(Vec::new(), vec![(faction, 9)], Default::default());
+        let ring = |who: &ObjectStore, party: &dyn GroupMembers| {
+            ring_reaction(Some(&factions), &forced, party, Some(who), Some(&me))
+        };
+        assert_eq!(ring(&mate, &Mate(8)), 9, "the party leg");
+        assert_eq!(ring(&mate, &NoGroup), 7, "ungrouped: the tail");
+        assert_eq!(ring(&chicken, &NoGroup), 7, "an NPC: the tail");
+        let from_player = super::reaction_from_player(
+            Some(&factions),
+            &forced,
+            &NoGroup,
+            Some(&chicken),
+            Some(&me),
+        );
+        assert_eq!(from_player, 9, "the player as the asker");
+        assert_eq!(
+            crate::windows::unit::unit_reaction(
+                Some(&factions),
+                &forced,
+                &Mate(8),
+                &mate,
+                Some(&me)
+            ),
+            10,
+            "UnitReaction adds one with no clamp"
+        );
+    }
+
     /// The emissary's rank stays neutral, which paints its bar yellow, while its plate category is
     /// friendly: the two run the reaction in opposite directions.
     #[test]
     fn the_plate_category_reproduces_the_reference_on_the_real_dbc() {
-        use crate::net::{ObjectStore, Reputations};
         use benilla_protocol::ObjectFields;
+        use benilla_session::net::{ObjectStore, Reputations};
 
         let data = benilla_formats::wow_data_or_skip!();
         let mut chain = benilla_formats::open_chain(&data).expect("open chain");
@@ -1394,27 +1940,29 @@ mod tests {
         assert!(category(&goblin, &quiet), "Booty Bay: friendly, not at war");
         let mut slots = vec![(0u8, 0i32); 64];
         slots[1] = (benilla_formats::faction_flags::AT_WAR, 0); // Booty Bay = slot 1
-        let at_war = Reputations(slots, Vec::new());
+        let at_war = Reputations(slots, Vec::new(), Default::default());
         assert!(!category(&goblin, &at_war), "at war → enemy category");
         assert!(
             category(&emissary, &at_war),
             "…and only that faction's own bit moves"
         );
 
-        // A Stormwind guard, template 12, faction 72, slot 19: friendly by both routes.
-        assert!(category(&unit(12), &quiet));
-        assert_eq!(rank(&unit(12), &quiet), 4);
+        // A Stormwind guard, template 12, faction 72, slot 19: friendly by both routes once the
+        // world entry has stored the slot's base.
+        let mut entered = Reputations::default();
+        entered.2 .0[19] = (72, 4000);
+        assert!(category(&unit(12), &entered));
+        assert_eq!(rank(&unit(12), &entered), 4);
     }
 
-    /// The reputation leg walks the ladder up to Revered and stops: the reference caps the rank at
-    /// 6, so a Stormwind unit reads the same to a Revered and an Exalted human, while the ladder
-    /// itself, which the reputation pane reads, still reaches 7.
+    /// The reputation leg walks the whole ladder: a Stormwind unit reads 6 to a Revered human and 7
+    /// to an Exalted one (`0x5d0647`), as the generic tail's cap (`0x7254cb`) is Exalted itself.
     #[test]
-    fn the_reputation_rank_is_capped_at_revered() {
-        use crate::net::ObjectStore;
+    fn the_reputation_rank_reaches_exalted() {
         use crate::target::stormwind_fixture;
         use benilla_protocol::field::FIELD_UNIT_FACTIONTEMPLATE;
         use benilla_protocol::ObjectFields;
+        use benilla_session::net::ObjectStore;
 
         let data = benilla_formats::wow_data_or_skip!();
         let mut chain = benilla_formats::open_chain(&data).expect("open chain");
@@ -1428,8 +1976,8 @@ mod tests {
             (20_999, 5),
             (21_000, 6),
             (41_999, 6),
-            (42_000, 6),
-            (42_999, 6),
+            (42_000, 7),
+            (42_999, 7),
         ] {
             let (factions, template, reps) = stormwind_fixture(&mut chain, total);
             let unit = ObjectStore(ObjectFields::from_pairs(&[(
@@ -1442,19 +1990,14 @@ mod tests {
                 "standing {total}"
             );
         }
-        assert_eq!(
-            benilla_formats::reputation_rank(42_000),
-            7,
-            "the ladder is not capped"
-        );
     }
 
     /// Cenarion Circle, faction 609 with reputation slot 36: not at war, its NPCs are neither
     /// attackable nor, without a service bit, interactable, while the rank stays neutral.
     #[test]
     fn a_not_at_war_cenarion_circle_npc_takes_no_cursor_at_neutral() {
-        use crate::net::{ObjectStore, Reputations};
         use benilla_protocol::ObjectFields;
+        use benilla_session::net::{ObjectStore, Reputations};
 
         let data = benilla_formats::wow_data_or_skip!();
         let mut chain = benilla_formats::open_chain(&data).expect("open chain");
@@ -1476,7 +2019,7 @@ mod tests {
         let quiet = Reputations::default(); // nothing at war
         let mut slots = vec![(0u8, 0i32); 64];
         slots[36] = (benilla_formats::faction_flags::AT_WAR, 0); // Cenarion Circle = slot 36
-        let at_war = Reputations(slots, Vec::new());
+        let at_war = Reputations(slots, Vec::new(), Default::default());
 
         let attackable = |u: &ObjectStore, r: &Reputations| {
             can_attack_from_player(Some(&factions), r, &NoGroup, Some(u), Some(&me), false)
@@ -1542,8 +2085,8 @@ mod tests {
     /// mask 0, so a GM-mode character leaves every player's friendly bucket while NPCs keep theirs.
     #[test]
     fn the_player_subject_category_on_the_real_dbc() {
-        use crate::net::{ObjectStore, Reputations};
         use benilla_protocol::ObjectFields;
+        use benilla_session::net::{ObjectStore, Reputations};
 
         let data = benilla_formats::wow_data_or_skip!();
         let mut chain = benilla_formats::open_chain(&data).expect("open chain");
@@ -1682,8 +2225,8 @@ mod tests {
     /// The attack check's flag refusals beat a hostile reaction.
     #[test]
     fn an_unattackable_flag_beats_a_hostile_reaction() {
-        use crate::net::{ObjectStore, Reputations};
         use benilla_protocol::ObjectFields;
+        use benilla_session::net::{ObjectStore, Reputations};
 
         let data = benilla_formats::wow_data_or_skip!();
         let mut chain = benilla_formats::open_chain(&data).expect("open chain");
@@ -1758,8 +2301,10 @@ mod tests {
         use bevy::prelude::*;
         use crossbeam_channel::Receiver;
 
-        use crate::net::{ClientCommand, Guid, GuidIndex, NetCommands, ObjectStore, SelfPlayer};
         use crate::target::{AttackPick, Selection};
+        use benilla_session::net::{
+            ClientCommand, Guid, GuidIndex, NetCommands, ObjectStore, SelfPlayer,
+        };
         use benilla_world::model_fade::DespawnFade;
 
         const ME: u64 = 0x0000_0000_0000_0007;
@@ -1862,6 +2407,47 @@ mod tests {
             );
         }
 
+        /// A target a packet clears calls the possessed unit off inside the handler (`0x5242c4`),
+        /// ahead of the selection's send.
+        #[test]
+        fn a_packets_clear_calls_the_possessed_unit_off_in_its_handler() {
+            let (mut app, mob, rx) = client_with_selected_mob();
+            let world = app.world_mut();
+            world.resource_mut::<benilla_session::net::SelfGuid>().0 = Some(ME);
+            {
+                let mut bar = world.resource_mut::<crate::windows::pet::PetBar>();
+                bar.spells.pet_guid = MOB;
+                bar.attacking = true;
+            }
+            const CHARMEDBY: u16 = benilla_protocol::field::FIELD_UNIT_CHARMEDBY;
+            let possessed = ObjectFields::from_pairs(&[
+                (CHARMEDBY, ME as u32),
+                (CHARMEDBY + 1, 0),
+                (
+                    FIELD_UNIT_FLAGS,
+                    crate::target::relations::UNIT_FLAG_POSSESSED,
+                ),
+            ]);
+            world.entity_mut(mob).insert((
+                ObjectStore(possessed.into_created(ObjectType::Unit)),
+                benilla_session::net::ActiveMover,
+            ));
+            rx.try_iter().count();
+            crate::net::handlers::dispatch(world, vec![SessionEvent::ClearTarget { guid: MOB }]);
+            let sent: Vec<_> = rx.try_iter().collect();
+            assert!(
+                matches!(
+                    sent.as_slice(),
+                    [
+                        ClientCommand::PetStopAttack { pet_guid: MOB },
+                        ClientCommand::SetSelection { guid: 0 }
+                    ]
+                ),
+                "{sent:?}"
+            );
+            assert!(!world.resource::<crate::windows::pet::PetBar>().attacking);
+        }
+
         #[test]
         fn a_destroyed_target_clears_the_selection_at_the_destroy() {
             selection_cleared_at(SessionEvent::ObjectDestroyed(MOB));
@@ -1883,8 +2469,8 @@ mod tests {
                     .run_system_once(
                         |mut pick: AttackPick,
                          mut sel: ResMut<Selection>,
-                         mut seam: crate::creature_anim::AttackSeam| {
-                            pick.target(None, &mut sel, &mut seam, false, &mut Vec::new())
+                         mut seam: crate::units::creature_anim::AttackSeam| {
+                            pick.target(None, &mut sel, &mut seam, false, true, &mut Vec::new())
                         },
                     )
                     .expect("the scan runs on the built client")
@@ -1896,6 +2482,28 @@ mod tests {
             );
             crate::net::handlers::dispatch(world, vec![SessionEvent::ObjectsRemoved(vec![MOB])]);
             assert_eq!(acquire(world), None, "the fading model is not a candidate");
+        }
+
+        /// The unit the pick is passed becomes the selection and the target (`0x72c183`), for the pet's Attack as for a cast (`0x80d661`).
+        #[test]
+        fn a_foe_passed_to_the_attack_pick_becomes_the_selection() {
+            let (mut app, _mob, rx) = client_with_selected_mob();
+            let world = app.world_mut();
+            *world.resource_mut::<Selection>() = Selection::default();
+            let picked = world
+                .run_system_once(
+                    |mut pick: AttackPick,
+                     mut sel: ResMut<Selection>,
+                     mut seam: crate::units::creature_anim::AttackSeam| {
+                        pick.target(Some(MOB), &mut sel, &mut seam, false, true, &mut Vec::new())
+                    },
+                )
+                .expect("the pick runs on the built client");
+            assert_eq!(picked, Some(MOB));
+            assert_eq!(world.resource::<Selection>().guid, Some(MOB));
+            assert!(rx
+                .try_iter()
+                .any(|c| matches!(c, ClientCommand::SetSelection { guid: MOB })));
         }
 
         /// A respawn destroys and re-creates the guid in one tick: the create is a new object, and
@@ -1934,9 +2542,9 @@ mod tests {
         };
         let mut app = App::new();
         app.init_resource::<EffectQuads>()
-            .init_resource::<crate::ui_script::WorldUiShown>()
+            .init_resource::<crate::ui_host::script::WorldUiShown>()
             .init_resource::<super::super::SelectionCircle>()
-            .insert_resource(crate::net::SelfGuid(Some(1)))
+            .insert_resource(benilla_session::net::SelfGuid(Some(1)))
             .insert_resource(super::Selection {
                 guid: Some(2),
                 ..default()
@@ -1964,7 +2572,7 @@ mod tests {
     /// The mover's body in the frame's kept set, which a walk's ring needs.
     fn kept_mover(world: &mut bevy::prelude::World) {
         world.spawn((
-            crate::net::ActiveMover,
+            benilla_session::net::ActiveMover,
             benilla_world::scene_list::SceneKept(true),
         ));
     }
@@ -1976,7 +2584,7 @@ mod tests {
         let drawn = |shown: bool, target: bool, walk: bool| {
             rings_drawn(target, walk, |world| {
                 kept_mover(world);
-                world.insert_resource(crate::ui_script::WorldUiShown(shown));
+                world.insert_resource(crate::ui_host::script::WorldUiShown(shown));
             })
         };
         assert_eq!(drawn(true, true, false), 3);
@@ -1992,7 +2600,7 @@ mod tests {
             let drawn = |target: bool, walk: bool| {
                 rings_drawn(target, walk, |world| {
                     kept_mover(world);
-                    world.insert_resource(crate::ui_script::WorldUiShown(ui));
+                    world.insert_resource(crate::ui_host::script::WorldUiShown(ui));
                     world.insert_resource(super::super::SelectionCircle(circle));
                     let guid = if other { 2 } else { 1 };
                     world.resource_mut::<super::Selection>().guid = Some(guid);
@@ -2032,7 +2640,7 @@ mod tests {
         use bevy::prelude::Visibility;
         let walk = |kept: bool, body: Visibility| {
             rings_drawn(false, true, |world| {
-                world.spawn((crate::net::ActiveMover, body, SceneKept(kept)));
+                world.spawn((benilla_session::net::ActiveMover, body, SceneKept(kept)));
                 world.spawn((Visibility::Inherited, SceneKept(true)));
             })
         };

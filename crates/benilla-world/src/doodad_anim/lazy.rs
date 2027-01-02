@@ -58,7 +58,7 @@ pub(super) fn promote_lazy_rig(
     commands: &mut Commands,
     palettes: &mut RigPalettes,
     ibps: &Assets<SkinnedMeshInverseBindposes>,
-    worlds: &Query<&GlobalTransform>,
+    placed: &crate::rig_anim::AskedPlace,
     root: Entity,
     lazy: &LazyRig,
     pose: Option<&crate::rig_anim::RigPose>,
@@ -73,8 +73,8 @@ pub(super) fn promote_lazy_rig(
     };
     let slot = rig.slot;
     if let (Some(ibp), Some(pose)) = (ibps.get(&lazy.ibp), pose) {
-        // Rig-relative, from the root's propagated world, as the world pass composes.
-        let root_g = worlds.get(root).copied().unwrap_or_default();
+        // Rig-relative, from the root's place, as the animate composes.
+        let root_g = placed.of(root).unwrap_or_default();
         crate::rig_anim::seed_rig_rows(pose, root_g, &rig, ibp, palettes);
     }
     // Liveness-checked at apply: only `RigSkin`'s `on_replace` hook frees the slot, so an insert
@@ -150,7 +150,6 @@ mod tests {
     use super::super::tests::visit_every_host;
     use super::super::{gate_doodad_anim, DoodadAnimHost};
     use super::*;
-    use bevy::animation::graph::AnimationNodeIndex;
     use bevy::mesh::skinning::SkinnedMeshInverseBindposes;
 
     fn app() -> App {
@@ -169,7 +168,7 @@ mod tests {
         app.init_resource::<RigPalettes>();
         app.init_asset::<SkinnedMeshInverseBindposes>();
         app.init_asset::<Mesh>();
-        app.init_resource::<crate::scene_doodads::SceneDoodads>();
+        app.init_resource::<crate::doodad_anim::JudgedDoodads>();
         app.add_systems(
             Update,
             (visit_every_host, gate_doodad_anim, reap_parked_rigs).chain(),
@@ -206,16 +205,11 @@ mod tests {
                 DoodadAnimHost {
                     meshes: vec![part],
                     fade: crate::particles::EmitterFade::sphere(1.0, Vec3::ZERO),
-                    clip: Some((AnimationNodeIndex::new(1), 2.0)),
-                    armed_at: 0.0,
-                    window_hi: f32::INFINITY,
-                    anim_id: Some(0),
                     kept,
                     linked: false,
                     active: false,
                     drawn: false,
                     parked_at: 0.0,
-                    fade_out: None,
                 },
                 LazyRig {
                     bones: 1,

@@ -431,9 +431,7 @@ fn anim_on_update(lua: &Lua, g: u32, a: u32, elapsed: f32) -> (bool, f32, bool) 
         }
         return (done, consumed, false);
     }
-    let fired = fire(lua, a, "OnUpdate", vec![Value::Number(f64::from(elapsed))]);
-    let stopped = fired
-        && with_store(lua, |s| s.groups.get(&g).is_none_or(|x| x.loop_state == NONE));
+    fire(lua, a, "OnUpdate", vec![Value::Number(f64::from(elapsed))]);
     let (smooth, pwd) = with_store(lua, |s| {
         s.anims
             .get(&a)

@@ -5,9 +5,10 @@
 //! siblings; the VM owns what the bindings write, the roster's sort, its offline filter and the
 //! selected member.
 
+use crate::script::model_ref_of;
 use mlua::{Lua, MultiValue, Value};
 
-use super::binding_abi::{bool_or_default, flag, number_arg};
+use super::binding_abi::{bool_or_default, chop_arg, flag};
 
 /// The team cache's record (`0x98d220`).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -253,11 +254,6 @@ fn request(lua: &Lua, request: ArenaTeamRequest) {
     super::calls::make(lua, super::ScriptCall::ArenaTeam(request));
 }
 
-fn read(lua: &Lua) -> mlua::AppDataRef<'_, crate::script::ModelCell> {
-    lua.app_data_ref::<crate::script::ModelCell>()
-        .expect("model app_data")
-}
-
 fn player_exists(model: &super::Model) -> bool {
     model.unit("player").is_some_and(|u| u.exists)
 }
@@ -312,8 +308,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "GetArenaTeam",
         lua.create_function(|lua, team: Value| {
-            let team = (number_arg(lua, team, "Usage: GetArenaTeam(team)")? as u32).wrapping_sub(1);
-            let model = read(lua);
+            let team = (chop_arg(lua, team, "Usage: GetArenaTeam(team)")? as u32).wrapping_sub(1);
+            let model = model_ref_of(lua);
             let info = live_info(team);
             let record = (info[0] != 0 && player_exists(&model))
                 .then(|| live_record(info[0]))
@@ -353,14 +349,14 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "GetNumArenaTeamMembers",
         lua.create_function(|lua, (team, show): (Value, Option<Value>)| {
-            let team = (number_arg(
+            let team = (chop_arg(
                 lua,
                 team,
                 "Usage: GetNumArenaTeamMembers(team [,showOffline])",
             )? as u32)
                 .wrapping_sub(1);
             let show = bool_or_default(show.as_ref(), false);
-            let model = read(lua);
+            let model = model_ref_of(lua);
             let teams = &model.arena_teams;
             if team >= 3 {
                 return Ok(0);
@@ -386,9 +382,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "GetArenaTeamRosterInfo",
         lua.create_function(|lua, (team, index): (Value, Value)| {
             let usage = "Usage: GetArenaTeamRosterInfo(team, index)";
-            let team = (number_arg(lua, team, usage)? as u32).wrapping_sub(1);
-            let index = (number_arg(lua, index, usage)? as u32).wrapping_sub(1);
-            let model = read(lua);
+            let team = (chop_arg(lua, team, usage)? as u32).wrapping_sub(1);
+            let index = (chop_arg(lua, index, usage)? as u32).wrapping_sub(1);
+            let model = model_ref_of(lua);
             let n = |v: u32| Value::Number(f64::from(v));
             let row = super::live::read_live(|l| {
                 let Some(m) = model.arena_teams.member(l, team, index) else {
@@ -435,9 +431,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "GetArenaTeamGdfInfo",
         lua.create_function(|lua, (team, index): (Value, Value)| {
             let usage = "Usage: GetArenaTeamGdfInfo(team, index)";
-            let team = (number_arg(lua, team, usage)? as u32).wrapping_sub(1);
-            let index = (number_arg(lua, index, usage)? as u32).wrapping_sub(1);
-            let model = read(lua);
+            let team = (chop_arg(lua, team, usage)? as u32).wrapping_sub(1);
+            let index = (chop_arg(lua, index, usage)? as u32).wrapping_sub(1);
+            let model = model_ref_of(lua);
             let found = super::live::read_live(|l| {
                 model
                     .arena_teams
@@ -460,8 +456,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "SetArenaTeamRosterSelection",
         lua.create_function(|lua, (team, index): (Value, Value)| {
             let usage = "Usage: SetArenaTeamRosterSelection(team, index)";
-            let team = (number_arg(lua, team, usage)? as u32).wrapping_sub(1);
-            let index = (number_arg(lua, index, usage)? as u32).wrapping_sub(1);
+            let team = (chop_arg(lua, team, usage)? as u32).wrapping_sub(1);
+            let index = (chop_arg(lua, index, usage)? as u32).wrapping_sub(1);
             let mut model = crate::script::model_mut_of(lua);
             let guid = super::live::read_live(|l| {
                 model
@@ -479,9 +475,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "GetArenaTeamRosterSelection",
         lua.create_function(|lua, team: Value| {
-            let team = (number_arg(lua, team, "Usage: GetArenaTeamRosterSelection(team)")? as u32)
+            let team = (chop_arg(lua, team, "Usage: GetArenaTeamRosterSelection(team)")? as u32)
                 .wrapping_sub(1);
-            let model = read(lua);
+            let model = model_ref_of(lua);
             let teams = &model.arena_teams;
             if team >= 3 || teams.selected == 0 {
                 return Ok(0);
@@ -549,7 +545,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 
     g.set(
         "GetArenaTeamRosterShowOffline",
-        lua.create_function(|lua, ()| Ok(flag(read(lua).arena_teams.show_offline)))?,
+        lua.create_function(|lua, ()| Ok(flag(model_ref_of(lua).arena_teams.show_offline)))?,
     )?;
 
     // CloseArenaTeamRoster() shares the empty binding `0x8e5250`.
@@ -561,9 +557,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "ArenaTeamRoster",
         lua.create_function(|lua, team: Value| {
             let team =
-                (number_arg(lua, team, "Usage: ArenaTeamRoster(team)")? as u32).wrapping_sub(1);
+                (chop_arg(lua, team, "Usage: ArenaTeamRoster(team)")? as u32).wrapping_sub(1);
             let team_id = team_id(team);
-            let exists = player_exists(&read(lua));
+            let exists = player_exists(&model_ref_of(lua));
             if team_id != 0 && exists {
                 request(lua, ArenaTeamRequest::Roster { team_id });
             }
@@ -580,7 +576,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         g.set(
             name,
             lua.create_function(move |lua, ()| {
-                Ok(f64::from(read(lua).worldmap.world_state(state)))
+                Ok(f64::from(model_ref_of(lua).worldmap.world_state(state)))
             })?,
         )?;
     }
@@ -590,9 +586,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "IsArenaTeamCaptain",
         lua.create_function(|lua, index: Value| {
-            let index = (number_arg(lua, index, "Usage: IsArenaTeamCaptain(index)")? as u32)
-                .wrapping_sub(1);
-            let model = read(lua);
+            let index =
+                (chop_arg(lua, index, "Usage: IsArenaTeamCaptain(index)")? as u32).wrapping_sub(1);
+            let model = model_ref_of(lua);
             let captain = player_exists(&model) && index < 3 && live_info(index)[2] == 0;
             Ok(flag(captain))
         })?,
@@ -602,7 +598,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "IsInArenaTeam",
         lua.create_function(|lua, ()| {
-            let model = read(lua);
+            let model = model_ref_of(lua);
             Ok(player_exists(&model) && (0..3).any(|slot| team_id(slot) != 0))
         })?,
     )?;
@@ -629,7 +625,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         g.set(
             name,
             lua.create_function(move |lua, (team, who): (Value, Value)| {
-                let team = (number_arg(lua, team, usage)? as u32).wrapping_sub(1);
+                let team = (chop_arg(lua, team, usage)? as u32).wrapping_sub(1);
                 let who = super::binding_abi::string_arg(lua, who, usage)?;
                 if kind == 0 && who.is_empty() {
                     return Ok(());
@@ -654,7 +650,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         g.set(
             name,
             lua.create_function(move |lua, team: Value| {
-                let team = (number_arg(lua, team, usage)? as u32).wrapping_sub(1);
+                let team = (chop_arg(lua, team, usage)? as u32).wrapping_sub(1);
                 let team_id = team_id(team);
                 request(
                     lua,
@@ -674,7 +670,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         g.set(
             name,
             lua.create_function(move |lua, ()| {
-                let exists = player_exists(&read(lua));
+                let exists = player_exists(&model_ref_of(lua));
                 if exists {
                     request(
                         lua,

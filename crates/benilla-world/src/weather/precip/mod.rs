@@ -6,10 +6,9 @@
 
 use bevy::prelude::*;
 
-use avian3d::prelude::{SpatialQuery, SpatialQueryFilter};
-
+use crate::collision::WorldTrace;
 use crate::lighting::WowLighting;
-use crate::particles::buffer::{EffectBlend, EffectDrawSpec, EffectFog, EffectQuads};
+use crate::particles::buffer::{EffectBlend, EffectDrawSpec, EffectFog, EffectQuads, StreakShape};
 use crate::view::WorldCamera;
 use crate::wmo_portal::{CameraInteriorClaim, WmoPvsSet};
 
@@ -22,8 +21,9 @@ mod render;
 mod wind;
 use census::{census, profile};
 use mist::{push_mist, run_mist, Mist};
-use pool::{run_kind, HeightCache, Pool};
-use render::{push_flakes, push_patters, push_streaks, FlakeView};
+pub(super) use pool::HeightCache;
+use pool::{run_kind, Pool};
+use render::{push_flakes, push_patters, streaks, FlakeView};
 pub(crate) use wind::{wow_azimuth_to_bevy, WeatherWind};
 
 // ===== The reference's constants =====
@@ -156,6 +156,43 @@ pub(super) struct Precip {
     rng: u32,
 }
 
+/// Destroys the effects (`0x78d0b0`) and forgets the old world's cached ground heights.
+pub(super) fn clear(world: &mut World) {
+    if let Some(mut precip) = world.get_resource_mut::<Precip>() {
+        precip.clear();
+    }
+    if let Some(mut heights) = world.get_resource_mut::<HeightCache>() {
+        *heights = HeightCache::default();
+    }
+}
+
+impl Precip {
+    /// Destroys the rain and the snow at once (`0x78d0b0`), their packets, splashes and mist too.
+    fn clear(&mut self) {
+        self.rain = Pool::default();
+        self.snow = Pool::default();
+        self.mist = Mist::default();
+    }
+
+    /// Both pools with every layer live, and one mist node.
+    #[cfg(test)]
+    pub(super) fn falling_for_test() -> Self {
+        Self {
+            rain: Pool::falling_for_test(),
+            snow: Pool::falling_for_test(),
+            mist: Mist::falling_for_test(),
+            rng: 1,
+        }
+    }
+
+    /// What the rain, the snow and the mist still hold.
+    #[cfg(test)]
+    pub(super) fn in_the_air(&self) -> [usize; 3] {
+        let held = |p: &Pool| p.drops.len() + p.pending_len() + p.patters.len();
+        [held(&self.rain), held(&self.snow), self.mist.len_for_test()]
+    }
+}
+
 /// Is weather hidden by the camera's room: the reference's weather-visible flag inverted, cleared
 /// per frame, set with the camera outdoors or an exterior group seen through a portal. The
 /// reference's dispatchers update the drops first and gate only the draw and the mist on it.
@@ -164,7 +201,10 @@ pub(super) struct WeatherIndoors(bool);
 
 /// Resolves [`WeatherIndoors`] from the portal pass's [`CameraInteriorClaim`] this frame.
 fn gate_weather_indoors(claim: Res<CameraInteriorClaim>, mut indoors: ResMut<WeatherIndoors>) {
-    indoors.0 = claim.0.is_some_and(|c| !c.exterior_visible);
+    let want = claim.0.is_some_and(|c| !c.exterior_visible);
+    if indoors.0 != want {
+        indoors.0 = want;
+    }
 }
 
 /// Deviation: xorshift32 to [0, 1) instead of the reference's lagged-table generator, because
@@ -232,7 +272,7 @@ fn simulate_precip(
     player: Query<&Transform, (With<crate::world_unit::ViewerUnit>, Without<WorldCamera>)>,
     // The live commanded speed the slab tilt keys on (`mgr+0x7c`), not the averaged wind.
     viewer: Res<crate::view::Viewer>,
-    spatial: SpatialQuery,
+    collision: crate::collision::WorldCollision,
     indoors: Res<WeatherIndoors>,
     mut wind: ResMut<WeatherWind>,
     mut heights: ResMut<HeightCache>,
@@ -264,7 +304,7 @@ fn simulate_precip(
         });
     wind.update(wind_pos, facing, viewer.planar_speed, dt);
 
-    let filter = crate::collision::WorldCollision::body_filter();
+    let world = collision.trace();
     let Precip {
         rain,
         snow,
@@ -287,8 +327,7 @@ fn simulate_precip(
         &weather,
         &wind,
         &mut heights,
-        &spatial,
-        &filter,
+        world,
         rng,
         now,
         dt,
@@ -300,8 +339,7 @@ fn simulate_precip(
         &weather,
         &wind,
         &mut heights,
-        &spatial,
-        &filter,
+        world,
         rng,
         now,
         dt,
@@ -348,17 +386,7 @@ fn simulate_precip(
     // ===== the mist companion =====
     {
         let Precip { mist, rng, .. } = precip;
-        run_mist(
-            mist,
-            &weather,
-            &wind,
-            &mut heights,
-            &spatial,
-            &filter,
-            rng,
-            dt,
-            cam_pos,
-        );
+        run_mist(mist, &weather, &wind, &mut heights, world, rng, dt, cam_pos);
     }
 }
 
@@ -421,10 +449,13 @@ fn push_precip(
         light: None,
         clip: None,
     };
-    let start = quads.begin();
-    push_streaks(&mut quads.verts, &precip.rain.drops, wind.tilt, cam_pos);
-    quads.commit_tris(
-        start,
+    quads.streak_shape = StreakShape {
+        tilt: wind.tilt,
+        half_width: STREAK_HALF_W,
+        tail: STREAK_TAIL,
+    };
+    quads.commit_streaks(
+        streaks(&precip.rain.drops),
         spec(&assets.streak, EffectBlend::Mod2x, EffectFog::Rain),
     );
     let start = quads.begin();
@@ -472,7 +503,7 @@ pub(super) fn register(app: &mut App) {
         .add_systems(
             Update,
             (
-                setup_precip,
+                setup_precip.run_if(not(resource_exists::<Precip>)),
                 gate_weather_indoors.after(setup_precip).after(WmoPvsSet),
                 simulate_precip
                     .after(WeatherTick)

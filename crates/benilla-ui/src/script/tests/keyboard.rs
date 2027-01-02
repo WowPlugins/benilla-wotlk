@@ -2,7 +2,7 @@
 
 use super::common::script;
 
-/// Bucket membership is the keyboard-enabled flag, which `SetScript` never sets.
+/// `SetScript` writes the handler without enabling its event (`0x49ed6a`).
 #[test]
 fn a_key_script_alone_does_not_put_a_frame_in_the_walk() {
     let mut s = script();
@@ -354,4 +354,98 @@ fn a_keyboard_turned_on_while_shown_joins_its_levels_tail_in_the_walk() {
         "the show links it at its level's tail (0x4960f0), after the frame already there"
     );
     assert!(s.errors().is_empty(), "{:?}", s.errors());
+}
+
+#[test]
+fn enabling_keyboard_joins_only_the_missing_walk() {
+    for (handler, expected) in [("OnChar", "BA"), ("OnKeyDown", "AB"), ("OnKeyUp", "AB")] {
+        let mut s = script();
+        let doc = crate::framexml::parse(&format!(
+            r#"<Ui>
+                <Frame name="A"><Scripts><{handler}>seen = seen .. "A"</{handler}></Scripts></Frame>
+                <Frame name="B" enableKeyboard="true"/>
+            </Ui>"#
+        ))
+        .unwrap();
+        crate::loader::load(&s, &doc, &|_| None);
+        s.run(
+            r#"
+            assert(A:IsKeyboardEnabled() and A:GetFrameLevel() == B:GetFrameLevel())
+            seen = ""
+            function record(self) seen = seen .. self:GetName() end
+            A:SetScript("OnChar", record)
+            A:SetScript("OnKeyDown", record)
+            B:SetScript("OnChar", record)
+            B:SetScript("OnKeyDown", record)
+            A:EnableKeyboard(true)
+        "#,
+        )
+        .unwrap();
+        assert!(s.key_input("K"));
+        assert!(s.char_input("k"));
+        assert_eq!(
+            s.eval::<String>("return seen").unwrap(),
+            expected,
+            "{handler}"
+        );
+        s.run("seen = ''").unwrap();
+        assert!(s.frame_key_input("BACKSPACE"));
+        assert_eq!(s.eval::<String>("return seen").unwrap(), &expected[..1]);
+        s.run("A:EnableKeyboard(false); assert(not A:IsKeyboardEnabled()); seen = ''")
+            .unwrap();
+        assert!(s.key_input("L"));
+        assert!(s.char_input("l"));
+        assert_eq!(s.eval::<String>("return seen").unwrap(), "BB");
+    }
+}
+
+#[test]
+fn a_template_enables_only_its_own_keyboard_event() {
+    let mut s = script();
+    let doc = crate::framexml::parse(r#"<Ui>
+        <Frame name="Keys" virtual="true"><Scripts><OnKeyUp>released = true</OnKeyUp></Scripts></Frame>
+    </Ui>"#).unwrap();
+    crate::loader::load(&s, &doc, &|_| None);
+    s.run(
+        r#"
+        f = CreateFrame("Frame", nil, nil, "Keys")
+        assert(f:IsKeyboardEnabled())
+        f:SetScript("OnChar", function() end)
+    "#,
+    )
+    .unwrap();
+    assert!(s.key_input("K"));
+    assert!(!s.char_input("k"));
+}
+
+/// A focused box declines PRINTSCREEN (`0x96777d`), so the glue screen's `OnKeyDown` behind its
+/// autofocused account box hears it; every other key stays the box's.
+#[test]
+fn a_focused_box_declines_print_screen() {
+    let mut s = script();
+    s.run(
+        r#"
+        seen = ""
+        local f = CreateFrame("Frame")
+        f:EnableKeyboard(true)
+        f:SetScript("OnKeyDown", function(_, key) seen = seen .. key .. ";" end)
+        box = CreateFrame("EditBox", nil, f)
+        box:SetFocus()
+    "#,
+    )
+    .unwrap();
+    for key in ["K", "ENTER"] {
+        assert!(s.key_input(key), "{key}");
+    }
+    assert!(!s.frame_key_input("BACKSPACE"));
+    assert_eq!(s.eval::<String>("return seen").unwrap(), "");
+    assert!(s.frame_key_input("PRINTSCREEN"));
+    assert!(s.key_input("PRINTSCREEN"));
+    assert_eq!(
+        s.eval::<String>("return seen").unwrap(),
+        "PRINTSCREEN;PRINTSCREEN;"
+    );
+    assert!(s
+        .eval::<bool>("return box:HasFocus() and true or false")
+        .unwrap());
 }

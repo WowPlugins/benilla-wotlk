@@ -11,8 +11,8 @@ use bevy::prelude::*;
 
 use super::{TerrainStreamer, TileState};
 use crate::wmo_portal::{
-    column_in_collision_bounds, down_ray_claim, link_cast, terrain_z_local, LinkPose, WmoAreas,
-    WmoFootprint, WmoInteriorKeys, WmoPortalInstance, EXTERIOR, POSITION_PROBE_LIFT,
+    column_in_collision_bounds, down_ray_claim, terrain_z_local, LinkCast, LinkClaim, LinkClaims,
+    LinkPlacements, LinkPose, WmoAreas, WmoInteriorKeys, EXTERIOR, POSITION_PROBE_LIFT,
 };
 
 /// The `AreaTable.dbc` id under the player's feet, written by [`update_current_area`]. `None` until
@@ -131,24 +131,33 @@ pub struct WmoGroupAt {
 
 /// What one zone-step sample reads at a point: the leaf area id from the position query
 /// (`0x77fa00`), the WMO group the body's link cast claims (`0x78f0ec` -> `0x77f160` ->
-/// `0x7a18d0`) and that group's exact `WMOAreaTable` rows.
+/// `0x7a18d0`), the one that names it, and each group's exact `WMOAreaTable` rows.
 pub struct AreaSample {
     /// The leaf `AreaTable` id under the position (`0x77fa00` at `0x78f03f`), `None` for no area.
     pub area: Option<u32>,
     /// The claimed WMO group (`0x77f160` -> `0x7a18d0`): the entity link cast's group, interior or
-    /// exterior; static placements carry no def flag `0x400`, so no group link is skipped.
+    /// exterior, past an exterior group of a moved placement (`0x7a1923`): on a ship's open deck
+    /// none.
     pub nearest: Option<WmoGroupAt>,
     /// `0x77f090`'s inside verdict on the claimed group (`0x7a14e8`, `0x7a14f1`): it is not
     /// exterior.
     pub inside: bool,
-    /// The claimed group's keys and the two exact `WMOAreaTable` rows the naming and sound steps
-    /// read (`0x7a1500`, `0x7a15b0`, `0x7a1640`): absent over terrain or without the catalog.
-    pub wmo_rows: Option<(
-        WmoInteriorKeys,
-        Option<benilla_formats::WmoArea>,
-        Option<benilla_formats::WmoArea>,
-    )>,
+    /// The claimed group's rows, which the sound step reads (`0x7a1640`).
+    pub wmo_rows: Option<WmoRows>,
+    /// The group the name walks take (`0x7a1500`, `0x7a15b0`), past every moved placement
+    /// (`0x7a1430`): the claimed one, but in a ship's cabin what is under the ship.
+    pub named: Option<WmoGroupAt>,
+    /// [`Self::named`]'s rows.
+    pub named_rows: Option<WmoRows>,
 }
+
+/// A group's keys and its two exact `WMOAreaTable` rows, its own and its WMO's: absent over terrain
+/// or without the catalog.
+pub type WmoRows = (
+    WmoInteriorKeys,
+    Option<benilla_formats::WmoArea>,
+    Option<benilla_formats::WmoArea>,
+);
 
 /// What `0x77fbf0` reads on a body's map entity: its link cast's claimed group, the group's
 /// `WMOAreaTable` row flags and, with no claimed group, the terrain chunk's area id.
@@ -175,8 +184,8 @@ pub struct AreaAtPosition<'w, 's> {
     streamer: Res<'w, TerrainStreamer>,
     adt_tiles: Res<'w, Assets<AdtTile>>,
     wmos: Res<'w, Assets<WmoModel>>,
-    instances: Query<'w, 's, (Entity, &'static WmoPortalInstance)>,
-    footprints: Query<'w, 's, &'static WmoFootprint>,
+    instances: LinkPlacements<'w, 's>,
+    links: LinkCast<'w, 's>,
     wmo_areas: Option<Res<'w, WmoAreas>>,
     current_map: Option<Res<'w, crate::world_map::CurrentMap>>,
     maps: Option<Res<'w, MapCatalogRes>>,
@@ -189,8 +198,9 @@ impl AreaAtPosition<'_, '_> {
         let probe = pos + Vec3::Y * POSITION_PROBE_LIFT;
         let terrain = terrain_height_under(&self.streamer, &self.adt_tiles, probe);
         let mut nearest: Option<(f32, WmoGroupAt)> = None;
-        for (_, inst) in &self.instances {
-            let Some(model) = self.wmos.get(&inst.handle) else {
+        for (_, inst, moved) in &self.instances {
+            // The query casts past every moved placement (`0x7a3167`, its mask at `0x77fade`).
+            let Some(model) = self.wmos.get(&inst.handle).filter(|_| !moved) else {
                 continue;
             };
             let local_from_world = inst.world_from_local.inverse();
@@ -273,18 +283,16 @@ impl AreaAtPosition<'_, '_> {
     }
 
     /// The body link cast at the half-height point `mid` (`0x7c2a70` -> `0x7c28f0` -> `0x7c2700`):
-    /// the claimed group, any class. One call costs one terrain height read, a column bounds
-    /// test per placed WMO plus a link face cast for each owning the column; no allocation.
-    fn link_cast_at(&self, mid: Vec3) -> Option<WmoGroupAt> {
-        let claim = link_cast(
-            &self.wmos,
-            &self.instances,
-            &self.footprints,
-            &self.streamer,
-            &self.adt_tiles,
-            LinkPose::unit(mid),
-        )?;
-        let (_, inst) = self.instances.get(claim.instance).ok()?;
+    /// the claimed groups, any class. One call costs one terrain height read, a box test per
+    /// def of the map plus a BSP walk of each group the ray meets, and a scan of the placements
+    /// for the claimed ones; no allocation.
+    fn link_cast_at(&self, mid: Vec3) -> LinkClaims {
+        self.links.at(LinkPose::unit(mid))
+    }
+
+    /// A claimed group's identity.
+    fn group_of(&self, claim: LinkClaim) -> Option<WmoGroupAt> {
+        let (_, inst, _) = self.instances.get(claim.instance).ok()?;
         let model = self.wmos.get(&inst.handle)?;
         let group = model.group_nav.get(claim.group);
         Some(WmoGroupAt {
@@ -302,14 +310,16 @@ impl AreaAtPosition<'_, '_> {
     /// One call is one terrain height and chunk area read, a column bounds test plus a group
     /// down-ray per placed WMO for the position query (`0x77fa00` at `0x78f03f`), the link cast's
     /// column test plus a link face cast per placed WMO (`0x7c2a70` -> `0x7c28f0`, `0x78f0ec`,
-    /// `0x78f1c6`), and the claimed group's two `WMOAreaTable` row clones (the only allocation):
+    /// `0x78f1c6`), and two `WMOAreaTable` row clones for each of its groups (the only allocation):
     /// one zone-step sample at the feet `pos` and half-height point `mid`, no per-frame scan.
     pub fn sample_at(&self, pos: Vec3, mid: Vec3) -> AreaSample {
         let walk = self.walk(pos);
         let area = self.leaf_area(pos, &walk);
-        let nearest = self.link_cast_at(mid);
-        let wmo_rows = nearest.and_then(|group| {
-            let keys = group.keys;
+        let links = self.link_cast_at(mid);
+        let group_of = |claim: Option<LinkClaim>| claim.and_then(|c| self.group_of(c));
+        let (nearest, named) = (group_of(links.standing()), group_of(links.fixed));
+        let rows_of = |group: Option<WmoGroupAt>| -> Option<WmoRows> {
+            let keys = group?.keys;
             let areas = self.wmo_areas.as_ref()?;
             Some((
                 keys,
@@ -319,12 +329,14 @@ impl AreaAtPosition<'_, '_> {
                     .cloned(),
                 areas.0.default_row(keys.wmo_id, keys.name_set).cloned(),
             ))
-        });
+        };
         AreaSample {
             area,
             nearest,
             inside: nearest.is_some_and(|group| !group.exterior),
-            wmo_rows,
+            wmo_rows: rows_of(nearest),
+            named,
+            named_rows: rows_of(named),
         }
     }
 
@@ -333,7 +345,10 @@ impl AreaAtPosition<'_, '_> {
     /// column bounds test per placed WMO plus a link face cast for each owning the column, and
     /// one row lookup; no allocation.
     pub fn link_place_at(&self, mid: Vec3) -> (Option<WmoGroupAt>, u32) {
-        let claimed = self.link_cast_at(mid);
+        let claimed = self
+            .link_cast_at(mid)
+            .first()
+            .and_then(|claim| self.group_of(claim));
         let group_flags = claimed
             .and_then(|g| {
                 let keys = g.keys;
@@ -371,7 +386,9 @@ impl AreaAtPosition<'_, '_> {
     /// `0x77f090` (`0x4d24a2`): the link cast's inside verdict at the half-height point `mid`.
     /// One call costs one link cast (`link_cast_at`); no allocation.
     pub fn inside_at(&self, mid: Vec3) -> bool {
-        self.link_cast_at(mid).is_some_and(|group| !group.exterior)
+        self.link_cast_at(mid)
+            .standing()
+            .is_some_and(|claim| !claim.exterior)
     }
 }
 
@@ -401,6 +418,7 @@ pub fn seed_test_area(
         base_texture: None,
         layer_textures: Vec::new(),
         layer_effect_ids: Vec::new(),
+        layer_flags: Vec::new(),
         env_base: false,
         alpha_map: None,
         shadow: None,
@@ -431,9 +449,7 @@ pub fn seed_test_area(
             furnished: true,
             placements: Vec::new(),
             liquid: Vec::new(),
-            wall: None,
             clutter: Vec::new(),
-            welds: Vec::new(),
             merged: Vec::new(),
         },
     );
@@ -506,6 +522,8 @@ pub(super) fn update_current_area(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wmo_portal::SyncedLinks;
+    use crate::wmo_portal::{WmoMovedPlacement, WmoPortalInstance};
     use bevy::ecs::system::RunSystemOnce;
 
     /// Every resource [`update_current_area`] reads, and no terrain.
@@ -519,6 +537,40 @@ mod tests {
         w
     }
 
+    /// An outdoor body under the ground is in no terrain liquid (`0x7a0953`); the bare point's
+    /// query asks no ground (`0x77f360`).
+    #[test]
+    fn a_body_under_the_ground_has_no_terrain_liquid() {
+        use crate::world_point::{
+            init_world_point_resources, lay_liquid_for_tests, Subject, WorldPoint,
+        };
+        for (ground, z, wet) in [(8.0, 2.0, false), (1.0, 2.0, true), (8.0, 7.995, true)] {
+            let mut w = World::new();
+            init_world_point_resources(&mut w);
+            lay_liquid_for_tests(&mut w, benilla_formats::LiquidKind::Still, 10.0);
+            w.resource_scope(|w, mut tiles: Mut<Assets<AdtTile>>| {
+                let mut streamer = w.resource_mut::<TerrainStreamer>();
+                seed_test_area(&mut streamer, &mut tiles, [0.0, 0.0, ground], 12);
+                let tile = streamer.tiles.values().next().expect("seeded");
+                let adt = tiles.get_mut(&tile.handle).expect("added");
+                let nw = adt.chunks[0].positions[0];
+                let reach = benilla_formats::CHUNK_SIZE * 2.0;
+                adt.chunks[0].positions.extend([
+                    [nw[0] - reach, nw[1], ground],
+                    [nw[0], nw[1] - reach, ground],
+                ]);
+                adt.chunks[0].indices = vec![0, 1, 2];
+            });
+            w.run_system_once(move |point: WorldPoint| {
+                let at = [0.0, 0.0, z];
+                let body = point.liquid_at(Subject::Player, at);
+                assert_eq!(body.is_some(), wet, "ground {ground}, feet {z}");
+                assert!(point.liquid_at_point(at).is_some());
+            })
+            .unwrap();
+        }
+    }
+
     #[test]
     fn no_avatar_means_no_area() {
         let mut w = bare_world();
@@ -528,7 +580,7 @@ mod tests {
             [-8900.0, -130.0, 80.0],
             true,
         ));
-        w.run_system_once(update_current_area).unwrap();
+        w.synced().run_system_once(update_current_area).unwrap();
         assert_eq!(
             w.resource::<CurrentArea>().0,
             Some(1519),
@@ -538,7 +590,7 @@ mod tests {
 
         // …then logged out: no body at either glue screen.
         w.insert_resource(crate::terrain_stream::ViewFocus::camera());
-        w.run_system_once(update_current_area).unwrap();
+        w.synced().run_system_once(update_current_area).unwrap();
         assert_eq!(
             w.resource::<CurrentArea>().0,
             None,
@@ -552,7 +604,7 @@ mod tests {
             0,
             [-8900.0, -130.0, 80.0],
         ));
-        w.run_system_once(update_current_area).unwrap();
+        w.synced().run_system_once(update_current_area).unwrap();
         assert_eq!(w.resource::<CurrentArea>().0, None);
     }
 
@@ -565,7 +617,7 @@ mod tests {
             [0.0, 0.0, 0.0],
             false,
         ));
-        w.run_system_once(update_current_area).unwrap();
+        w.synced().run_system_once(update_current_area).unwrap();
         assert_eq!(w.resource::<CurrentArea>().0, Some(12));
     }
 
@@ -587,7 +639,8 @@ mod tests {
 
     fn area_at(w: &mut World, wow: [f32; 3]) -> Option<u32> {
         let pos = benilla_assets::coords::wow_to_bevy(wow);
-        w.run_system_once(move |q: AreaAtPosition| q.area_at(pos))
+        w.synced()
+            .run_system_once(move |q: AreaAtPosition| q.area_at(pos))
             .unwrap()
     }
 
@@ -833,6 +886,7 @@ mod tests {
                     base_texture: None,
                     layer_textures: Vec::new(),
                     layer_effect_ids: Vec::new(),
+                    layer_flags: Vec::new(),
                     env_base: false,
                     alpha_map: None,
                     shadow: None,
@@ -867,9 +921,7 @@ mod tests {
                 furnished: true,
                 placements: Vec::new(),
                 liquid: Vec::new(),
-                wall: None,
                 clutter: Vec::new(),
-                welds: Vec::new(),
                 merged: Vec::new(),
             },
         );
@@ -891,6 +943,7 @@ mod tests {
         let pos = benilla_assets::coords::wow_to_bevy(wow);
         let mid = pos + Vec3::Y * (benilla_world_collision_height() * 0.5);
         let sample = w
+            .synced()
             .run_system_once(move |q: AreaAtPosition| q.sample_at(pos, mid))
             .unwrap();
         assert!(
@@ -925,7 +978,8 @@ mod tests {
         );
         let pos = benilla_assets::coords::wow_to_bevy(wow);
         let mid = pos + Vec3::Y * (benilla_world_collision_height() * 0.5);
-        w.run_system_once(move |q: AreaAtPosition| q.sample_at(pos, mid))
+        w.synced()
+            .run_system_once(move |q: AreaAtPosition| q.sample_at(pos, mid))
             .unwrap()
     }
 
@@ -1017,7 +1071,7 @@ mod tests {
     }
 
     /// Place `model` at the identity transform with `name_set`.
-    fn place_wmo(w: &mut World, model: WmoModel, name_set: u16) {
+    fn place_wmo(w: &mut World, model: WmoModel, name_set: u16) -> Entity {
         let handle = w.resource_mut::<Assets<WmoModel>>().add(model);
         w.spawn(WmoPortalInstance {
             handle,
@@ -1028,7 +1082,197 @@ mod tests {
             liquid_visited: vec![false],
             views: Vec::new(),
             flooded: vec![None],
-        });
+        })
+        .id()
+    }
+
+    /// A ship of one floor group with `flags` at z 10 over flat ground at z 0, over a building's floor
+    /// at z 5 when `house` names its flags, and a body on the deck: the claimed group and the one
+    /// that names it, by WMO id, and whether the body is indoors.
+    fn deck_claims(flags: u32, house: Option<u32>) -> (Option<u32>, Option<u32>, bool) {
+        let at = [200.0, -40.0];
+        let mut w = area_world();
+        seed_area(&mut w, [at[0], at[1], 0.0], 12);
+        flatten_seeded_ground(&mut w);
+        let ship = place_wmo(&mut w, wmo_floor_with_flags(3015, 1, at, 10.0, flags), 0);
+        w.entity_mut(ship).insert(WmoMovedPlacement);
+        if let Some(flags) = house {
+            let mut floor = wmo_floor_with_flags(59, 1934, at, 5.0, flags);
+            // Its rooms reach up past the deck.
+            floor.group_nav[0].bbox_max[2] = 30.0;
+            place_wmo(&mut w, floor, 0);
+        }
+        let pos = benilla_assets::coords::wow_to_bevy([at[0], at[1], 10.0]);
+        let mid = pos + Vec3::Y * (benilla_world_collision_height() * 0.5);
+        let sample = w
+            .synced()
+            .run_system_once(move |q: AreaAtPosition| q.sample_at(pos, mid))
+            .unwrap();
+        assert_eq!(sample.area, Some(12), "the area query casts past a ship");
+        (
+            sample.nearest.map(|g| g.keys.wmo_id),
+            sample.named.map(|g| g.keys.wmo_id),
+            sample.inside,
+        )
+    }
+
+    /// A moved placement (`0x400`) and a fixed one each keep a link (`0x7c26aa`-`0x7c26c6`), the moved
+    /// one's first. The walks step over its exterior group (`0x7a1923`, `0x7a14d4`), so on a ship's
+    /// open deck the zone is the sea's, or the room's it stands in; its cabin is the claim, and the
+    /// names pass that over too (`0x7a1430`).
+    #[test]
+    fn a_ships_open_deck_claims_nothing_and_its_cabin_names_nothing() {
+        const EXTERIOR: u32 = 0x8;
+        assert_eq!(deck_claims(EXTERIOR, None), (None, None, false));
+        assert_eq!(deck_claims(0, None), (Some(3015), None, true));
+        // The floor under the deck is above the ground, so its own link stands.
+        assert_eq!(
+            deck_claims(EXTERIOR, Some(0)),
+            (Some(59), Some(59), true),
+            "a deck inside a building"
+        );
+        assert_eq!(deck_claims(0, Some(EXTERIOR)), (Some(3015), Some(59), true));
+    }
+
+    /// A moved placement's exterior group takes a link only while its box holds the body
+    /// (`0x7c2684`-`0x7c26a8`), a fixed one's always; and a GameObject keeps its first link alone
+    /// (`0x7c29ec`-`0x7c29fb`).
+    #[test]
+    fn a_moved_exterior_group_links_only_what_its_box_holds() {
+        let at = [200.0, -40.0];
+        let mut w = area_world();
+        let ship = place_wmo(&mut w, wmo_floor_with_flags(3015, 1, at, 10.0, 0x8), 0);
+        w.entity_mut(ship).insert(WmoMovedPlacement);
+        let house = place_wmo(&mut w, wmo_floor_with_flags(59, 1934, at, 5.0, 0x8), 0);
+        let mut claims = |z: f32, both: bool| {
+            let mid = benilla_assets::coords::wow_to_bevy([at[0], at[1], z]);
+            let pose = LinkPose {
+                both,
+                ..LinkPose::unit(mid)
+            };
+            let links = w
+                .synced()
+                .run_system_once(move |q: AreaAtPosition| q.links.at(pose))
+                .unwrap();
+            (
+                links.moved.map(|c| c.instance),
+                links.fixed.map(|c| c.instance),
+            )
+        };
+        assert_eq!(claims(11.0, true), (Some(ship), Some(house)));
+        assert_eq!(claims(11.0, false), (Some(ship), None), "a GameObject");
+        // The ship's box ends at z 20, the building's at 15.
+        assert_eq!(claims(40.0, true), (None, Some(house)));
+        assert_eq!(claims(40.0, false), (None, Some(house)));
+    }
+
+    /// A body's link cast twice in a frame with the same inputs runs once; 12340 casts it once
+    /// when the body moves (`0x7c2f80`) and every reader takes the list it made. A def that
+    /// leaves, the ground under the body and the kind of body are inputs: each casts anew, and
+    /// the answer is the one a fresh cast gives.
+    #[test]
+    fn a_repeated_link_cast_answers_from_the_frames_memo_until_an_input_changes() {
+        use crate::wmo_portal::{clear_link_cast_memo, link_casts_run, LinkCastMemo};
+        let at = [200.0, -40.0];
+        let mut w = area_world();
+        seed_area(&mut w, [at[0], at[1], 0.0], 12);
+        flatten_seeded_ground(&mut w);
+        w.init_resource::<LinkCastMemo>();
+        let ship = place_wmo(&mut w, wmo_floor_with_flags(3015, 1, at, 10.0, 0x8), 0);
+        w.entity_mut(ship).insert(WmoMovedPlacement);
+        let house = place_wmo(&mut w, wmo_floor_with_flags(59, 1934, at, 5.0, 0x8), 0);
+        w.synced();
+        let claims = |w: &mut World, z: f32, both: bool| {
+            let mid = benilla_assets::coords::wow_to_bevy([at[0], at[1], z]);
+            let pose = LinkPose {
+                both,
+                ..LinkPose::unit(mid)
+            };
+            let links = w
+                .run_system_once(move |q: AreaAtPosition| q.links.at(pose))
+                .unwrap();
+            (
+                links.moved.map(|c| c.instance),
+                links.fixed.map(|c| c.instance),
+            )
+        };
+        let held = |w: &World| w.resource::<LinkCastMemo>().len();
+        let ran = link_casts_run();
+        assert_eq!(claims(&mut w, 11.0, true), (Some(ship), Some(house)));
+        assert_eq!(claims(&mut w, 11.0, true), (Some(ship), Some(house)));
+        assert_eq!(link_casts_run() - ran, 1, "the second cast is the first's");
+        assert_eq!(held(&w), 1);
+        // Over the ship's box, in the same frame: other legs, another answer.
+        assert_eq!(claims(&mut w, 40.0, true), (None, Some(house)));
+        assert_eq!(claims(&mut w, 40.0, true), (None, Some(house)));
+        assert_eq!(claims(&mut w, 11.0, true), (Some(ship), Some(house)));
+        assert_eq!(link_casts_run() - ran, 2, "a pose of its own casts once");
+        assert_eq!(held(&w), 2);
+
+        // A GameObject's pose has the same legs; it keeps its first link alone (`0x7c29ec`).
+        assert_eq!(claims(&mut w, 11.0, false), (Some(ship), None));
+        assert_eq!(
+            link_casts_run() - ran,
+            3,
+            "a body of another kind casts anew"
+        );
+
+        // The ground rises over the building's floor: nearer, it clears the fixed link
+        // (`0x7c2a03`). The defs are as they were.
+        let tiles: Vec<_> = w.resource::<Assets<AdtTile>>().ids().collect();
+        for id in tiles {
+            let mut assets = w.resource_mut::<Assets<AdtTile>>();
+            for chunk in &mut assets.get_mut(id).expect("tile").chunks {
+                for p in &mut chunk.positions {
+                    p[2] = 7.0;
+                }
+            }
+        }
+        assert_eq!(claims(&mut w, 11.0, true), (Some(ship), None));
+        assert_eq!(link_casts_run() - ran, 4, "new ground casts anew");
+
+        // The ground falls back, and the building moves away: its def is made anew where it
+        // stands now, so the defs take a new revision. Its placement is still there to claim.
+        let tiles: Vec<_> = w.resource::<Assets<AdtTile>>().ids().collect();
+        for id in tiles {
+            let mut assets = w.resource_mut::<Assets<AdtTile>>();
+            for chunk in &mut assets.get_mut(id).expect("tile").chunks {
+                for p in &mut chunk.positions {
+                    p[2] = 0.0;
+                }
+            }
+        }
+        assert_eq!(claims(&mut w, 11.0, true), (Some(ship), Some(house)));
+        assert_eq!(
+            link_casts_run() - ran,
+            4,
+            "the first ground's cast is held still"
+        );
+        w.get_mut::<WmoPortalInstance>(house)
+            .expect("house")
+            .world_from_local = bevy::math::Affine3A::from_translation(Vec3::X * 500.0);
+        w.synced();
+        for (z, both) in [(11.0, true), (11.0, false)] {
+            assert_eq!(
+                claims(&mut w, z, both),
+                (Some(ship), None),
+                "a moved def casts anew"
+            );
+        }
+        w.entity_mut(ship).despawn();
+        w.synced();
+        assert_eq!(
+            claims(&mut w, 11.0, true),
+            (None, None),
+            "a def gone casts anew"
+        );
+        assert_eq!(link_casts_run() - ran, 7);
+
+        // The next frame starts with none held.
+        w.run_system_once(clear_link_cast_memo).unwrap();
+        assert_eq!(held(&w), 0);
+        assert_eq!(claims(&mut w, 11.0, true), (None, None));
+        assert_eq!(link_casts_run() - ran, 8);
     }
 
     /// `0x77fb05`-`0x77fb10`: a building floor under the ground loses to the strictly nearer
@@ -1115,6 +1359,7 @@ mod tests {
         let pos = benilla_assets::coords::wow_to_bevy(wow);
         let mid = pos + Vec3::Y * (benilla_world_collision_height() * 0.5);
         let sample = w
+            .synced()
             .run_system_once(move |q: AreaAtPosition| q.sample_at(pos, mid))
             .unwrap();
         assert_eq!(sample.area, Some(24), "the interior group's area");
@@ -1138,6 +1383,7 @@ mod tests {
         // Off the building's column: outdoors, no group claim, the terrain chunk answers.
         let off = benilla_assets::coords::wow_to_bevy([115.0, 50.0, 10.0]);
         let sample = w
+            .synced()
             .run_system_once(move |q: AreaAtPosition| q.sample_at(off, off))
             .unwrap();
         assert_eq!(sample.area, Some(12));
@@ -1177,7 +1423,7 @@ mod tests {
             w.insert_resource(streamer);
             w.insert_resource(tiles);
         }
-        w.run_system_once(update_current_area).unwrap();
+        w.synced().run_system_once(update_current_area).unwrap();
         assert_eq!(
             w.resource::<CurrentArea>().0,
             Some(3817),
@@ -1186,12 +1432,12 @@ mod tests {
         // A terrain map reads the chunk.
         w.resource_mut::<TerrainStreamer>().global_wmo = false;
         w.insert_resource(crate::world_map::CurrentMap(489));
-        w.run_system_once(update_current_area).unwrap();
+        w.synced().run_system_once(update_current_area).unwrap();
         assert_eq!(w.resource::<CurrentArea>().0, Some(12), "the chunk");
         // A single-WMO map whose Map.dbc row names no area falls through (`0x77fa3a`).
         w.resource_mut::<TerrainStreamer>().global_wmo = true;
         w.insert_resource(crate::world_map::CurrentMap(571));
-        w.run_system_once(update_current_area).unwrap();
+        w.synced().run_system_once(update_current_area).unwrap();
         assert_eq!(w.resource::<CurrentArea>().0, Some(12), "a zero Map area");
     }
 
@@ -1228,9 +1474,7 @@ mod tests {
                     furnished: false,
                     placements: Vec::new(),
                     liquid: Vec::new(),
-                    wall: None,
                     clutter: Vec::new(),
-                    welds: Vec::new(),
                     merged: Vec::new(),
                 },
             );
@@ -1365,6 +1609,7 @@ mod tests {
             "the position ray reads the landing group's row"
         );
         let sample = w
+            .synced()
             .run_system_once(move |q: AreaAtPosition| q.sample_at(pos, mid))
             .unwrap();
         assert_eq!(sample.area, Some(24), "the leaf is the position query's");
@@ -1374,9 +1619,11 @@ mod tests {
         assert!(sample.inside, "the hall is an interior group");
         // The water sounds' `0x77f090` and the player's place read the same link: inside.
         assert!(w
+            .synced()
             .run_system_once(move |q: AreaAtPosition| q.inside_at(mid))
             .unwrap());
         let place = w
+            .synced()
             .run_system_once(move |q: AreaAtPosition| q.place_at(pos, mid))
             .unwrap();
         assert_eq!(
@@ -1409,6 +1656,7 @@ mod tests {
             "the position ray reads the floor below"
         );
         let sample = w
+            .synced()
             .run_system_once(move |q: AreaAtPosition| q.sample_at(pos, mid))
             .unwrap();
         assert_eq!(sample.area, Some(24), "the leaf is the position query's");
@@ -1421,6 +1669,7 @@ mod tests {
         let inside = benilla_assets::coords::wow_to_bevy([100.0, 50.0, 10.0]);
         let mid = inside + Vec3::Y * (benilla_world_collision_height() * 0.5);
         let sample = w
+            .synced()
             .run_system_once(move |q: AreaAtPosition| q.sample_at(inside, mid))
             .unwrap();
         assert!(sample.nearest.is_some());
@@ -1444,12 +1693,15 @@ mod tests {
             flatten_seeded_ground(&mut w);
             place_wmo(&mut w, model, 1);
             let s = w
+                .synced()
                 .run_system_once(move |q: AreaAtPosition| q.sample_at(pos, mid))
                 .unwrap();
             let inside = w
+                .synced()
                 .run_system_once(move |q: AreaAtPosition| q.inside_at(mid))
                 .unwrap();
             let place = w
+                .synced()
                 .run_system_once(move |q: AreaAtPosition| q.place_at(pos, mid))
                 .unwrap();
             (
@@ -1500,6 +1752,7 @@ mod tests {
         let pos = benilla_assets::coords::wow_to_bevy(wow);
         let mid = pos + Vec3::Y * (benilla_world_collision_height() * 0.5);
         let sample = w
+            .synced()
             .run_system_once(move |q: AreaAtPosition| q.sample_at(pos, mid))
             .unwrap();
         let claimed = sample.nearest.expect("the unnamed group is claimed");
@@ -1531,6 +1784,7 @@ mod tests {
         let pos = benilla_assets::coords::wow_to_bevy(wow);
         let mid = pos + Vec3::Y * (benilla_world_collision_height() * 0.5);
         let terrain = w
+            .synced()
             .run_system_once(move |q: AreaAtPosition| q.place_at(pos, mid))
             .unwrap();
         assert!(terrain.claimed.is_none(), "no group over open terrain");
@@ -1542,12 +1796,14 @@ mod tests {
             1,
         );
         let sample = w
+            .synced()
             .run_system_once(move |q: AreaAtPosition| q.place_at(pos, mid))
             .unwrap();
         let claimed = sample.claimed.expect("the exterior group is claimed");
         assert!(claimed.exterior, "MOGP 0x8");
         assert_eq!(sample.group_flags, row_flags);
         assert!(!w
+            .synced()
             .run_system_once(move |q: AreaAtPosition| q.inside_at(mid))
             .unwrap());
     }

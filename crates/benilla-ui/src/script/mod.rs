@@ -94,6 +94,7 @@ pub mod focus;
 mod secure_call;
 pub(crate) mod taint;
 mod tutorial;
+mod ui_scale;
 mod unit_menu;
 pub use chat_record::{ChatComplaint, ChatRecord};
 pub use name_records::NameRecord;
@@ -134,6 +135,7 @@ pub mod addon_gate;
 pub(crate) mod anim;
 mod client;
 mod clock;
+mod cvar_range;
 mod cvars;
 mod debug_verbs;
 mod dressup;
@@ -146,6 +148,7 @@ pub(crate) mod font_block;
 mod frame_enum;
 mod gamepad;
 mod get_text;
+pub use get_text::{UKNOWNOBJECT, UNKNOWN_BEING};
 mod glue;
 mod glue_addons;
 mod glue_core;
@@ -195,6 +198,7 @@ mod inventory_verbs;
 mod item_link;
 mod item_scaling;
 mod item_search;
+mod item_slot;
 mod item_stats;
 mod item_summary;
 mod item_text;
@@ -207,8 +211,13 @@ mod layout_cache;
 mod level_grant;
 mod lfg;
 pub(crate) mod live;
+mod world_frame_rect;
 pub mod world_loan;
-pub use live::{read_live, write_live, GlobalStrings, GuildCheckLive, LiveState, VerbSend};
+pub use live::{
+    read_live, write_live, GlobalStrings, GuildCheckLive, InventoryItemCooldown, LiveState,
+    UnitModel, VerbSend,
+};
+pub use world_frame_rect::WorldFrameRect;
 mod loot;
 mod loot_roll;
 mod lua51;
@@ -234,6 +243,7 @@ mod modified_click;
 mod movieframe;
 mod net_stats;
 pub(crate) mod object;
+mod palette;
 mod unit_cast;
 pub use object::frame_kind_from_tag;
 mod achievement;
@@ -293,7 +303,7 @@ mod ui_errors;
 mod update_walk;
 pub use update_walk::{set_world_frame_step, WorldFrameStep};
 mod vehicle;
-pub use tooltip_unit::{skill_rung, skill_rung_suffix, summon_title_line, TooltipTint};
+pub use tooltip_unit::{skill_rung, skill_rung_suffix, summon_title_line, BeastLore, TooltipTint};
 pub use tracking::{TownKind, TownType, TrackingSpell, TOWN_TYPES};
 pub use who_sort::{cmp_utf8i, contains_utf8i, sort_utf8i, starts_with_utf8i};
 mod trade;
@@ -327,7 +337,9 @@ pub use aura::{AuraFacts, AuraState, UnitAuraSlots};
 pub(crate) use backdrop::set_edge_blend as backdrop_set_edge_blend;
 pub use backdrop::{inset_atlas_bleed, pieces, Backdrop, BackdropPiece, Insets};
 pub use barber::{BarberRead, BarberStyle};
-pub use battlefield_positions::{BattlefieldFlagLive, BattlefieldPositionLive};
+pub use battlefield_positions::{
+    BattlefieldFlagLive, BattlefieldPositionLive, BattlefieldVehicleLive,
+};
 pub use battlefield_queue::{
     BattlefieldInstance, BattlefieldJoin, BattlefieldListPush, BattlefieldMgrRequest,
     BattlefieldQueueSlot, BattlefieldRequest, BattlefieldRewardView, BattlegroundType,
@@ -338,6 +350,7 @@ pub use battlefield_score::{
     ScoreName,
 };
 pub use bind_confirm::PendingEquipAnswer;
+pub use binding_commands::MacroRun;
 pub use calendar::scrub as scrub_text;
 pub use calls::{
     set_answer, set_apply, AnswerHost, ApplyCall, BagRequest, BugReportUi, CastAt,
@@ -373,10 +386,11 @@ pub use container::{
 pub use cursor::item_lock_args;
 pub use cursor::money::coin_icon;
 pub use cursor::{
-    CursorAction, CursorEquipmentSet, CursorGuildBankItem, CursorItem, CursorMacro,
+    CursorAction, CursorAmmo, CursorEquipmentSet, CursorGuildBankItem, CursorItem, CursorMacro,
     CursorMerchantItem, CursorMoney, CursorPayload, CursorPetAction, CursorSpell, CursorStablePet,
     EnchantConfirm, WorldPick, EQUIPMENT_BAG,
 };
+pub use cvar_range::{cvar_number, cvar_refusal};
 pub use cvars::{shadow_device_max, shadow_mode_runs, sstr_to_int, SHADOW_MODE_MAX};
 pub use cvars::{
     MultisampleFormat, ScreenMode, ScreenResolution, SeededCvar, VideoCaps, CVAR_GAMMA,
@@ -398,7 +412,7 @@ pub use guild_bank::{
     GuildBankLogView, GuildBankRequest, GuildBankSlotView, GuildBankTabView, GuildBankView,
     GUILD_BANK_MONEY_LOG, GUILD_BANK_TABS, GUILD_BANK_TAB_SLOTS,
 };
-pub use input_verbs::{BindingInput, FiredInput, HeldInput};
+pub use input_verbs::{BindingInput, FiredInput, HeldInput, ViewMotion};
 pub use item_link::{item_hyperlink, ItemLinkFields};
 pub use macro_options::{EquippedRow, PlayerTest};
 pub use mirror_timer::{MirrorTimer, MIRROR_TIMER_TOKENS};
@@ -436,6 +450,7 @@ pub use companion::{CompanionState, CompanionType, CompanionView};
 pub use currency::{
     CurrencyCatalogView, CurrencyCategoryView, CurrencyFolds, CurrencyHoldings, CurrencyTypeView,
 };
+pub(crate) use editbox::apply_history_lines_attr as apply_editbox_history_lines;
 pub use equipment_manager::{
     EquipmentSetRequest, EquipmentSetView, EQUIPMENT_SET_SLOTS, IGNORED_SLOT, MAX_EQUIPMENT_SETS,
 };
@@ -444,13 +459,18 @@ pub use glyph::{
     GLYPH_FAILED_INVALID, GLYPH_FAILED_LOCKED, GLYPH_FAILED_UNIQUE, NUM_GLYPH_SOCKETS,
 };
 pub use inspect::{InspectView, UnitReach};
-pub use instance::{InstanceLock, MapRecordView};
+pub use instance::{InstanceLock, MapRecordView, THREAT_WARNING_EVENTS};
 pub use item_scaling::{ScalingDistributionView, ScalingTables, ScalingValuesView};
+pub use item_slot::{
+    can_equip_in_slot, can_go_in_slot, class_mask_admits, equip_bypass_matches, race_mask_admits,
+    EquipBypass, EquipFacts, INVENTORY_TYPE_SLOTS,
+};
 pub use item_stats::equip_loc_token;
 pub use item_stats::{
-    item_usable, item_use_refusal, EnchantEffectView, EnchantRowView, GemView, ItemLimitView,
-    ItemRecordWait, ItemSetMember, ItemSetView, ItemSpellView, ItemTables, ItemTemplateView,
-    PlayerFields, PlayerReqState, RandPropPointsView, RandomSuffixView, ReqFields,
+    item_usable, item_use_refusal, ChrClassRow, ChrRaceRow, EnchantEffectView, EnchantRowView,
+    GemView, ItemLimitView, ItemObjectCharges, ItemRecordWait, ItemSetMember, ItemSetView,
+    ItemSpellLine, ItemSpellView, ItemTables, ItemTemplateView, ItemUseLine, PlayerFields,
+    PlayerReqState, RandPropPointsView, RandomSuffixView, ReqFields,
 };
 pub use item_text::ItemTextRead;
 pub use layout_cache::PlacedFrame;
@@ -508,7 +528,7 @@ pub(crate) use region::{apply_font_parts, implicit_creation_anchor_lua, store_te
 pub use reputation::{
     FactionEntry, FactionFlag, FactionList, FactionTable, ReputationSend, StaticFactions,
 };
-pub use rune::{RuneEvent, RuneRegen, RuneState, MAX_RUNES, RUNE_KINDS};
+pub use rune::{RuneChange, RuneEvent, RuneRegen, RuneState, MAX_RUNES, RUNE_KINDS};
 pub use session::SessionRequest;
 pub use shapeshift::ShapeshiftFormView;
 pub(crate) use simplehtml::{
@@ -523,7 +543,7 @@ pub use social::{
 pub use sound::{MusicRequest, SoundRequest};
 pub use spell_info::{SpellInfo, SpellInfoSource, SpellStatEffect, SpellStatEffects};
 pub use spellbook::{
-    resolve_spell_by_name, resolve_spell_by_name_with_pet, PetBookState, PlayerBook,
+    resolve_spell_by_name, resolve_spell_by_name_with_pet, ItemCursorLeg, PetBookState, PlayerBook,
     SpellBookState, SpellSlotView, SpellTabView, SpellTargetingLive,
 };
 pub use stable::{
@@ -559,10 +579,11 @@ pub use types::{
     MeasureRequest, Outline, QuadContent, ScriptValue, TexCoords, TextWrap,
 };
 pub(crate) use types::{FontExplicit, MeasuredText, RegionData};
+pub use ui_scale::resolve_ui_scale;
 pub use unit::{
     grey_band, level_reads_unknown, parse_unit_token, power_token, split_name, unit_is_grey,
     unknownobject, ComboBank, ComboBanks, Hop, Hops, HostBases, PlayerRecord, SelectionRequest,
-    UnitBase, UnitCounts, UnitGuids, UnitState, UnitTokenParse, PET_OF_ANYONE,
+    UnheldMember, UnitBase, UnitCounts, UnitGuids, UnitState, UnitTokenParse, PET_OF_ANYONE,
 };
 pub use vehicle::{
     AimRec, AimUnit, PowerDisplayView, VehicleIndicatorView, VehicleRead, VehicleRequest,
@@ -788,8 +809,8 @@ const SCROLLFRAME_SCRIPTS: &[&str] = &[
 /// the Slider's `+0x330`; `OnMinMaxChanged` fires from `SetMinMaxValues` on a new range
 /// ([`statusbar`]).
 const VALUE_SCRIPTS: &[&str] = &["OnValueChanged", "OnMinMaxChanged"];
-/// Model and the character models (`0x95f420`), fired by the tick's model pass
-/// (`tick_model_panes`): `OnUpdateModel` at the top of a visible pane's paint, `OnAnimFinished`
+/// Model and the character models (`0x95f420`), fired by the render
+/// ([`UiScript::paint_panes`]): `OnUpdateModel` at the top of a visible pane's paint, `OnAnimFinished`
 /// when the armed sequence completes.
 const MODEL_SCRIPTS: &[&str] = &["OnUpdateModel", "OnAnimFinished"];
 /// ColorSelect (`0x96dc50`), slot `+0x338`, fired by its `SetColorRGB`.
@@ -1004,6 +1025,11 @@ impl Drop for ModelGuard<'_> {
             calls::make(self.lua, ScriptCall::CvarSet { name, value });
         }
     }
+}
+
+/// The model, read-only, for a verb that reaches the lent view too.
+pub(crate) fn model_ref_of(lua: &mlua::Lua) -> mlua::AppDataRef<'_, ModelCell> {
+    lua.app_data_ref::<ModelCell>().expect("model app_data")
 }
 
 /// [`ModelGuard`] for a caller holding `&Lua` (a binding): the model's mutable borrow.
@@ -1491,27 +1517,6 @@ impl UiScript {
         drop(model);
         // The implicit rects are in layout units, which follow the aspect.
         self.reapply_implicit_rects();
-        true
-    }
-
-    /// Make the resolved UI scale `UIParent`'s own (`0x513240`, `0x51fb80`), then fire
-    /// `UPDATE_FLOATING_CHAT_WINDOWS` for the chat frames that place themselves by the screen size.
-    /// `true` when the dial moved; `false` too with no `UIParent` yet, as the reference skips the
-    /// write until the FrameXML load has found one.
-    pub fn set_ui_scale(&mut self, scale: f32) -> bool {
-        if self.model_ref().ui_scale == Some(scale) {
-            return false;
-        }
-        let Some(h) = self.model_ref().arena.lookup("UIParent") else {
-            return false;
-        };
-        let mut model = self.model_mut();
-        model.ui_scale = Some(scale);
-        model.set_frame_scale(h, scale);
-        drop(model);
-        // Every drawn size moved, so every text metric on the new raster is owed again.
-        self.invalidate_text_measures();
-        self.fire_event("UPDATE_FLOATING_CHAT_WINDOWS", vec![]);
         true
     }
 

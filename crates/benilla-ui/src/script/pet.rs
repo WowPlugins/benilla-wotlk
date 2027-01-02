@@ -5,8 +5,10 @@
 //! (`PetActionBarFrame.lua:98-104`). Booleans are 1/nil and cooldowns go cold once elapsed, as in
 //! [`super::action`].
 
+use crate::script::binding_abi::NumArg;
 use mlua::{Lua, MultiValue, Value};
 
+use super::binding_abi::chop_arg;
 use super::ScriptValue;
 
 // The slot-word values the one-shot orders synthesize, restated from
@@ -193,7 +195,7 @@ impl super::UiScript {
     #[cfg(any(test, feature = "fixtures"))]
     pub fn take_pet_actions(&mut self) -> Vec<u32> {
         self.take_calls_where(|c| match c {
-            super::ScriptCall::PetAction(slot) => Some(*slot),
+            super::ScriptCall::PetAction { slot, .. } => Some(*slot),
             _ => None,
         })
     }
@@ -316,8 +318,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(held_possess().is_some_and(|p| p.bar_visible))
         })?,
     )?;
-    // GetPossessInfo(index) (`0x5d5820`): a zero index raises; the rounded index picks the spell
-    // (1) or its cancel button (2), anything else or no spell three nils.
+    // GetPossessInfo(index) (`0x5d5820`): a bare `lua_tonumber` of 0 raises (NaN passes); the
+    // inline cast under the chop control word (`0x5d58a7`: truncation, the qword's low dword), 1
+    // off, picks the spell (0) or its cancel button (1), anything else or no spell three nils.
     g.set(
         "GetPossessInfo",
         lua.create_function(|lua, index: Value| {
@@ -333,14 +336,13 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let Some(p) = held_possess() else {
                 return Ok(nils);
             };
-            #[allow(clippy::cast_possible_truncation)] // `0x5d58a7` rounds to an int
-            Ok(match index.round() as i64 {
-                1 if p.name.is_some() => (
+            Ok(match super::binding_abi::chop(index).wrapping_sub(1) {
+                0 if p.name.is_some() => (
                     str_or_nil(&p.icon)?,
                     str_or_nil(&p.name)?,
                     Value::Boolean(true),
                 ),
-                2 => (
+                1 => (
                     str_or_nil(&p.cancel_icon)?,
                     str_or_nil(&p.name)?,
                     Value::Boolean(p.cancel_enabled),
@@ -372,7 +374,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     // GetPetActionInfo(index) (`0x5d4ec0`): the slot word read at the call; an out-of-range index answers a single nil, which the Lua reads as an empty slot.
     g.set(
         "GetPetActionInfo",
-        lua.create_function(move |lua, i: u32| {
+        lua.create_function(move |lua, i: NumArg| {
+            // `is-number` or the usage error, then the inline cast, its low dword handed on (`0x5d4f0f`).
+            let i = chop_arg(lua, i, "Usage: GetPetActionInfo(index)")? as u32;
             let Some(v) = live_slot(lua, i) else {
                 return Ok(MultiValue::from_vec(vec![Value::Nil]));
             };
@@ -395,17 +399,13 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     // GetPetActionCooldown(index) (`0x5d5280`): the pet's cooldown history asked at the call (`0x5d5345` into `0x809000`); an elapsed or absent cooldown answers (0, 0, 1).
     g.set(
         "GetPetActionCooldown",
-        lua.create_function(|lua, i: u32| {
+        lua.create_function(|lua, i: NumArg| {
+            // `is-number` or the usage error, then the inline cast, its low dword handed on (`0x5d52cb`).
+            let i = chop_arg(lua, i, "Usage: GetPetActionCooldown(index)")? as u32;
             let now = crate::script::clock::now(lua);
-            let cooldown = live_slot(lua, i).and_then(|s| s.cooldown).map(
-                |(start_ms, duration_ms, enabled)| {
-                    (
-                        start_ms as f64 / 1000.0,
-                        f64::from(duration_ms) / 1000.0,
-                        enabled,
-                    )
-                },
-            );
+            let cooldown = live_slot(lua, i)
+                .and_then(|s| s.cooldown)
+                .map(super::clock::ms_triple);
             Ok(match cooldown {
                 Some((start, duration, enabled)) if start + duration > now || !enabled => {
                     (start, duration, i32::from(enabled))
@@ -420,8 +420,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "GetPetActionSlotUsable",
         lua.create_function(move |lua, i: Value| {
-            let i =
-                super::binding_abi::number_arg(lua, i, "Usage: GetPetActionSlotsUsable(index)")?;
+            let i = super::binding_abi::chop_arg(lua, i, "Usage: GetPetActionSlotsUsable(index)")?;
             // The slot word and the usability walk, both at the call.
             let usable = u32::try_from(i)
                 .ok()
@@ -436,7 +435,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "IsPetAttackAction",
         lua.create_function(|lua, i: Value| {
-            let i = super::binding_abi::number_arg(lua, i, "Usage: IsPetAttackAction(index)")?;
+            let i = super::binding_abi::tointeger_arg(lua, i, "Usage: IsPetAttackAction(index)")?;
             Ok(u32::try_from(i)
                 .ok()
                 .and_then(|i| live_slot(lua, i))
@@ -452,13 +451,33 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(move |_, _: MultiValue| Ok(live_bar().attacking))?,
     )?;
 
-    // An empty slot, whose button shows only under show-grid, queues nothing; the reference sends
-    // its zero word, which vmangos ignores (`PetHandler.cpp:178`).
+    // An empty slot, whose button shows only under show-grid, presses nothing but still clicks; the
+    // reference sends its zero word, which vmangos ignores (`PetHandler.cpp:178`).
     g.set(
         "CastPetAction",
-        lua.create_function(|lua, i: u32| {
-            if live_slot(lua, i).is_some_and(|s| s.name.is_some()) && !press_in_call(lua, i, None) {
-                crate::script::calls::make(lua, super::ScriptCall::PetAction(i));
+        lua.create_function(|lua, (slot, unit): (NumArg, Value)| {
+            // `is-number` or the usage error, then the inline cast, its low dword handed on (`0x5d67fc`);
+            // `slot - 1` past 10, unsigned, raises before anything else (`0x5d6805`).
+            let slot = chop_arg(lua, slot, "Usage: CastPetAction(index, target)")? as u32;
+            if slot.wrapping_sub(1) > 10 {
+                return Err(mlua::Error::runtime("Invalid slot in CastPetAction"));
+            }
+            // A pet action held drops on the slot instead, past the pickup gate (`0x5d6854`-`0x5d688c`).
+            if live_bar().pickup_allowed && crate::script::cursor::drop_held_on(lua, slot) {
+                return Ok(());
+            }
+            // No pet, or slot 11 (`0x5d6890`-`0x5d68a9`): no press and no click.
+            let Some(held) = live_slot(lua, slot) else {
+                return Ok(());
+            };
+            // The unit (`0x5d68c1`-`0x5d68ca`); none or an empty one is the selection (`0x60b029`).
+            let unit = super::binding_abi::optional_string(lua, &unit).filter(|u| !u.is_empty());
+            if unit.is_none() && (held.name.is_none() || press_in_call(lua, slot, None)) {
+                // The click after the send (`0x5d68e8`); a press left to the app clicks there.
+                let kit = super::sound::SoundRequest::KitName("GAMEABILITYACTIVATE".into());
+                super::sound::play(lua, kit);
+            } else {
+                crate::script::calls::make(lua, super::ScriptCall::PetAction { slot, unit });
             }
             Ok(())
         })?,
@@ -468,12 +487,12 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "TogglePetAutocast",
         lua.create_function(|lua, i: Value| {
-            let i = super::binding_abi::number_arg(lua, i, "Usage: TogglePetAutocast(index)")?;
+            let i = super::binding_abi::chop_arg(lua, i, "Usage: TogglePetAutocast(index)")?;
             let index = (i as u32).wrapping_sub(1);
             if index > 10 {
                 return Err(mlua::Error::runtime("Invalid slot in TogglePetAutocast"));
             }
-            if crate::script::cursor::toggle_cursor_fork(lua, i as u32) {
+            if crate::script::cursor::drop_held_on(lua, i as u32) {
                 return Ok(());
             }
             if crate::script::live::write_live(|l| l.pet_toggle_autocast(index)) == Some(true) {
@@ -577,7 +596,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
 
     // The six one-shot orders each write the slot word the bar's own reaction or command slot
-    // carries and re-enter, as a `CastPetAction` press does; PetAttack takes the current selection.
+    // carries and re-enter, as a `CastPetAction` press does; `PetAttack` alone reads arguments.
     // With no pet bar the order is silently dropped.
     for (name, packed) in [
         ("PetPassiveMode", order(PET_ACT_REACTION, PET_REACT_PASSIVE)),
@@ -591,7 +610,6 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         ),
         ("PetWait", order(PET_ACT_COMMAND, PET_COMMAND_STAY)),
         ("PetFollow", order(PET_ACT_COMMAND, PET_COMMAND_FOLLOW)),
-        ("PetAttack", order(PET_ACT_COMMAND, PET_COMMAND_ATTACK)),
     ] {
         g.set(
             name,
@@ -603,6 +621,29 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             })?,
         )?;
     }
+
+    // PetAttack([unit [, exact]]) (`0x5d55b0`): a string that is not empty names the unit (`0x5d55c8`-`0x5d55d9`), else it is the order at the selection.
+    g.set(
+        "PetAttack",
+        lua.create_function(|lua, args: MultiValue| {
+            if !live_bar().has_bar {
+                return Ok(());
+            }
+            let unit = args
+                .front()
+                .and_then(|v| super::binding_abi::optional_string(lua, v))
+                .filter(|u| !u.is_empty());
+            let call = match unit {
+                Some(unit) => super::ScriptCall::PetAttack {
+                    unit,
+                    exact: super::binding_abi::bool_or_default(args.get(1), false),
+                },
+                None => super::ScriptCall::PetOrder(order(PET_ACT_COMMAND, PET_COMMAND_ATTACK)),
+            };
+            crate::script::calls::make(lua, call);
+            Ok(())
+        })?,
+    )?;
 
     // PetStopAttack() (`0x5d5640`): the clear runs inside the call (`0x5d4650`).
     g.set(
@@ -738,7 +779,7 @@ mod tests {
     }
 
     /// A held spell shows the bar; slot 1 is the spell, slot 2 the cancel button under the spell's
-    /// name, the rounded index picks between them, and a third slot is empty.
+    /// name, the truncated index picks between them, and a third slot is empty.
     #[test]
     fn a_held_possess_spell_fills_the_spell_and_cancel_slots() {
         let s = UiScript::new().unwrap();
@@ -770,9 +811,15 @@ mod tests {
             let spell = (held.icon.clone(), held.name.clone(), Some(true));
             let cancel = (held.cancel_icon.clone(), held.name.clone(), Some(true));
             assert_eq!(slot(&s, "1"), spell);
-            assert_eq!(slot(&s, "1.4"), spell, "rounded");
+            assert_eq!(slot(&s, "1.4"), spell, "truncated");
             assert_eq!(slot(&s, "'2'"), cancel, "a numeric string is a number");
-            assert_eq!(slot(&s, "1.6"), cancel, "rounded up");
+            // The inline cast chops (`0x5d58a7`): 1.7 is the spell, 2.5 the cancel button; the
+            // qword's low dword makes 2^32 + 1 the spell; -0.5 and NaN cast to 0, slot -1.
+            assert_eq!(slot(&s, "1.7"), spell, "not rounded up");
+            assert_eq!(slot(&s, "2.5"), cancel);
+            assert_eq!(slot(&s, "2 ^ 32 + 1"), spell);
+            assert_eq!(slot(&s, "-0.5"), (None, None, None));
+            assert_eq!(slot(&s, "0 / 0"), (None, None, None), "NaN is not 0");
             assert_eq!(slot(&s, "3"), (None, None, None));
 
             // A vehicle's control aura hides the bar; a sign-bit spell disables the cancel button; a
@@ -801,6 +848,54 @@ mod tests {
         let mut none_v = lend(None);
         crate::script::live::lending(&mut none_v, || {
             assert_eq!(slot(&s, "2"), (None, None, None));
+        });
+    }
+
+    /// `GameTooltip:SetPossession(slot)` (`0x6257c0`) takes the slot through the inline cast under
+    /// the chop control word (`0x625821`), so 1.9 and 2^32 + 1 are slot 1, and 0.5 or 2 nothing;
+    /// a non-number raises its usage naming the tooltip.
+    #[test]
+    fn the_possess_tooltip_slot_is_chopped() {
+        let s = UiScript::new().unwrap();
+        let mut loan_v = crate::script::live::TestView {
+            possess: Some(super::PossessView {
+                spell_id: 605,
+                bar_visible: true,
+                name: Some("possess-spell".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        crate::script::live::lending(&mut loan_v, || {
+            s.run(
+                r#"BX_Owner = CreateFrame("Frame", "BX_Owner")
+                   BX_PossTip = CreateFrame("GameTooltip", "BX_PossTip")
+                   function BX_Poss(slot)
+                       BX_PossTip:SetOwner(BX_Owner, "ANCHOR_NONE")
+                       BX_PossTip:ClearLines()
+                       BX_PossTip:SetPossession(slot)
+                       return BX_PossTip:NumLines() > 0 and BX_PossTipTextLeft1:GetText() or nil
+                   end"#,
+            )
+            .unwrap();
+            let shown = |slot: &str| {
+                s.eval::<Option<String>>(&format!("return BX_Poss({slot})"))
+                    .unwrap_or_else(|e| panic!("SetPossession({slot}): {e}"))
+            };
+            for slot in ["1", "1.9", "'1'", "2 ^ 32 + 1"] {
+                assert_eq!(shown(slot).as_deref(), Some("possess-spell"), "{slot}");
+            }
+            for slot in ["0.5", "2", "0", "-1", "0 / 0", "2 ^ 63"] {
+                assert_eq!(shown(slot), None, "SetPossession({slot})");
+            }
+            let err = s
+                .run("BX_PossTip:SetPossession('x')")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("Usage: BX_PossTip:SetPossession(slot)"),
+                "{err}"
+            );
         });
     }
 
@@ -930,6 +1025,23 @@ mod tests {
                 "empty + out-of-range dropped"
             );
             assert!(s.take_pet_actions().is_empty(), "drain empties");
+            // `slot - 1` past 10, unsigned, raises before the slot is read (`0x5d6805`); 11 passes.
+            for bad in ["0", "-1", "12", "0/0", "2^31"] {
+                let e = s
+                    .run(&format!("CastPetAction({bad})"))
+                    .unwrap_err()
+                    .to_string();
+                assert!(e.contains("Invalid slot in CastPetAction"), "{bad}: {e}");
+            }
+            s.run("CastPetAction(11)").unwrap();
+            assert!(
+                s.take_pet_actions().is_empty(),
+                "nothing queued by the raises"
+            );
+            // The inline cast keeps the low dword: 2^32 + 1 is slot 1, where `_ftol2` would give
+            // 0x80000000 and raise.
+            s.run("CastPetAction(2^32 + 1)").unwrap();
+            assert_eq!(s.take_pet_actions(), vec![1], "2^32 + 1 is slot 1");
 
             s.run("PetStopAttack() PetStopAttack()").unwrap();
             assert_eq!(
@@ -1170,6 +1282,33 @@ mod tests {
                 ]
             );
             assert!(s.take_pet_orders().is_empty(), "drained");
+        });
+    }
+
+    /// `PetAttack`'s first argument is a string or a number (`0x5d55c8`); anything else, and the empty string, is the order at the selection (`0x5d55d4`, `0x5d55d9`). The second is an optional boolean (`0x5d55fe`).
+    #[test]
+    fn pet_attack_reads_a_unit_or_a_name() {
+        use crate::script::ScriptCall;
+        let mut s = UiScript::new().unwrap();
+        let mut pets_v = crate::script::live::lend_pets(true, true, true, slots());
+        crate::script::live::lending(&mut pets_v, || {
+            s.run("PetAttack(nil) PetAttack('') PetAttack(true) PetAttack({})")
+                .unwrap();
+            assert_eq!(s.take_pet_orders(), vec![0x0700_0002; 4]);
+            s.run("PetAttack('focus') PetAttack(5, 1) PetAttack('Kobold', '0')")
+                .unwrap();
+            let named = |unit: &str, exact| ScriptCall::PetAttack {
+                unit: unit.into(),
+                exact,
+            };
+            assert_eq!(
+                s.take_script_calls(),
+                vec![
+                    named("focus", false),
+                    named("5", true),
+                    named("Kobold", false)
+                ]
+            );
         });
     }
 

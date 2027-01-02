@@ -4,10 +4,11 @@
 
 use mlua::{Lua, MultiValue, Value};
 
-use super::binding_abi::{flag, ftol, number_arg};
+use super::binding_abi::{flag, ftol, ftol_arg, IntCast};
 use super::cursor::{item_link_name, EQUIPMENT_BAG};
 use super::model::Model;
 use super::ScriptCall;
+use crate::frames::items::{BANK_CONTAINER, KEYRING_CONTAINER};
 
 /// `BAG_SEARCH` flags: where a search looks.
 pub(super) const IN_EQUIPMENT: u32 = 1;
@@ -24,8 +25,6 @@ const DEFAULT_PLACES: u32 = IN_EQUIPMENT | CARRIED | IN_KEYRING | IN_CURRENCY;
 
 /// The Lua ids of the walk's containers.
 const BACKPACK: i64 = 0;
-const KEYRING: i64 = -2;
-const BANK: i64 = -1;
 const CURRENCY: i64 = -4;
 /// The doll ids of the equipped bags.
 const FIRST_BAG_SLOT: usize = 20;
@@ -87,14 +86,17 @@ pub(super) fn held_count(model: &Model, item_id: u32, bank: bool, every: bool) -
 }
 
 impl ItemQuery {
-    /// Lua's item argument: a number is an id, a string with `item:` a link, else `by_name`.
+    /// Lua's item argument: a number is an id, a string with `item:` a link, else `by_name`. The
+    /// number takes the caller's conversion: `lua_tointeger` in the item verbs (`0x51ce2c`,
+    /// `0x51712d`, `0x51c6cd`), `_ftol2` in `SpellTargetItem` (`0x800858`).
     pub(super) fn of(
         lua: &Lua,
         v: &Value,
         by_name: fn(String) -> Self,
+        cast: IntCast,
     ) -> mlua::Result<Option<Self>> {
         if let Some(n) = lua.coerce_number(v.clone())? {
-            return Ok(Some(Self::Id(ftol(n) as u32)));
+            return Ok(Some(Self::Id(cast.apply(n) as u32)));
         }
         let Some(text) = super::binding_abi::optional_string(lua, v).filter(|s| !s.is_empty())
         else {
@@ -191,10 +193,10 @@ fn walk(model: &Model, flags: u32) -> Vec<Held> {
         }
     }
     if flags & IN_KEYRING != 0 {
-        contents(model, KEYRING, &mut out);
+        contents(model, KEYRING_CONTAINER, &mut out);
     }
     if flags & IN_BANK != 0 {
-        contents(model, BANK, &mut out);
+        contents(model, BANK_CONTAINER, &mut out);
         for bag in 5..=11 {
             contents(model, bag, &mut out);
         }
@@ -218,14 +220,25 @@ pub(super) fn find_item(model: &Model, query: &ItemQuery, flags: u32) -> Option<
     walk(model, flags).into_iter().find(|h| query.matches(h))
 }
 
+/// Whether the player holds `item_id` where the action setters look (`0x6311a7`, `0x630df3`): the
+/// places a search without a location reads, a broken item only with `any_state`.
+pub(super) fn holds(model: &Model, item_id: u32, any_state: bool) -> bool {
+    let flags = if any_state { IGNORE_STATE } else { 0 };
+    find_item(model, &ItemQuery::Id(item_id), flags).is_some()
+}
+
 /// An item id by a Lua number, link or name (`0x709de0`): a name only a held item carries.
 fn item_id_of(lua: &Lua, model: &Model, v: &Value) -> mlua::Result<u32> {
-    Ok(match ItemQuery::of(lua, v, ItemQuery::Name)? {
-        Some(ItemQuery::Id(id)) => id,
-        Some(ItemQuery::Link(fields)) => fields[0] as u32,
-        Some(ItemQuery::Name(name)) => super::socket::item_id_by_name(model, &name).unwrap_or(0),
-        _ => 0,
-    })
+    Ok(
+        match ItemQuery::of(lua, v, ItemQuery::Name, IntCast::ToInteger)? {
+            Some(ItemQuery::Id(id)) => id,
+            Some(ItemQuery::Link(fields)) => fields[0] as u32,
+            Some(ItemQuery::Name(name)) => {
+                super::socket::item_id_by_name(model, &name).unwrap_or(0)
+            }
+            _ => 0,
+        },
+    )
 }
 
 /// `PickupItem(item)` (`0x522fb0`): the cursor clears (`0x523024`), then holds the id as an action-bar item, no
@@ -260,6 +273,17 @@ pub(super) fn use_spell(model: &Model, item_id: u32) -> Option<u32> {
         .map(|s| s.spell)
 }
 
+/// The spell an item's cooldown history is read by, off its template's blocks (`0x809030`): the
+/// first block with trigger 0 and an id above 0, read signed (`0x809074`), so a `-1` block is
+/// passed over where [`use_spell`] takes it; `None` with none, and the read is then skipped
+/// (`0x809086`).
+pub(super) fn history_spell(spells: &[super::item_stats::ItemSpellView]) -> Option<u32> {
+    spells
+        .iter()
+        .find(|s| s.trigger == 0 && i32::try_from(s.spell).is_ok_and(|id| id > 0))
+        .map(|s| s.spell)
+}
+
 /// The item's use spell, as `GetItemSpell` picks it.
 fn item_range_spell(lua: &Lua, item: &Value) -> mlua::Result<Option<u32>> {
     let model = lua
@@ -271,10 +295,20 @@ fn item_range_spell(lua: &Lua, item: &Value) -> mlua::Result<Option<u32>> {
 
 /// With no on-use spell, the use spell of an enchant on the worn item (`0x5a86b0`, `0x707c60`).
 pub(super) fn enchant_use_spell(model: &Model, item_id: u32) -> Option<u32> {
+    first_use_enchant(&worn_copy(model, item_id)?.enchants)
+}
+
+/// The worn copy of `item_id` that a template with no on-use spell is read through (`0x5a86b0`:
+/// the equipment, in any state), its doll slot's view; `None` with none worn.
+pub(super) fn worn_copy(model: &Model, item_id: u32) -> Option<super::InvSlotView> {
     let query = ItemQuery::Id(item_id);
     let item = find_item(model, &query, IN_EQUIPMENT | IGNORE_STATE)?;
-    let slot = model.worn_slot(item.slot as usize)?;
-    slot.enchants
+    model.worn_slot(item.slot as usize)
+}
+
+/// The use spell of the first of an item's enchants that has one (`0x707c60`).
+pub(super) fn first_use_enchant(enchants: &[super::EnchantView]) -> Option<u32> {
+    enchants
         .iter()
         .map(|e| e.use_spell)
         .find(|&spell| spell != 0)
@@ -308,7 +342,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "UseItemByName",
         lua.create_function(|lua, (item, unit): (Value, Value)| {
-            let Some(query) = ItemQuery::of(lua, &item, ItemQuery::Name)? else {
+            let Some(query) = ItemQuery::of(lua, &item, ItemQuery::Name, IntCast::ToInteger)?
+            else {
                 return Ok(());
             };
             let Some(at) = super::calls::cast_at_arg(lua, Some(&unit)) else {
@@ -346,7 +381,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 Value::Nil | Value::Boolean(_) | Value::Table(_) => None,
                 ref slot => Some(equip_slot(lua, &model, slot)?),
             };
-            let Some(query) = ItemQuery::of(lua, &item, ItemQuery::Prefix)? else {
+            let Some(query) = ItemQuery::of(lua, &item, ItemQuery::Prefix, IntCast::ToInteger)?
+            else {
                 return Ok(());
             };
             let found = find_item(&model, &query, CARRIED).or_else(|| find_item(&model, &query, 0));
@@ -457,7 +493,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "IsEquippedItem",
         lua.create_function(|lua, item: Value| {
-            let query = ItemQuery::of(lua, &item, ItemQuery::Name)?;
+            let query = ItemQuery::of(lua, &item, ItemQuery::Name, IntCast::ToInteger)?;
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
@@ -473,7 +509,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "CancelItemTempEnchantment",
         lua.create_function(|lua, slot: Value| {
             const USAGE: &str = "Usage: CancelItemTempEnchantment(slot)";
-            let n = number_arg(lua, slot, USAGE)?;
+            let n = ftol_arg(lua, slot, USAGE)?;
             if !(1..=2).contains(&n) {
                 return Err(mlua::Error::runtime(USAGE));
             }
@@ -506,7 +542,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 .expect("model app_data");
             if model.player_guid() == 0
                 || !(-1..=11).contains(&bag)
-                || (bag == BANK as i32 && !super::bank::bank_open())
+                || (bag == BANK_CONTAINER as i32 && !super::bank::bank_open())
             {
                 return Ok(Value::Nil);
             }
@@ -543,6 +579,23 @@ mod tests {
     use super::*;
     use crate::script::{ContainerSlot, ContainerState, UiScript, UnitGuids};
 
+    /// A number takes its caller's conversion: the item verbs' `lua_tointeger` rounds half to
+    /// even, `SpellTargetItem`'s `_ftol2` (`0x800858`) truncates and answers -2147483648 past 32
+    /// bits.
+    #[test]
+    fn an_item_number_takes_the_callers_conversion() {
+        let lua = Lua::new();
+        let of =
+            |n: f64, cast| ItemQuery::of(&lua, &Value::Number(n), ItemQuery::Name, cast).unwrap();
+        assert_eq!(of(6999.5, IntCast::ToInteger), Some(ItemQuery::Id(7000)));
+        assert_eq!(of(6999.5, IntCast::Ftol), Some(ItemQuery::Id(6999)));
+        assert_eq!(
+            of(4_294_967_297.0, IntCast::Ftol),
+            Some(ItemQuery::Id(0x8000_0000))
+        );
+        assert_eq!(of(4_294_967_297.0, IntCast::Chop), Some(ItemQuery::Id(1)));
+    }
+
     /// A player with `id` in backpack slot 3.
     fn carrying(id: u32) -> UiScript {
         let mut s = UiScript::new().unwrap();
@@ -574,6 +627,50 @@ mod tests {
             .into_iter()
             .filter(|c| matches!(c, ScriptCall::EquipItem { .. }))
             .collect()
+    }
+
+    /// The bindings take the conversion of their own code: `SpellTargetItem` truncates through
+    /// `_ftol2` (`0x800858`), so 25.9 is item 25 and 2^32 + 1 is item 0x80000000; `EquipItemByName`
+    /// rounds through `lua_tointeger` (`0x51ce2c`), so 24.6 is item 25 and 25.5 is 26.
+    #[test]
+    fn each_item_binding_casts_its_number_as_its_code_does() {
+        use crate::script::live::TestTargeting;
+        let picks = |s: &mut UiScript| {
+            s.take_item_pick_calls()
+                .into_iter()
+                .filter(|p| matches!(p, crate::script::ItemPick::Slot { .. }))
+                .count()
+        };
+        for (id, arg, picked) in [
+            (25, "25.9", 1),
+            (26, "25.9", 0),
+            (0x8000_0000, "4294967297", 1),
+            (1, "4294967297", 0),
+        ] {
+            crate::script::live::lending(&mut crate::script::live::TestView::default(), || {
+                let mut s = carrying(id);
+                s.set_spell_targeting(true);
+                s.set_item_pick_armed(true);
+                s.run(&format!("SpellTargetItem({arg})")).unwrap();
+                assert_eq!(picks(&mut s), picked, "SpellTargetItem({arg}) holding {id}");
+                s.set_item_pick_armed(false);
+                s.set_spell_targeting(false);
+            });
+        }
+        for (id, arg, equipped) in [
+            (25, "24.6", 1),
+            (25, "25.5", 0),
+            (26, "25.5", 1),
+            (24, "24.6", 0),
+        ] {
+            let mut s = carrying(id);
+            s.run(&format!("EquipItemByName({arg})")).unwrap();
+            assert_eq!(
+                equips(&mut s).len(),
+                equipped,
+                "EquipItemByName({arg}) holding {id}"
+            );
+        }
     }
 
     /// A name equips to the slot it names, as its number does (`0x51cf23`); 12340 keeps a name's

@@ -41,7 +41,7 @@ pub use ranges::{
     MOVING_BONUS_FLAGS, MOVING_RANGE_BONUS, ON_NEXT_SWING_RANGE,
 };
 pub use soft_float::modify as soft_modify;
-pub use tokens::{substitute, Caster, SpellMods, TokenContext, TokenNumber};
+pub use tokens::{effect_points_int, substitute, Caster, SpellMods, TokenContext, TokenNumber};
 
 use std::collections::HashMap;
 
@@ -97,6 +97,7 @@ const COL_STANCES: usize = 12;
 const COL_STANCES_HIGH: usize = 13;
 const COL_STANCES_NOT: usize = 14;
 const COL_CASTER_AURA_STATE: usize = 20;
+const COL_EXCLUDE_CASTER_AURA_STATE: usize = 22;
 const COL_CASTER_AURA_SPELL: usize = 24;
 const COL_TARGET_AURA_SPELL: usize = 25;
 const COL_EXCLUDE_CASTER_AURA_SPELL: usize = 26;
@@ -113,6 +114,8 @@ const COL_EQUIPPED_ITEM_SUBCLASS_MASK: usize = 69;
 const COL_EQUIPPED_ITEM_INVENTORY_TYPE_MASK: usize = 70;
 const COL_REQUIRES_SPELL_FOCUS: usize = 18;
 const COL_REQUIRED_AREAS_ID: usize = 224;
+const COL_MIN_FACTION_ID: usize = 219;
+const COL_MIN_REPUTATION: usize = 220;
 const COL_DISPEL: usize = 2;
 /// `SchoolMask`: 3.3.5a carries the school as a mask, Fireball 4, not 1.12.1's enum.
 const COL_SCHOOL_MASK: usize = 225;
@@ -224,6 +227,10 @@ const COL_EFFECT_BONUS_MULTIPLIER_1: usize = 229;
 /// `SpellDescriptionVariablesID` (`+0x2a0`, read by `0x57abc0`).
 const COL_DESCRIPTION_VARIABLES_ID: usize = 232;
 const COL_EFFECT_POINTS_PER_COMBO_POINT_1: usize = 119;
+/// `EffectSpellClassMask[3][3]` (columns 122-130): three words per effect, `0x1e8`, `0x1f4` and
+/// `0x200` in the record; `0x7fde80` picks one effect's words and `0x7fdec0` intersects them with
+/// the asked spell's `SpellFamilyFlags`.
+const COL_EFFECT_SPELL_CLASS_MASK_1: usize = 122;
 
 /// The per-effect `[3]` arrays, each constant slot 0; die sides and base points are signed.
 /// 12340 dropped `EffectBaseDice` and `EffectDicePerLevel`: the effect value is `BasePoints + 1`
@@ -308,6 +315,10 @@ const ATTR_EX_FINISHING_MOVE: u32 = 0x0050_0000;
 pub const SPELL_EFFECT_TRADE_SKILL: u32 = 47;
 /// `SPELL_EFFECT_CREATE_ITEM`: a recipe's product, its `EffectItemType`.
 pub const SPELL_EFFECT_CREATE_ITEM: u32 = 24;
+/// `SPELL_EFFECT_CREATE_RANDOM_ITEM`: a recipe's random product.
+pub const SPELL_EFFECT_CREATE_RANDOM_ITEM: u32 = 59;
+/// `SPELL_EFFECT_CREATE_ITEM_2`: a second create-item effect.
+pub const SPELL_EFFECT_CREATE_ITEM_2: u32 = 157;
 /// `SPELL_EFFECT_SKINNING`: learning a spell with it as `Effect[0]` latches it in the skinning
 /// slot its `EffectMiscValue[0]` names (`0x5420c7`), which the Skin cursor requires.
 pub const SPELL_EFFECT_SKINNING: u32 = 95;
@@ -349,6 +360,20 @@ pub struct CatalogTables {
     icons: HashMap<u32, String>,
     /// `Resistances.dbc`'s `FizzleSoundID` by school index, `None` where the file has no row.
     fizzle_sounds: [Option<u32>; 7],
+    /// The weapon proficiency spell per weapon subclass (`0x6e0340`): a passive spell with
+    /// `EquippedItemClass` 2 and a single-bit subclass mask, the first row in file order winning
+    /// as the reference's descending scan leaves it.
+    weapon_skills: [u32; 32],
+}
+
+/// The weapon subclass a `0x6e0340` proficiency row names: passive (`Attributes & 0x40`),
+/// `EquippedItemClass` 2 and a single-bit subclass mask.
+fn weapon_skill_subclass(d: &SpellDisplay) -> Option<u32> {
+    if d.attributes & ATTR_PASSIVE == 0 || d.equipped_item_class != 2 {
+        return None;
+    }
+    let mask = d.equipped_item_subclass_mask;
+    (mask != 0 && mask & (mask - 1) == 0).then(|| mask.trailing_zeros())
 }
 
 impl std::ops::Deref for SpellCatalog {
@@ -380,6 +405,17 @@ impl SpellCatalog {
                 })
             })
             .collect();
+        // The test map has no file order: the lowest id stands in for the first row.
+        let mut ids: Vec<u32> = spells.keys().copied().collect();
+        ids.sort_unstable();
+        let mut weapon_skills = [0u32; 32];
+        for id in ids {
+            if let Some(sub) = weapon_skill_subclass(&spells[&id]) {
+                if weapon_skills[sub as usize] == 0 {
+                    weapon_skills[sub as usize] = id;
+                }
+            }
+        }
         Self(std::sync::Arc::new(CatalogTables {
             spells,
             learned_spell,
@@ -389,7 +425,16 @@ impl SpellCatalog {
             description_variables: SpellDescriptionVariablesCatalog::default(),
             icons: HashMap::new(),
             fizzle_sounds: [None; 7],
+            weapon_skills,
         }))
+    }
+
+    /// The weapon subclass's proficiency spell (`0x6e0340`), 0 for none.
+    pub fn weapon_skill_spell(&self, subclass: u32) -> u32 {
+        self.weapon_skills
+            .get(subclass as usize)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// A `SpellIcon.dbc` row's texture path, `None` for a row the file lacks.
@@ -409,11 +454,12 @@ impl SpellCatalog {
     }
 
     /// The `SoundEntries` id a failed cast of `display` plays (`0x4cff30`): the first school in
-    /// its mask with a `Resistances.dbc` row gives its fizzle sound.
+    /// its mask with a `Resistances.dbc` row gives its fizzle sound, `None` for a row that has none.
     pub fn fizzle_sound(&self, display: &SpellDisplay) -> Option<u32> {
         (0..7)
             .filter(|i| display.school_mask & (1 << i) != 0)
             .find_map(|i| self.fizzle_sounds[i])
+            .filter(|&sound| sound != 0)
     }
 
     /// The catalog with `declared` as its spell-to-language pairs, for tests.
@@ -516,7 +562,8 @@ pub(crate) fn resistances_schema() -> Schema {
     s
 }
 
-/// `SpellCategory.dbc`: `ID` and the `Flags` whose `0x2` makes a wildcard cooldown category.
+/// `SpellCategory.dbc`: `ID` and the `Flags`: `0x1` scales the cooldown by the weapon's delay,
+/// `0x2` makes a wildcard cooldown category.
 pub(crate) fn spell_category_schema() -> Schema {
     let mut s = Schema::new("SpellCategory");
     s.add_field(SchemaField::new("ID", FieldType::UInt32));
@@ -587,17 +634,20 @@ pub fn load_spell_catalog(chain: &mut Chain) -> Result<SpellCatalog> {
     let dispel_types = load_spell_dispel_types(chain)?;
     let description_variables = load_spell_description_variables(chain)?;
     // Categories whose `SpellCategory.dbc` flags carry `0x2` match every cooldown query
-    // (the cooldown info read); only wand Shoot's 351 does.
-    let wildcard_categories: std::collections::HashSet<u32> = {
+    // (the cooldown info read); only wand Shoot's 351 does. Flag `0x1` is the weapon-delay scale.
+    let (wildcard_categories, weapon_categories) = {
         let bytes = chain
             .read_file("DBFilesClient\\SpellCategory.dbc")
             .context("reading SpellCategory.dbc")?;
         let rs = parse(&bytes, spell_category_schema(), "SpellCategory.dbc")?;
-        rs.records()
-            .iter()
-            .filter(|r| u32_at(r, 1).unwrap_or(0) & 0x2 != 0)
-            .filter_map(|r| u32_at(r, 0))
-            .collect()
+        let flagged = |flag| -> std::collections::HashSet<u32> {
+            rs.records()
+                .iter()
+                .filter(|r| u32_at(r, 1).unwrap_or(0) & flag != 0)
+                .filter_map(|r| u32_at(r, 0))
+                .collect()
+        };
+        (flagged(0x2), flagged(0x1))
     };
 
     let spell_bytes = chain.read_file(SPELL).context("reading Spell.dbc")?;
@@ -606,6 +656,7 @@ pub fn load_spell_catalog(chain: &mut Chain) -> Result<SpellCatalog> {
     let mut learned_spell: HashMap<u32, u32> = HashMap::new();
     let mut learn_effects: HashMap<u32, [LearnEffect; 3]> = HashMap::new();
     let mut declared_language: HashMap<u32, u32> = HashMap::new();
+    let mut weapon_skills = [0u32; 32];
     for r in spells_set.records() {
         let Some(id) = u32_at(r, 0) else { continue };
         // The learn-spell hop: the first LEARN_SPELL effect's trigger is the taught ability.
@@ -719,6 +770,8 @@ pub fn load_spell_catalog(chain: &mut Chain) -> Result<SpellCatalog> {
                 // Resolved at load, read off the armed record.
                 category_wildcard: u32_at(r, COL_CATEGORY)
                     .is_some_and(|c| wildcard_categories.contains(&c)),
+                category_weapon_speed: u32_at(r, COL_CATEGORY)
+                    .is_some_and(|c| weapon_categories.contains(&c)),
                 recovery_ms: u32_at(r, COL_RECOVERY_TIME).unwrap_or(0),
                 interrupt_flags: u32_at(r, COL_INTERRUPT_FLAGS).unwrap_or(0),
                 aura_interrupt_flags: u32_at(r, COL_AURA_INTERRUPT_FLAGS).unwrap_or(0),
@@ -749,6 +802,7 @@ pub fn load_spell_catalog(chain: &mut Chain) -> Result<SpellCatalog> {
                 stances_high: u32_at(r, COL_STANCES_HIGH).unwrap_or(0),
                 stances_not: u32_at(r, COL_STANCES_NOT).unwrap_or(0),
                 caster_aura_state: u32_at(r, COL_CASTER_AURA_STATE).unwrap_or(0),
+                exclude_caster_aura_state: u32_at(r, COL_EXCLUDE_CASTER_AURA_STATE).unwrap_or(0),
                 caster_aura_spell: u32_at(r, COL_CASTER_AURA_SPELL).unwrap_or(0),
                 target_aura_spell: u32_at(r, COL_TARGET_AURA_SPELL).unwrap_or(0),
                 exclude_caster_aura_spell: u32_at(r, COL_EXCLUDE_CASTER_AURA_SPELL).unwrap_or(0),
@@ -770,6 +824,8 @@ pub fn load_spell_catalog(chain: &mut Chain) -> Result<SpellCatalog> {
                     .unwrap_or(0),
                 requires_spell_focus: u32_at(r, COL_REQUIRES_SPELL_FOCUS).unwrap_or(0),
                 required_areas_id: u32_at(r, COL_REQUIRED_AREAS_ID).unwrap_or(0) as i32,
+                min_faction_id: u32_at(r, COL_MIN_FACTION_ID).unwrap_or(0),
+                min_reputation: u32_at(r, COL_MIN_REPUTATION).unwrap_or(0),
                 // The first MOD_SHAPESHIFT effect's `EffectMiscValue` is the form.
                 shapeshift_form: (0..3).find_map(|i| {
                     (effect_apply_aura[i] == SPELL_AURA_MOD_SHAPESHIFT)
@@ -826,6 +882,11 @@ pub fn load_spell_catalog(chain: &mut Chain) -> Result<SpellCatalog> {
                 effect_points_per_combo_point: std::array::from_fn(|i| {
                     f32_at(r, COL_EFFECT_POINTS_PER_COMBO_POINT_1 + i).unwrap_or(0.0)
                 }),
+                effect_spell_class_mask: std::array::from_fn(|effect| {
+                    std::array::from_fn(|word| {
+                        u32_at(r, COL_EFFECT_SPELL_CLASS_MASK_1 + effect * 3 + word).unwrap_or(0)
+                    })
+                }),
                 effect_trigger_spell,
                 effect_item_type: std::array::from_fn(|i| {
                     u32_at(r, COL_EFFECT_ITEM_TYPE_1 + i).unwrap_or(0)
@@ -838,6 +899,11 @@ pub fn load_spell_catalog(chain: &mut Chain) -> Result<SpellCatalog> {
                 }),
             },
         );
+        if let Some(sub) = weapon_skill_subclass(&spells[&id]) {
+            if weapon_skills[sub as usize] == 0 {
+                weapon_skills[sub as usize] = id;
+            }
+        }
     }
     // A missing `SpellMissile.dbc` leaves every aim unflown, as no row resolves.
     if let Ok(bytes) = chain.read_file(crate::spell_visual::missiles::SPELL_MISSILE) {
@@ -865,6 +931,7 @@ pub fn load_spell_catalog(chain: &mut Chain) -> Result<SpellCatalog> {
         description_variables,
         icons,
         fizzle_sounds,
+        weapon_skills,
     })))
 }
 

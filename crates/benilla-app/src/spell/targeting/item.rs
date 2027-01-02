@@ -4,9 +4,7 @@
 
 use bevy::prelude::*;
 
-use crate::ui_action::CastRefusals;
-
-use crate::net::SelfPlayer;
+use benilla_session::net::SelfPlayer;
 
 use super::TargetingWants;
 
@@ -51,8 +49,8 @@ pub(crate) struct NewEnchant {
     pub(crate) binds: bool,
 }
 
-/// The reference's verdict. Every exit but `Bind` returns before the target bind, so the word and
-/// the cursor survive a refusal and both popups.
+/// The reference's verdict. Every exit but `Bind` returns before the target bind: a refusal ends
+/// the cast and clears the cursor (`0x808200` -> `0x7fee74`), while both popups leave it up.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ItemBind {
     /// The target bind: bind the item and send.
@@ -142,7 +140,7 @@ pub(crate) fn item_bind_verdict(
 /// casts (`0x80c5f0`). An empty slot (the reference's null-item guard), a refusal or a confirm keeps
 /// the mode.
 pub(crate) fn commit_item_pick(world: &mut World, pick: benilla_ui::script::ItemPick) {
-    use crate::script_calls::press_step;
+    use crate::ui_host::script_calls::press_step;
     use benilla_ui::script::{EnchantConfirm, ItemPick};
     let leg = match pick {
         ItemPick::TradeSlot { accepted } => PickLeg::TradeSlot(accepted),
@@ -183,14 +181,14 @@ enum PickLeg {
 /// The picked slot's item guid; an empty slot keeps the mode.
 fn pick_guid(
     In((bag, slot)): In<(i64, u32)>,
-    self_q: Query<&crate::net::ObjectStore, With<SelfPlayer>>,
+    self_q: Query<&benilla_session::net::ObjectStore, With<SelfPlayer>>,
     objects: crate::net::Objects,
 ) -> Option<u64> {
     let slot0 = u8::try_from(slot.saturating_sub(1)).unwrap_or(0);
     let guid = self_q
         .iter()
         .next()
-        .and_then(|store| crate::ui_items::slot_guid(&store.0, bag, slot0, &objects));
+        .and_then(|store| crate::windows::items::slot_guid(&store.0, bag, slot0, &objects));
     if guid.is_none() {
         debug!("ui_action: item pick on an empty slot (bag {bag} slot {slot}) — mode kept");
     }
@@ -200,14 +198,14 @@ fn pick_guid(
 #[allow(clippy::too_many_arguments)]
 fn item_leg(
     In(leg): In<PickLeg>,
-    mut ui: ResMut<crate::ui_script::live::UiEvents>,
-    refunds: Option<NonSend<crate::ui_socket::RefundRecords>>,
-    self_q: Query<&crate::net::ObjectStore, With<SelfPlayer>>,
+    mut ui: ResMut<crate::ui_host::script::live::UiEvents>,
+    refunds: Option<NonSend<crate::windows::socket::RefundRecords>>,
+    self_q: Query<&benilla_session::net::ObjectStore, With<SelfPlayer>>,
     enchants: Option<Res<crate::items::Enchants>>,
     mut parked: ResMut<EnchantConfirmItem>,
     windows: (
-        Res<crate::net::PlayedClock>,
-        Option<Res<crate::ui_trade::TradeSession>>,
+        Res<benilla_session::net::PlayedClock>,
+        Option<Res<crate::windows::trade::TradeSession>>,
     ),
     mut ladder: crate::spell::CastLadder,
 ) {
@@ -315,7 +313,7 @@ fn item_leg(
                         .as_deref()
                         .is_some_and(|r| r.open(item_guid, played_now)),
                     bound_tradeable: fields.is_some_and(|f| {
-                        crate::ui_socket::bound_tradeable(
+                        crate::windows::socket::bound_tradeable(
                             f,
                             self_q.iter().next().and_then(|s| s.0.object_guid()),
                             cat,
@@ -333,11 +331,13 @@ fn item_leg(
                     });
                 match item_bind_verdict(def, &item, new, confirmed) {
                     ItemBind::Refuse(reason) => {
-                        debug!(
-                            "ui_action: cast {spell_id} refused at the item bind ({reason:#x}) — \
-                             the cursor stays up"
+                        debug!("ui_action: cast {spell_id} refused at the item bind ({reason:#x})");
+                        ladder.refuse_targeted(
+                            spell_id,
+                            commit,
+                            None,
+                            crate::windows::action::CastFail::local(spell_id, reason),
                         );
-                        ladder.press.push_local(spell_id, reason);
                     }
                     ItemBind::ConfirmBind => {
                         debug!(

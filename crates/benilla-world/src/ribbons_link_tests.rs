@@ -8,7 +8,7 @@ use bevy::ecs::system::RunSystemOnce;
 use bevy::time::TimeUpdateStrategy;
 
 /// The real ribbon sim over a camera at the origin facing WoW +X, 100 ms a frame.
-fn sim_app() -> App {
+pub(super) fn sim_app() -> App {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins);
     app.insert_resource(Assets::<Image>::default());
@@ -47,7 +47,7 @@ fn sim_app() -> App {
 }
 
 /// A trail that commits ten edges a second, each living half a second.
-fn ribbon_def(texture: Handle<Image>) -> ModelRibbon {
+pub(super) fn ribbon_def(texture: Handle<Image>) -> ModelRibbon {
     let track = |v: f32| benilla_formats::RibbonTrack::constant(v);
     ModelRibbon {
         def: benilla_formats::RibbonEmitterDef {
@@ -57,6 +57,7 @@ fn ribbon_def(texture: Handle<Image>) -> ModelRibbon {
             texture: None,
             blend: ParticleBlend::Add,
             blend_mode: None,
+            fogged: true,
             color: benilla_formats::RibbonTrack::constant([1.0, 1.0, 1.0]),
             alpha: track(1.0),
             height_above: track(1.0),
@@ -79,7 +80,7 @@ fn ribbon_def(texture: Handle<Image>) -> ModelRibbon {
 /// A placed doodad at a WoW point: its host (the root the culls judge) and the model entity the
 /// trail rides, which carries a linked membership of its own so only the host can stop it.
 /// Returns `(host, model, trail)`.
-fn spawn_placed_trail(app: &mut App, at: [f32; 3]) -> (Entity, Entity, Entity) {
+pub(super) fn spawn_placed_trail(app: &mut App, at: [f32; 3]) -> (Entity, Entity, Entity) {
     let center = benilla_assets::coords::wow_to_bevy(at);
     let host = app
         .world_mut()
@@ -87,17 +88,12 @@ fn spawn_placed_trail(app: &mut App, at: [f32; 3]) -> (Entity, Entity, Entity) {
             DoodadAnimHost {
                 meshes: Vec::new(),
                 fade: crate::particles::EmitterFade::sphere(1.0, center),
-                clip: None,
-                armed_at: 0.0,
-                window_hi: f32::NEG_INFINITY,
-                anim_id: None,
                 linked: true,
                 // The culls keep what stands ahead of the camera.
                 kept: at[0] > 0.0,
                 active: false,
                 drawn: false,
                 parked_at: 0.0,
-                fade_out: None,
             },
             GlobalTransform::from_translation(center),
         ))
@@ -210,6 +206,28 @@ fn a_linked_trail_outside_the_draw_set_commits_edges_but_draws_no_strip() {
         1,
         "only the trail in the draw set writes its strip"
     );
+}
+
+/// A trail fogs by its material: off under render flag 0x2 (`0x81fb61`, `0x980d11`), else toward
+/// its blend's colour (`0x81fb7b`).
+#[test]
+fn a_trails_material_flag_turns_its_fog_off() {
+    use crate::particles::buffer::EffectFog;
+    let mut app = sim_app();
+    let (_, _, trail) = spawn_placed_trail(&mut app, [10.0, 0.0, 0.0]);
+    for (fogged, want) in [(true, EffectFog::Black), (false, EffectFog::Off)] {
+        app.world_mut()
+            .get_mut::<RibbonTrail>(trail)
+            .unwrap()
+            .def
+            .fogged = fogged;
+        app.world_mut().resource_mut::<EffectQuads>().draws.clear();
+        for _ in 0..3 {
+            app.update();
+        }
+        let quads = app.world().resource::<EffectQuads>();
+        assert_eq!(quads.draws.last().expect("the trail draws").fog, want);
+    }
 }
 
 /// A hidden attached child model is not walked (`0x828f50`/`0x828f57`): its trail freezes while
@@ -411,4 +429,104 @@ fn a_left_out_doodads_trail_in_view_is_not_drawn() {
     keep(&mut app, true);
     app.update();
     assert_eq!(drawn(&app), 1, "kept, it draws that frame");
+}
+
+/// A frame scene's trail on a booth's layer, riding a kit model hung at a joint (no visibility of
+/// its own) under a unit: out of its frame's walk (the unit hidden, as a select record another one
+/// replaced, `0x827560` at `0x4e3d1c`) it neither steps nor draws, though its booth camera draws;
+/// back, its first step takes the whole time away (`0x828ccc`-`0x828cfe`), held to the edge
+/// lifetime (`0x9800d3`-`0x980101`): every held edge has lived out its life, and half a second of
+/// edges commits at once.
+#[test]
+fn a_frame_models_trail_out_of_its_walk_holds_and_steps_its_time_away_on_return() {
+    use bevy::camera::visibility::RenderLayers;
+    let mut app = sim_app();
+    let layer = RenderLayers::layer(5);
+    app.world_mut().spawn((
+        Camera3d::default(),
+        bevy::camera::Camera::default(),
+        GlobalTransform::IDENTITY,
+        layer.clone(),
+    ));
+    let at =
+        GlobalTransform::from_translation(benilla_assets::coords::wow_to_bevy([10.0, 0.0, 0.0]));
+    let unit = app.world_mut().spawn((at, Visibility::Inherited)).id();
+    let joint = app.world_mut().spawn((at, ChildOf(unit))).id();
+    let kit = app
+        .world_mut()
+        .spawn((at, Visibility::Inherited, ChildOf(joint)))
+        .id();
+    let texture = app
+        .world_mut()
+        .resource_mut::<Assets<Image>>()
+        .add(Image::default());
+    let ribbon = ribbon_def(texture);
+    let trail = app
+        .world_mut()
+        .run_system_once(move |mut commands: Commands| {
+            spawn_ribbon_linked(
+                &mut commands,
+                &ribbon,
+                kit,
+                false,
+                1.0,
+                RibbonSeq::Fixed(0),
+                Some(kit),
+                false,
+                None,
+                None,
+            )
+        })
+        .unwrap()
+        .expect("the trail spawns");
+    app.world_mut().entity_mut(trail).insert((
+        GlobalTransform::IDENTITY,
+        layer,
+        crate::scene_list::FrameSceneMember,
+    ));
+    for _ in 0..3 {
+        app.update();
+    }
+    let held = edges(&app, trail);
+    assert!(held >= 2, "in the walk it commits edges ({held})");
+    assert_eq!(drawn(&app), 1, "and draws");
+    assert!(
+        app.world()
+            .get::<RibbonTrail>(trail)
+            .unwrap()
+            .walked_in_frame(),
+        "the click's frame may withdraw it"
+    );
+    app.world_mut().entity_mut(unit).insert(Visibility::Hidden);
+    for _ in 0..20 {
+        app.update();
+        assert_eq!(
+            edges(&app, trail),
+            held,
+            "out of the walk, no edge commits or expires"
+        );
+        assert_eq!(drawn(&app), 0, "and no strip draws");
+        assert!(
+            !app.world()
+                .get::<RibbonTrail>(trail)
+                .unwrap()
+                .walked_in_frame(),
+            "nothing to withdraw"
+        );
+    }
+    app.world_mut()
+        .entity_mut(unit)
+        .insert(Visibility::Inherited);
+    app.update();
+    assert_eq!(
+        edges(&app, trail),
+        5,
+        "back, the held edges are gone and half a second's commit at ten a second"
+    );
+    assert_eq!(drawn(&app), 1);
+    assert!(app
+        .world()
+        .get::<RibbonTrail>(trail)
+        .unwrap()
+        .walked_in_frame());
 }

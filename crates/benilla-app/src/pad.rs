@@ -84,7 +84,7 @@
 //! (the camera's, while the pointer is down) aims it, and south and east click at it — the same
 //! synthetic mouse the touch layer's taps use ([`crate::touch::vmouse`]), so a world pick, an
 //! interface button and an addon's own frame all answer it alike. It is drawn with the game's own
-//! cursor art ([`crate::cursor`]); the left stick keeps walking while it is up.
+//! cursor art ([`crate::ui_host::cursor`]); the left stick keeps walking while it is up.
 //!
 //! A line the parser does not know is skipped, so an older file degrades per line. The first run
 //! writes the whole mapping out ([`PadProfile::to_text`]) rather than leave the player a file name
@@ -153,9 +153,9 @@ impl Plugin for PadPlugin {
             // ([`crate::synth::apply`]).
             (reload_profile, poll_pad)
                 .chain()
-                .in_set(crate::ui_script::UiPress)
+                .in_set(crate::ui_host::script::UiPress)
                 .after(crate::touch::classify_touches)
-                .after(crate::ui_tradeskill::drain_trade_skill)
+                .after(crate::windows::tradeskill::drain_trade_skill)
                 // Behind the settings panel's field, which reads the key messages itself while the
                 // panel is up: the pad's synthesized keys are the game's, and must not arrive ahead
                 // of the panel's own read.
@@ -1848,7 +1848,7 @@ pub(crate) fn publish_pad(world: &mut World) {
     else {
         return;
     };
-    crate::ui_script::safe_world::lend(world, |script| {
+    crate::ui_host::script::safe_world::lend(world, |script| {
         for (event, args) in edges {
             script.fire_event(event, args);
         }
@@ -1891,7 +1891,7 @@ end";
 /// Runs [`SMART_ACTION`] in the VM. A failure is the script's report and nothing else: the button
 /// then does nothing this press, which is what every other refused action does.
 fn run_smart(world: &mut World) {
-    let error = crate::ui_script::safe_world::lend(world, |script| script.run(SMART_ACTION).err())
+    let error = crate::ui_host::script::safe_world::lend(world, |script| script.run(SMART_ACTION).err())
         .flatten();
     if let Some(error) = error {
         warn!("pad: smart action: {error}");
@@ -2003,7 +2003,7 @@ const POINTER_PX_PER_SEC: f32 = 1400.0;
 /// The pad's own pointer: the hand a profile's `mouse` rows click with, and the one a `pointer`
 /// row raises. It is the same synthetic mouse a touch tap is ([`crate::touch::vmouse`]), so the
 /// world's pick, an interface button and an add-on's frame all answer it alike; a device that
-/// shows no cursor of its own draws it with the game's art ([`crate::cursor`]).
+/// shows no cursor of its own draws it with the game's art ([`crate::ui_host::cursor`]).
 #[derive(Resource, Debug, Default)]
 pub(crate) struct PadPointer {
     /// Where it is, window logical px, y-down. `None` until it is first raised.

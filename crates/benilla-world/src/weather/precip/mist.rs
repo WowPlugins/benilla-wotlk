@@ -3,9 +3,9 @@
 //! invisible within 6 yd, but the scene fog's storm lerp at `min(1, density·4)`
 //! (`update_time_lighting`).
 
-use avian3d::prelude::{SpatialQuery, SpatialQueryFilter};
 use bevy::prelude::*;
 
+use crate::collision::WorldTrace;
 use crate::weather::{WeatherKind, WeatherState};
 
 use super::pool::{HeightCache, CELL};
@@ -88,6 +88,27 @@ impl Mist {
     pub(super) fn cut(&mut self) {
         self.budget = 0.0;
     }
+
+    #[cfg(test)]
+    pub(super) fn falling_for_test() -> Self {
+        Self {
+            nodes: vec![MistNode {
+                pos: Vec3::ZERO,
+                dir: Vec3::X,
+                tail: 0.0,
+                age: 0.0,
+                life: 2.7,
+                path: vec![0.0],
+                planar_speed: 1.0,
+            }],
+            budget: 0.5,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn len_for_test(&self) -> usize {
+        self.nodes.len()
+    }
 }
 
 /// The first invalid group's index, which is how many groups before it were valid.
@@ -116,8 +137,7 @@ pub(super) fn run_mist(
     weather: &WeatherState,
     wind: &WeatherWind,
     heights: &mut HeightCache,
-    spatial: &SpatialQuery,
-    filter: &SpatialQueryFilter,
+    world: WorldTrace,
     rng: &mut u32,
     dt: f32,
     cam_pos: Vec3,
@@ -157,7 +177,7 @@ pub(super) fn run_mist(
             );
         let mut pos = cam_pos - dir * MIST_PLACE_SCALE + place;
         // Over a building the ground is the roof (the grid is a max from above): rooms never fill.
-        let ground = heights.ground_y(pos.x, pos.z, cast_plane, spatial, filter);
+        let ground = heights.ground_y(pos.x, pos.z, cast_plane, world);
         pos.y = MIST_FLOOR + pos.y.max(ground);
         // The lookahead: bake the path's ground, then cut life at the first slope jump (a wall).
         let planar = Vec3::new(dir.x, 0.0, dir.z);
@@ -173,7 +193,7 @@ pub(super) fn run_mist(
         path.push(ground);
         for m in 1..n {
             let at = pos + step * m as f32;
-            path.push(heights.ground_y(at.x, at.z, cast_plane, spatial, filter));
+            path.push(heights.ground_y(at.x, at.z, cast_plane, world));
         }
         let mut life = MIST_LIFE_BASE + (rand01(rng) - 0.5) * MIST_LIFE_SCALE;
         if let Some(valid) = first_invalid_group(&path) {

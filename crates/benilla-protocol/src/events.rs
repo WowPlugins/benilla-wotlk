@@ -166,9 +166,9 @@ pub enum SessionEvent {
     /// `CHAR_LIST_FAILED`); the session ends after it. Emitted by the IO thread, never
     /// wire-decoded.
     RosterFailed { epoch: u64 },
-    /// The link's `SMSG_ADDON_INFO`, read at the character park: the addons it hides from the Lua
-    /// index space. Emitted by the IO thread once per link, never wire-decoded.
-    AddonReply { hidden: Vec<String> },
+    /// The link's `SMSG_ADDON_INFO`, read at the character park. Emitted by the IO thread once per
+    /// link, never wire-decoded.
+    AddonReply(crate::messages::AddonReply),
     /// Queued for a full realm (`AUTH_WAIT_QUEUE`), per queue packet: a wait, not an outcome.
     LoginQueued {
         position: Option<u32>,
@@ -206,9 +206,9 @@ pub enum SessionEvent {
         expansion: u8,
         /// `SMSG_TUTORIAL_FLAGS` if it came during the handshake; `None` if it comes in-world.
         tutorial_flags: Option<Vec<u8>>,
-        /// The addons `SMSG_ADDON_INFO` hid. `None` is no reply at all, where the reference's
-        /// `GetNumAddOns()` answers 0; an empty list is a reply that hid nothing.
-        addon_info: Option<Vec<String>>,
+        /// What `SMSG_ADDON_INFO` said of the addons. `None` is no reply at all, where the
+        /// reference's `GetNumAddOns()` answers 0.
+        addon_info: Option<crate::messages::AddonReply>,
     },
     /// Our pick was refused (`SMSG_CHARACTER_LOGIN_FAILED`) after [`Self::Connected`] was sent;
     /// `result` is a 1-based index into the reference's six `CHAR_LOGIN_*` strings.
@@ -582,6 +582,8 @@ pub enum SessionEvent {
     PetName {
         pet_number: u32,
         name: String,
+        /// The pet's `UNIT_FIELD_PET_NAME_TIMESTAMP` when it was named.
+        name_timestamp: u32,
         /// The name's five declined forms, when the answer carries them.
         declensions: Option<[String; 5]>,
     },
@@ -603,7 +605,9 @@ pub enum SessionEvent {
         type_flags: u32,
         /// `CreatureDisplayInfo.dbc` id, to draw a creature with no world object (a stabled pet).
         display_id: u32,
-        /// The tooltip's green CIVILIAN line.
+        /// The second to fourth display ids, 0 where unset and on a miss.
+        other_display_ids: [u32; 3],
+        /// The dishonorable-kill mark; the 3.3.5a record carries none.
         civilian: bool,
         /// The tooltip's white LEADER line.
         racial_leader: bool,
@@ -628,6 +632,8 @@ pub enum SessionEvent {
         /// Close-lock cast bar text (`+0x10`, `0x70ba90`).
         close_text: String,
         data: [i32; 24],
+        /// The template's size, its model's scale.
+        size: f32,
         /// The quest items the object can drop, up to the first 0.
         quest_items: [u32; 6],
     },
@@ -1339,6 +1345,9 @@ pub enum SessionEvent {
         guid: u64,
         kind: crate::messages::SpeedKind,
         speed: f32,
+        /// `SMSG_MOVE_SPLINE_SET_*` (`0x740a60`, unconditional) rather than
+        /// `MSG_MOVE_SET_*` (`0x7406a0`, skipped for the active mover).
+        from_spline: bool,
     },
     /// `SMSG_MOUNTRESULT` (or `_DISMOUNTRESULT` if not `mount`): OK is 10 mounting, 3 dismounting.
     MountResult { mount: bool, code: u32 },

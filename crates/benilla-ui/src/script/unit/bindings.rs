@@ -8,7 +8,7 @@ use mlua::{Lua, MultiValue, Value};
 use super::super::binding_abi::{bool_or_default, flag};
 use super::super::calls::ScriptCall;
 use super::{
-    classification_word, grey_band, level_reads_unknown, pair_reaction, parse_unit_token,
+    classification_word, grey_band, level_reads_unknown, pair_can, pair_reaction, parse_unit_token,
     pick_unit_token, unit_is_grey, unit_predicate, unknownobject, with_unit, PlayerRecord,
     SelectionRequest, UnitBase, UnitTokenParse,
 };
@@ -19,6 +19,15 @@ const UNIT_FLAG_IN_COMBAT: u32 = 1 << 19;
 /// The type `UnitPower` and `UnitPowerMax` read with no type argument, the unit's own display
 /// power (`0x60ed72`, `0x60effd`).
 const OWN_POWER_TYPE: i64 = 7;
+
+/// The integer of `predictedHealth` or `predictedPower`, read at every call (`0x71c2c5`,
+/// `0x71c2e8`); both are registered "1".
+fn predicting(model: &crate::script::model::Model, name: &str) -> bool {
+    model
+        .cvars
+        .get(name)
+        .is_none_or(|slot| super::super::instance::atoi(&slot.value) != 0)
+}
 
 /// `UnitPower`/`UnitPowerMax`: the token must pass `lua_isstring`, else the usage line raises. A
 /// numeric type goes through `lua_tointeger` (`0x84e070`, `fistp` at the default round-to-nearest)
@@ -52,9 +61,18 @@ fn unit_power(
     };
     let own = i64::from(u.power_type);
     let ty = if ty == OWN_POWER_TYPE { own } else { ty };
+    let field = u
+        .field_powers
+        .filter(|_| !predicting(&model, "predictedpower"));
     let shown = if ty == own {
         if max {
             u.max_power
+        } else if let Some(powers) = field {
+            usize::try_from(ty)
+                .ok()
+                .and_then(|i| powers.get(i))
+                .copied()
+                .unwrap_or(0)
         } else {
             u.power
         }
@@ -64,7 +82,7 @@ fn unit_power(
         let table = if max {
             &u.shown_max_powers
         } else {
-            &u.shown_powers
+            field.as_ref().unwrap_or(&u.shown_powers)
         };
         usize::try_from(ty)
             .ok()
@@ -404,7 +422,15 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
                 token,
                 r#"Usage: UnitHealth("unit")"#,
             )?);
-            with_unit(lua, &token, 0i64, |u| i64::from(u.health))
+            let predicted = predicting(
+                &lua.app_data_ref::<crate::script::ModelCell>()
+                    .expect("model app_data"),
+                "predictedhealth",
+            );
+            with_unit(lua, &token, 0i64, |u| {
+                let field = u.field_health.filter(|_| !predicted);
+                i64::from(field.unwrap_or(u.health))
+            })
         })?,
     )?;
 
@@ -461,9 +487,8 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // UnitCanAttack delegates to the attack check. The snapshot holds only whether the player can
-    // attack the unit, fed for `target`, `targettarget` and `npc`, and that answers both argument
-    // orders; the reverse direction stock FrameXML also asks (`TargetFrame.lua:147`) is not built.
+    // UnitCanAttack("unit", "otherUnit") (`0x60d730` -> `0x729740`): may the first attack the
+    // second.
     g.set(
         "UnitCanAttack",
         lua.create_function(|lua, (a, b): (Value, Value)| {
@@ -478,8 +503,7 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
                 b,
                 r#"Usage: UnitCanAttack("unit", "otherUnit")"#,
             )?);
-            let token = pick_unit_token(&a, &b);
-            unit_predicate(lua, &token, |u| u.can_attack)
+            pair_can(lua, &a, &b, false)
         })?,
     )?;
 
@@ -576,8 +600,7 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // UnitIsCivilian(unit): killing the unit would be dishonorable, the predicate. It shares
-    // `is_civilian_kill` with the tooltip's civilian line and `UnitPVPName`, so all agree.
+    // UnitIsCivilian(unit): killing the unit would be dishonorable, the predicate.
     g.set(
         "UnitIsCivilian",
         lua.create_function(|lua, unit: Value| {
@@ -834,17 +857,15 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // UnitCanAssist("unit", "otherUnit") (`0x60d690` -> `0x7293d0`): the player toward the other
-    // token, as `UnitCanAttack`
-    // pairs them; the stock secure click asks it of the clicked unit (`SecureTemplates.lua:491`).
+    // UnitCanAssist("unit", "otherUnit") (`0x60d690` -> `0x7293d0`): the first toward the second;
+    // the stock secure click asks it of the clicked unit (`SecureTemplates.lua:491`).
     g.set(
         "UnitCanAssist",
         lua.create_function(|lua, (a, b): (Value, Value)| {
             let usage = r#"Usage: UnitCanAssist("unit", "otherUnit")"#;
             let a = Some(crate::script::binding_abi::string_arg(lua, a, usage)?);
             let b = Some(crate::script::binding_abi::string_arg(lua, b, usage)?);
-            let token = pick_unit_token(&a, &b);
-            unit_predicate(lua, &token, |u| u.can_assist)
+            pair_can(lua, &a, &b, true)
         })?,
     )?;
 
@@ -1244,10 +1265,11 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
                 token,
                 r#"Usage: UnitPowerType("unit"[, index])"#,
             )?);
-            // 0-based; a non-number is slot 1.
-            let slot = lua
-                .coerce_number(index)?
-                .map_or(0, |n| (n as i64 as u32).wrapping_sub(1));
+            // 0-based; a non-number is slot 1. `is-number`, then `lua_tointeger` (`0x60f149`:
+            // half to even, 0x80000000 past the i32 range) and 1 off, tested unsigned.
+            let slot = crate::script::binding_abi::number_of(lua, index)?.map_or(0, |n| {
+                crate::script::binding_abi::tointeger(n).wrapping_sub(1) as u32
+            });
             let unit = with_unit(lua, &token, None, |u| Some((u.guid, u.power_type)))?;
             // The unit's vehicle record and its display rows, read at the call (`0x60f1b8`).
             let display = unit.and_then(|(guid, power_type)| {
@@ -1385,22 +1407,20 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // GetThreatStatusColor(status) (`0x511fe0`): `trunc(tonumber(status) + 1)` indexes the colour
-    // table `0xad2d70`, entry 1 for anything outside `0..5` (`0x61a4f6`); each channel byte times
-    // the single-precision `0.00392156` at `0x9ead78`, not quite `1/255`. A NaN status stores the
-    // integer-indefinite pattern, past the table: entry 1.
+    // GetThreatStatusColor(status) (`0x511fe0`): `tonumber(status) + 1.0` as a double, then the
+    // inline cast under the chop control word (`0x51200b`: truncation, the qword's low dword),
+    // indexes the colour table `0xad2d70`, entry 1 for anything outside `0..5` unsigned
+    // (`0x61a4f6`); each channel byte times the single-precision `0.00392156` at `0x9ead78`, not
+    // quite `1/255`. NaN, an infinity and anything past ±2^63 store the integer-indefinite
+    // pattern, whose low dword is 0: entry 0; 2^32 + 1 is entry 2.
     g.set(
         "GetThreatStatusColor",
         lua.create_function(|lua, status: Option<Value>| {
             const COLORS: [u32; 5] = crate::script::threat::THREAT_STATUS_COLORS;
             const SCALE: f32 = 0.003_921_56;
             let status = crate::script::binding_abi::coerced_number(lua, status) + 1.0;
-            let index = if status.is_finite() {
-                usize::try_from(status as i64).unwrap_or(1)
-            } else {
-                1
-            };
-            let rgb = COLORS.get(index).copied().unwrap_or(COLORS[1]);
+            let index = crate::script::binding_abi::chop(status) as u32;
+            let rgb = COLORS.get(index as usize).copied().unwrap_or(COLORS[1]);
             let channel = |shift: u32| f64::from((rgb >> shift) & 0xff) * f64::from(SCALE);
             Ok((channel(16), channel(8), channel(0)))
         })?,

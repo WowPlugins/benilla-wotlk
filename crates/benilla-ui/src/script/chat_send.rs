@@ -152,8 +152,9 @@ impl super::UiScript {
     }
 }
 
-/// The first row, in file order, whose name equals `name` ignoring case (a case-insensitive compare
-/// of unbounded length), checked against every row, not only the known languages.
+/// The first row, in file order, whose name equals `name` ignoring case (`0x4fe2d0`: a
+/// case-insensitive compare of unbounded length), checked against every row, not only the known
+/// languages.
 fn language_id(table: &[(u32, String)], name: &str) -> Option<u32> {
     table
         .iter()
@@ -183,7 +184,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     lua.globals().set(
         "GetLanguageByIndex",
         lua.create_function(|lua, index: Value| {
-            let index = crate::script::binding_abi::number_arg(
+            let index = crate::script::binding_abi::chop_arg(
                 lua,
                 index,
                 "Usage: GetLanguageByIndex(index)",

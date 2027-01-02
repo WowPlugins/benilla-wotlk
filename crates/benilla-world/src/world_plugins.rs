@@ -1,7 +1,6 @@
 //! [`WorldPlugins`]: the world engine as one plugin group, instruments left to the program. The
 //! order is the client's own, so the client and `benilla-worldview` stay diffable.
 
-use avian3d::prelude::*;
 use bevy::app::PluginGroupBuilder;
 use bevy::prelude::*;
 
@@ -18,33 +17,6 @@ impl PluginGroup for WorldPlugins {
             .add(crate::shaders::plugin)
             .add(MaterialPlugin::<TerrainMaterial>::default())
             .add(MaterialPlugin::<WowModelMaterial>::default())
-            // Physics (avian3d): colliders, their BVH and the shape-casts of controller and picker.
-            .add_group(PhysicsPlugins::default())
-            // No contact pipeline: nothing reads a contact (the player is a shape-cast controller,
-            // units carry no colliders), and trimesh pairs against terrain tiles cost whole ticks.
-            // The collider BVH the shape-casts ride is `ColliderTreePlugin`'s, kept.
-            .disable::<BvhBroadPhasePlugin>()
-            // No dynamics either: the world has no dynamic bodies, joints or force consumers, only
-            // static colliders and kinematic transports that write `Position` directly, and no
-            // `TransformInterpolation` user. Re-enable when a dynamic body enters the world.
-            .disable::<ForcePlugin>()
-            .disable::<MassPropertyPlugin>()
-            .disable::<NarrowPhasePlugin<Collider>>()
-            .disable::<JointPlugin>()
-            .disable::<PhysicsInterpolationPlugin>()
-            // `SolverSchedulePlugin` stays: it owns the step sets every kept system orders on.
-            .disable::<SolverBodyPlugin>()
-            .disable::<IntegratorPlugin>()
-            .disable::<SolverPlugin>()
-            .disable::<XpbdSolverPlugin>()
-            .disable::<CcdPlugin>()
-            .disable::<IslandPlugin>()
-            .disable::<IslandSleepingPlugin>()
-            .disable::<avian3d::dynamics::solver::joint_graph::JointGraphPlugin<FixedJoint>>()
-            .disable::<avian3d::dynamics::solver::joint_graph::JointGraphPlugin<RevoluteJoint>>()
-            .disable::<avian3d::dynamics::solver::joint_graph::JointGraphPlugin<PrismaticJoint>>()
-            .disable::<avian3d::dynamics::solver::joint_graph::JointGraphPlugin<DistanceJoint>>()
-            .disable::<avian3d::dynamics::solver::joint_graph::JointGraphPlugin<SphericalJoint>>()
             .add(WorldFoundation)
             // The per-frame transition order (Input → Stream → Present) by which the loading
             // screen covers a teleport the frame it happens.
@@ -98,13 +70,12 @@ impl PluginGroup for WorldPlugins {
             // The interior classifier: M2 entities in a WMO room lit off its baked floor colour.
             .add(crate::interior::InteriorPlugin)
             .add(crate::entity_shade::EntityShadePlugin)
-            // The world camera's pose, published before the viewer authorities below read it.
+            // The view distances and the map's far clip.
             .add(crate::view::ViewPlugin)
-            // The WMO portal PVS: groups reachable from the camera's, applied by `model_render`.
+            // The world camera's lens and pose, set before the viewer authorities below read them.
+            .add(crate::camera_step::plugin)
+            // The WMO portal PVS: room/interior tracking; `benilla-scene` runs the portal flood.
             .add(crate::wmo_portal::WmoPortalPlugin)
-            // From inside a building, the exterior draws only through the flood's portal windows.
-            // What each view draws, filled from the culls' answers in place of Bevy's passes.
-            .add(crate::scene_draw::plugin)
             // Doodad animation: placed M2s loop their first and global sequences while drawn.
             .add(crate::doodad_anim::DoodadAnimPlugin)
             // Ground clutter: the catalog and per-chunk build; the active streamer scatters.
@@ -137,34 +108,14 @@ fn bevy_light_exists(lights: Query<(), BevyLight>) -> bool {
     !lights.is_empty()
 }
 
-/// The engine's bare settings, after `PhysicsPlugins`: [`SubstepCount`] overwrites its default.
+/// The engine's bare settings.
 struct WorldFoundation;
 
 impl Plugin for WorldFoundation {
     fn build(&self, app: &mut App) {
-        // Clock-only animation: `boot::tuned_default_plugins` disables `AnimationPlugin` so
-        // `animate_targets`, `thread_animation_graphs` and `trigger_untargeted_animation_events`
-        // never run (`rig_anim::pose::evaluate_rig_poses` poses every M2 rig directly).
-        if app.world().contains_resource::<AssetServer>() {
-            app.init_asset::<bevy::animation::AnimationClip>()
-                .init_asset::<bevy::animation::graph::AnimationGraph>()
-                .init_asset_loader::<bevy::animation::graph::AnimationGraphAssetLoader>();
-        } else {
-            app.init_asset::<bevy::animation::AnimationClip>()
-                .init_asset::<bevy::animation::graph::AnimationGraph>();
-        }
-        app.init_resource::<bevy::animation::graph::ThreadedAnimationGraphs>()
-            .add_systems(
-                PostUpdate,
-                (
-                    bevy::animation::transition::advance_transitions,
-                    bevy::animation::advance_animations,
-                    bevy::animation::transition::expire_completed_transitions,
-                )
-                    .chain()
-                    .in_set(bevy::app::AnimationSystems)
-                    .before(bevy::transform::TransformSystems::Propagate),
-            );
+        // M2 rigs are driven directly by `rig_anim::AnimPlayer` and `rig_anim::pose::evaluate_rig_poses`
+        // (`rig_anim::plugin` registers `advance_anim_clock`, `step_anim_players` and
+        // `evaluate_rig_poses` in `AnimationSystems`).
         // The casters' fill serves the shadow maps, and the world spawns no Bevy light (its
         // lights are `WorldPointLight`s on the reference's model). With none, there is nothing
         // to fill, so it waits for a light.
@@ -172,13 +123,8 @@ impl Plugin for WorldFoundation {
             PostUpdate,
             bevy::light::SimulationLightSystems::CheckLightVisibility.run_if(bevy_light_exists),
         );
-        // One solver substep, not avian's 6: with no dynamic bodies, kinematic motion is exact at
-        // any count. Revisit when a dynamic body enters the world.
-        app.insert_resource(SubstepCount(1))
-            // WoW's 19.29 yd/s² gravity for avian's 9.81; a feel knob, not a fidelity target.
-            .insert_resource(Gravity(Vec3::NEG_Y * 19.291_105))
-            // The view distance (`farclip`), one source for the far wall and the per-object cull.
-            .init_resource::<crate::view::ViewDistance>()
+        // The view distance (`farclip`), one source for the far wall and the per-object cull.
+        app.init_resource::<crate::view::ViewDistance>()
             .init_resource::<crate::terrain_stream::TerrainOptions>()
             // `gxMultisample`, committed to the world camera at each `RestartGx`.
             .init_resource::<crate::view::MsaaSetting>()
@@ -192,41 +138,7 @@ impl Plugin for WorldFoundation {
             // The viewer's body, empty in a program with no avatar.
             .init_resource::<crate::view::Viewer>()
             // The dev state, whose defaults are the player's; the debug panel only edits it.
-            .init_resource::<crate::dev_state::DebugState>()
-            // The collider-set stamp cached collision answers are dated by; a removal is stamped in
-            // `First`, before any consumer.
-            .init_resource::<crate::collision::ColliderEpoch>()
-            .init_resource::<crate::collision::MoverTraceExclusions>()
-            .add_systems(First, crate::collision::track_collider_removals);
-        // No pre-step transform propagation: movers write `Position`/`Rotation` directly, so a
-        // second whole-world sweep buys nothing; an opening door's hull reaches physics a frame
-        // late. `WOW_PHYS_PREPROP=1` restores avian's default.
-        //
-        // avian's transform-to-position sync walks every collider each step; ours walks the moved
-        // ones (`collision::sync_moved_positions`).
-        app.insert_resource(avian3d::physics_transform::PhysicsTransformConfig {
-            propagate_before_physics: std::env::var_os("WOW_PHYS_PREPROP").is_some(),
-            transform_to_position: false,
-            ..Default::default()
-        });
-        crate::collision::add_moved_position_sync(app, FixedPostUpdate);
-        crate::collision::use_change_aware_child_sync(app);
-        crate::collision::use_change_aware_aabb_refit(app);
-        // No dynamics, so no collider mass: the update re-walks each attached trimesh's triangles.
-        crate::collision::drop_collider_mass_update(app, FixedPostUpdate);
-        // `WOW_PHYS_HZ=<hz>`: the fixed loop's rate, a measurement lever and never a setting (at
-        // 8 Hz streamed colliders reach the spatial trees up to 125 ms late).
-        if let Some(hz) = std::env::var("WOW_PHYS_HZ")
-            .ok()
-            .and_then(|v| v.parse::<f64>().ok())
-        {
-            app.insert_resource(bevy::time::Time::<bevy::time::Fixed>::from_hz(hz));
-        }
-        // Static transform tracking always on: movers are 1–3% of the world, so the adaptive
-        // check's two full scans a frame could only ever conclude "track".
-        app.insert_resource(bevy::transform::systems::StaticTransformOptimizations::enabled());
-        // The retained static-world pass; `WOW_STATIC_GX=0` opts out, registering nothing.
-        app.add_plugins(crate::static_gx::StaticGxPlugin);
+            .init_resource::<crate::dev_state::DebugState>();
         // `WOW_UPLOAD_BUDGET=<MB>`: cap the per-frame GPU upload of meshes and images (bevy's
         // `RenderAssetBytesPerFrame`, unlimited by default), a measurement lever.
         if let Some(mb) = std::env::var("WOW_UPLOAD_BUDGET")
@@ -244,17 +156,5 @@ impl Plugin for WorldFoundation {
         if std::env::var_os("WOW_INDIRECT").is_none() {
             app.register_required_components::<bevy::camera::Camera, bevy::render::view::NoIndirectDrawing>();
         }
-    }
-
-    fn finish(&self, app: &mut App) {
-        // Bevy's prepass copies every mesh's `GlobalTransform` into `PreviousGlobalTransform` each
-        // frame for motion vectors; no view here asks for them (no `MotionVectorPrepass`, no TAA),
-        // and a mesh without the component extracts its current transform as its previous one.
-        let _ = app.remove_systems_in_set(
-            PreUpdate,
-            bevy::pbr::update_mesh_previous_global_transforms,
-            bevy::ecs::schedule::ScheduleCleanupPolicy::RemoveSetAndSystems,
-        );
-        crate::scene_draw::drop_bevy_passes(app);
     }
 }

@@ -64,7 +64,7 @@ impl AlphaSeq {
 /// [`benilla_m2::M2Track::ranges`] and [`crate::ModelAnimation::seq_index`] use), since the
 /// reference reads the playing sequence's window every frame: hidden in Stand, drawn in Death. A
 /// consumer that passes no sequence reads slot 0. The reference reads bone 0's armed sequence,
-/// which for a placed doodad is animation id 0, its variation re-rolled every play window; the
+/// which for a placed doodad is animation id 0, its variation rolled at each pass end; the
 /// placed-doodad lane reads it off its anim host, and slot 0 on its spawn clock only for a model
 /// with no host.
 #[derive(Clone, Debug, PartialEq)]
@@ -167,15 +167,15 @@ pub(super) fn bake_scalar_anim(
     )
 }
 
-/// Bake one `M2Color` RGB track only when it varies in time: constants and holds stay with the
-/// static vertex-colour bake in `m2_batches`, which a varying track skips, so the two never
-/// double-apply.
+/// Bake one `M2Color` RGB track only when its keys differ: one colour throughout stays with the
+/// static vertex-colour bake in `m2_batches`, which any other track skips, so the two never
+/// double-apply. A slot that holds one colour of several bakes to that constant.
 pub(super) fn bake_rgb_anim(
     track: &M2Vec3Track,
     gseq_durations: &[u32],
     seq: Option<SeqSlot>,
 ) -> Option<RgbAnim> {
-    bake_track(track, gseq_durations, seq, |v| v, |_| true, |_| true)
+    bake_track(track, gseq_durations, seq, |v| v, |_| true, |_| false)
 }
 
 /// [`bake_rgb_anim`] per file sequence slot, for a tint keyed differently per sequence
@@ -188,7 +188,7 @@ pub(super) fn bake_rgb_seqs(
     SeqLoops::new(
         slots
             .iter()
-            .map(|&slot| bake_track(track, gseq_durations, Some(slot), |v| v, |_| true, |_| true))
+            .map(|&slot| bake_rgb_anim(track, gseq_durations, Some(slot)))
             .collect(),
     )
 }
@@ -230,6 +230,35 @@ mod tests {
             }),
         }]);
         assert_eq!(moves.material_alpha(), None);
+    }
+
+    /// A colour that each sequence holds bakes to a constant in every slot, black included; one that
+    /// is the same throughout bakes nothing and stays with the vertex colours.
+    #[test]
+    fn a_colour_held_per_sequence_bakes_every_slot() {
+        let track = |b: [f32; 3]| M2Vec3Track {
+            interp: 1,
+            gseq: 0xffff,
+            ranges: vec![(0, 1), (2, 2)],
+            keys: vec![(0, [1.0, 0.5, 0.25]), (100, [1.0, 0.5, 0.25]), (101, b)],
+        };
+        let slot = |index, band| SeqSlot {
+            index,
+            band,
+            looping: true,
+        };
+        let slots = [slot(0, (0, 100)), slot(1, (101, 151))];
+        let set = bake_rgb_seqs(&track([0.0; 3]), &[], &slots).expect("two colours");
+        let held = |i: usize| {
+            let l = set.slots()[i].as_ref().expect("a constant, not a gap");
+            (l.period, l.sample(0.02))
+        };
+        assert_eq!(held(0), (0.0, [1.0, 0.5, 0.25]));
+        assert_eq!(held(1), (0.0, [0.0; 3]));
+        assert!(set.uniform().is_none());
+        let single = bake_rgb_anim(&track([0.0; 3]), &[], Some(slots[0])).expect("slot 0's colour");
+        assert_eq!(single.sample(0.0), [1.0, 0.5, 0.25]);
+        assert!(bake_rgb_seqs(&track([1.0, 0.5, 0.25]), &[], &slots).is_none());
     }
 
     /// The Stormwind mage portal's shimmer is transparency weight, 3 of its 4 tracks time-varying.

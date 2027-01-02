@@ -738,6 +738,14 @@ fn unitname_reads_unknownobject_for_a_resolved_unit_whose_name_is_in_flight() {
         s.eval::<String>(r#"return UnitName("pet")"#).unwrap(),
         "Unknown Being"
     );
+    // The engine's string lookup (`0x72a256` -> `0x819d40`) reads the plural twin first.
+    s.run(r#"UNKNOWNOBJECT = "Unknown" UNKNOWNOBJECT_P1 = "Someone""#)
+        .unwrap();
+    assert_eq!(
+        s.eval::<String>(r#"return UnitName("pet")"#).unwrap(),
+        "Someone"
+    );
+    s.run(r#"UNKNOWNOBJECT_P1 = nil"#).unwrap();
     // Two returns, the realm nil.
     assert_eq!(
         s.eval::<i64>(r#"local t = {UnitName("pet")}; return table.getn(t)"#)
@@ -2669,6 +2677,43 @@ fn threat_status_colors_index_the_table() {
         (255.0 * k, 255.0 * k, 255.0 * k),
         "entry 0, white"
     );
+    // The inline cast after the `+ 1.0` keeps the qword's low dword (`0x51200b`): NaN, an
+    // infinity and 1e300 store the integer indefinite, low dword 0, entry 0; 2^32 + 1 is entry 2.
+    let white = rgb(&mut s, "-1");
+    for arg in ["0 / 0", "1 / 0", "-1 / 0", "1e300", "-1.5", "-0.5"] {
+        assert_eq!(rgb(&mut s, arg), white, "{arg}");
+    }
+    assert_eq!(rgb(&mut s, "2 ^ 32 + 1"), rgb(&mut s, "1"), "low dword 2");
+    assert_eq!(rgb(&mut s, "1.7"), rgb(&mut s, "1"), "truncated");
+    assert_eq!(rgb(&mut s, "'2'"), rgb(&mut s, "2"), "a numeric string");
+}
+
+/// `UnitPowerType(unit, index)` (`0x60f100`): an `is-number`-gated `lua_tointeger`, 1 off and
+/// unsigned (`0x60f149`), so 1.5 is slot 2 and 2^32 + 1 is 0x80000000, neither the unit's own
+/// power; 1.4 is slot 1, 0.5 rounds to 0, past the slots, and a non-number is slot 1.
+#[test]
+fn unit_power_type_rounds_its_slot_half_to_even() {
+    let mut s = UiScript::new().unwrap();
+    s.set_unit("player", Some(player())); // rage
+    let ty = |s: &mut UiScript, arg: &str| {
+        s.eval::<i64>(&format!("return (UnitPowerType('player', {arg}))"))
+            .unwrap_or_else(|e| panic!("UnitPowerType('player', {arg}): {e}"))
+    };
+    for (arg, want) in [
+        ("1", 1),
+        ("1.4", 1),
+        ("0.5", 0),
+        ("1.5", 0),
+        ("2.5", 0),
+        ("2 ^ 32 + 1", 0),
+        ("0 / 0", 0),
+        ("'1'", 1),
+        ("'x'", 1),
+        ("nil", 1),
+        ("-0.5", 0),
+    ] {
+        assert_eq!(ty(&mut s, arg), want, "UnitPowerType('player', {arg})");
+    }
 }
 
 /// `0x60caa0`: the raid row, 0-based, and only on a battleground or arena map.
@@ -3043,4 +3088,46 @@ fn drop_item_on_unit_raises_its_usage_text_or_makes_its_call() {
     assert!(s.take_drop_item_on_unit().is_empty());
     s.run("DropItemOnUnit(\"pet\") DropItemOnUnit(7)").unwrap();
     assert_eq!(s.take_drop_item_on_unit(), ["pet", "7"]);
+}
+
+/// `UnitHealth` and `UnitPower` read the CVar at the call (`0x71c2c5`, `0x71c2e8`, its integer):
+/// the field at 0, the predicted copy otherwise.
+#[test]
+fn unit_health_and_power_read_the_field_while_their_cvar_is_zero() {
+    let mut s = UiScript::new().unwrap();
+    s.register_cvars([("predictedHealth", "1"), ("predictedPower", "1")]);
+    s.set_unit_guids(&UnitGuids {
+        player: 1,
+        ..Default::default()
+    });
+    // Rage is the unit's own type, mana the other one a `UnitPower` type argument names.
+    s.set_unit(
+        "player",
+        Some(UnitState {
+            guid: 1,
+            has_object: true,
+            health: 80,
+            field_health: Some(100),
+            power: 25,
+            shown_powers: [50, 25, 0, 0, 0, 0, 0],
+            field_powers: Some([70, 40, 0, 0, 0, 0, 0]),
+            ..player()
+        }),
+    );
+    let read = |health: &str, power: &str| {
+        s.run(&format!("SetCVar('predictedHealth', '{health}')"))
+            .unwrap();
+        s.run(&format!("SetCVar('predictedPower', '{power}')"))
+            .unwrap();
+        s.eval::<String>(
+            "return UnitHealth('player') .. ' ' .. UnitPower('player') .. ' ' \
+             .. UnitMana('player') .. ' ' .. UnitPower('player', 0)",
+        )
+        .unwrap()
+    };
+    assert_eq!(read("1", "1"), "80 25 25 50");
+    assert_eq!(read("0", "1"), "100 25 25 50");
+    assert_eq!(read("1", "0"), "80 40 40 70");
+    assert_eq!(read("2", "2"), "80 25 25 50");
+    assert_eq!(read("1", "1"), "80 25 25 50");
 }

@@ -32,6 +32,10 @@ pub trait Caster {
     fn power_cost_per_second(&self, d: &SpellDisplay) -> i32;
     /// `UNIT_MOD_CAST_SPEED`, which scales a hasted period.
     fn cast_speed(&self) -> f32;
+    /// The duration read's aura test (`0x800b51`): an applied aura of type `aura_type` names `d`.
+    fn affected_by_aura(&self, _aura_type: u32, _d: &SpellDisplay) -> bool {
+        false
+    }
 }
 
 /// A value supplied to a `%` hole.
@@ -48,10 +52,10 @@ pub struct TokenContext<'a> {
     pub ranges: Option<&'a SpellRangeCatalog>,
     /// `SpellDescriptionVariables.dbc`, the `$name=` definitions a description's `$<name>` reads.
     pub variables: Option<&'a SpellDescriptionVariablesCatalog>,
-    /// The active player's skill in a spell's `SkillLineAbility` line, bonuses included, by spell
-    /// id; 0 without a player or a line. Every per-level term scales by the level derived from it
-    /// (`0x7ff070`, [`SpellDisplay::skill_level`]).
-    pub skill: &'a dyn Fn(u32) -> u32,
+    /// The spell level (`0x7ff070`) of the view's caster: its spell rank over five, through the
+    /// weapon-skill swap and capped at `maxLevel`; 0 without a caster. Every per-level term scales
+    /// by it.
+    pub level: &'a dyn Fn(&SpellDisplay) -> u32,
     pub lookup: &'a dyn Fn(u32) -> Option<&'a SpellDisplay>,
     /// The caster's live spell-modifier tables; absent for contexts without a caster.
     pub mods: Option<&'a dyn SpellMods>,
@@ -90,11 +94,6 @@ fn fixed(ctx: &TokenContext, decimals: u8, v: f64) -> String {
     (ctx.printf)(&format!("%.{decimals}f"), &[TokenNumber::Float(v)])
 }
 
-/// The spell level (`0x7ff070`) for the active player.
-fn skill_level(ctx: &TokenContext, d: &SpellDisplay) -> u32 {
-    d.skill_level((ctx.skill)(d.id))
-}
-
 /// The effect's modifier type (`0x7fd440`, jump tables `0x7fd498` and `0x7fd53c`): whether the
 /// effect's points round to whole numbers, whether its damage is periodic, and whether it takes a
 /// damage op at all.
@@ -119,11 +118,18 @@ fn classify(effect: u32, aura: u32) -> (bool, bool, bool) {
 /// op 2 for auras 10, 103 and 183. Both quantize to 1/128; a rounding effect floors the minimum and
 /// ceils the maximum.
 fn effect_points(d: &SpellDisplay, slot: usize, ctx: &TokenContext, level: u32) -> (f32, f32) {
-    let level = if level == 0 {
-        skill_level(ctx, d)
-    } else {
-        level
-    } as i32;
+    let level = if level == 0 { (ctx.level)(d) } else { level };
+    let mods = ctx.mods.filter(|_| !ctx.unmodified_points);
+    effect_points_with(d, slot, mods, level)
+}
+
+fn effect_points_with(
+    d: &SpellDisplay,
+    slot: usize,
+    mods: Option<&dyn SpellMods>,
+    level: u32,
+) -> (f32, f32) {
+    let level = level as i32;
     let base_level = d.base_level as i32;
     let delta = if base_level > 0 {
         level.wrapping_sub(base_level)
@@ -143,7 +149,7 @@ fn effect_points(d: &SpellDisplay, slot: usize, ctx: &TokenContext, level: u32) 
     );
     let aura = d.effect_apply_aura[slot];
     let (rounds, periodic, damage) = classify(d.effects[slot], aura);
-    if let Some(mods) = ctx.mods.filter(|_| !ctx.unmodified_points) {
+    if let Some(mods) = mods {
         let slot_op = [3, 12, 23][slot];
         let damage_op = damage.then_some(if periodic { 22 } else { 0 });
         let aura_op = matches!(aura, 10 | 103 | 183).then_some(2);
@@ -163,6 +169,18 @@ fn effect_points(d: &SpellDisplay, slot: usize, ctx: &TokenContext, level: u32) 
     }
 }
 
+/// The effect's whole bounds (`0x8016c0`): the slot's min and max at the active player's spell
+/// `level` (`0x7ff070`), with `mods`, each truncated toward zero.
+pub fn effect_points_int(
+    d: &SpellDisplay,
+    slot: usize,
+    level: u32,
+    mods: Option<&dyn SpellMods>,
+) -> (i32, i32) {
+    let (min, max) = effect_points_with(d, slot, mods, level);
+    (min.trunc() as i32, max.trunc() as i32)
+}
+
 fn modify_int(ctx: &TokenContext, d: &SpellDisplay, op: u8, value: i32) -> i32 {
     ctx.mods.map_or(value, |m| m.apply_int(d, op, value))
 }
@@ -179,18 +197,22 @@ const ATTR_EX5_START_PERIODIC_AT_APPLY: u32 = 0x200;
 const ATTR_EX3_IGNORE_HASTE: u32 = 0x2000_0000;
 /// `AttributesExB` `0x1000000`: a referenced spell scales by the player's level.
 const ATTR_EX2_PLAYER_LEVEL: u32 = 0x100_0000;
+/// The duration read's aura type `0x13c` (`0x800b4a`): opts a periodic spell into duration haste.
+const DURATION_HASTE_AURA: u32 = 316;
 
-/// A tick or duration scaled by cast speed, as the duration read and `$t` scale them: the spell is
-/// periodic, opts in and is not exempt, and the player's speed is at least 0.001; rounded to
-/// nearest. Deviation: the duration's haste (`0x800a70`) also opts in a spell an aura of type 316
-/// reaches, which the modifier tables here do not report.
-fn hasted(ctx: &TokenContext, d: &SpellDisplay, ms: i32) -> i32 {
+/// A tick or duration scaled by cast speed: the spell is periodic, opts in (`AttributesExE` `0x2000`, or type-316 aura `0x800b51` for the duration), not exempt (`AttributesExC` `0x20000000`), speed at least 0.001.
+fn hasted(ctx: &TokenContext, d: &SpellDisplay, ms: i32, duration: bool) -> i32 {
     let Some(caster) = ctx.caster else { return ms };
     let periodic = d.effect_amplitude.iter().any(|&p| p != 0);
-    if !periodic
-        || d.attributes_ex5 & ATTR_EX5_HASTE_AFFECTS_DURATION == 0
-        || d.attributes_ex3 & ATTR_EX3_IGNORE_HASTE != 0
+    if !periodic {
+        return ms;
+    }
+    if d.attributes_ex5 & ATTR_EX5_HASTE_AFFECTS_DURATION == 0
+        && (!duration || !caster.affected_by_aura(DURATION_HASTE_AURA, d))
     {
+        return ms;
+    }
+    if d.attributes_ex3 & ATTR_EX3_IGNORE_HASTE != 0 {
         return ms;
     }
     // Read only for a spell that scales, so a caller tracking the read sees it only where the
@@ -205,12 +227,12 @@ fn hasted(ctx: &TokenContext, d: &SpellDisplay, ms: i32) -> i32 {
 
 /// The duration read (`0x800a70`): 0 with no row, else the row's base plus its per-level term at
 /// the spell's own level less `baseLevel`, unfloored, capped at the row's maximum, then op 1 unless
-/// modifiers are off, then cast speed when `haste` asks for it.
+/// modifiers are off, then cast speed when `haste` asks for it (`0x800b40`-`0x800b91`).
 fn duration_ms(d: &SpellDisplay, ctx: &TokenContext, haste: bool) -> i32 {
     let Some(row) = ctx.durations.get(d.duration_index) else {
         return 0;
     };
-    let levels = (skill_level(ctx, d) as i32).wrapping_sub(d.base_level as i32);
+    let levels = ((ctx.level)(d) as i32).wrapping_sub(d.base_level as i32);
     let resolved = row
         .base_ms
         .wrapping_add(levels.wrapping_mul(row.per_level_ms))
@@ -221,7 +243,7 @@ fn duration_ms(d: &SpellDisplay, ctx: &TokenContext, haste: bool) -> i32 {
         modify_int(ctx, d, 1, resolved)
     };
     if haste {
-        hasted(ctx, d, modified)
+        hasted(ctx, d, modified, true)
     } else {
         modified
     }
@@ -647,6 +669,7 @@ impl Parser<'_, '_> {
                         ctx,
                         spell,
                         modify_int(ctx, spell, 19, spell.effect_amplitude[slot] as i32),
+                        false,
                     )
                 };
                 if time_fraction_below(ms as f32, 0.01) {
@@ -1097,7 +1120,7 @@ pub fn substitute(text: &str, spell: &SpellDisplay, ctx: &TokenContext) -> Strin
     let mut parser = Parser {
         ctx,
         spell,
-        level: skill_level(ctx, spell),
+        level: (ctx.level)(spell),
         variables: Vec::new(),
         last_number: 0,
     };

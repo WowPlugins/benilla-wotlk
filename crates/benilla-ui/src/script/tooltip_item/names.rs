@@ -1,33 +1,13 @@
 //! The item tooltip's vocabulary: the builder's key tables (`INVTYPE_*`, `ITEM_MOD_*`,
 //! `SPELL_SCHOOL%d_CAP`), which [`super::render`] resolves against the player's own
 //! `GlobalStrings.lua`, and its colours. Keys, not English: `INVTYPE_SHIELD` and
-//! `INVTYPE_WEAPONOFFHAND` both read "Off Hand" in enUS and differ elsewhere. [`CLASS_NAMES`] and
-//! [`RACE_NAMES`] are the enUS answers; another locale's come from `ChrClasses.dbc` and `ChrRaces.dbc`.
+//! `INVTYPE_WEAPONOFFHAND` both read "Off Hand" in enUS and differ elsewhere.
 
-/// The reference's quality colour table, read by `GetItemQualityColor`.
-pub(super) const QUALITY_RGB: [[f32; 3]; 7] = [
-    [0.616, 0.616, 0.616], // 0 Poor
-    [1.0, 1.0, 1.0],       // 1 Common    ffffff
-    [0.118, 1.0, 0.0],     // 2 Uncommon
-    [0.0, 0.439, 0.867],   // 3 Rare
-    [0.639, 0.208, 0.933], // 4 Epic
-    [1.0, 0.502, 0.0],     // 5 Legendary
-    [0.902, 0.8, 0.502],   // 6 Artifact
-];
-
-// The tooltip colours: white ffffffff, red ffff2020, green ff00ff00, gold ffffd200, gray ff808080.
-pub(super) const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
-pub(super) const GREEN: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
-pub(super) const RED: [f32; 4] = [1.0, 32.0 / 255.0, 32.0 / 255.0, 1.0];
-/// The pure red (ffff0000), used by two enchant lines: a negative enchant id in slot 0 or 1, and
-/// ITEM_ENCHANT_DISCLAIMER.
-pub(super) const ENCHANT_RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
-pub(super) const GOLD: [f32; 4] = [1.0, 210.0 / 255.0, 0.0, 1.0];
-pub(super) const GRAY: [f32; 4] = [128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0, 1.0];
-/// An equipped set member's cream, (ffffff97).
-/// The refund and bind-trade countdowns' light blue (`0xad2da8`, `0xad2dac`).
-pub(super) const REFUND_BLUE: [f32; 4] = [0.0, 204.0 / 255.0, 1.0, 1.0];
-pub(super) const CREAM: [f32; 4] = [1.0, 1.0, 151.0 / 255.0, 1.0];
+use super::super::palette::{line_colour, PAST_THE_QUALITY_PALETTE, QUALITY_COLORS};
+// The tooltip colours, shared with every other tooltip.
+pub(super) use super::super::palette::{
+    CREAM, GOLD, GRAY, GREEN, PURE_RED, RED, REFUND_BLUE, WHITE,
+};
 
 /// InventoryType to the slot line's key: the builder's 30-entry table, indexed by `[record+0x2c]`;
 /// entries 0 and 29 are the empty string, here `None`. A bag (18) takes CONTAINER_SLOTS instead,
@@ -153,39 +133,20 @@ pub(super) fn socket_color_name(color: u32) -> Option<&'static str> {
         .find_map(|(i, name)| (color & (1 << i) != 0).then_some(name))
 }
 
-/// The playable class ids and names the `ITEM_CLASSES_ALLOWED` list prints.
-pub(super) const CLASS_NAMES: [(u32, &str); 9] = [
-    (1, "Warrior"),
-    (2, "Paladin"),
-    (3, "Hunter"),
-    (4, "Rogue"),
-    (5, "Priest"),
-    (7, "Shaman"),
-    (8, "Mage"),
-    (9, "Warlock"),
-    (11, "Druid"),
-];
-
-/// The playable race ids and names the `ITEM_RACES_ALLOWED` list prints.
-pub(super) const RACE_NAMES: [(u32, &str); 8] = [
-    (1, "Human"),
-    (2, "Orc"),
-    (3, "Dwarf"),
-    (4, "Night Elf"),
-    (5, "Undead"),
-    (6, "Tauren"),
-    (7, "Gnome"),
-    (8, "Troll"),
-];
-
-/// The mask of every listed id; an item allowing all of them shows no line.
-pub(super) fn full_mask(ids: &[(u32, &str)]) -> i32 {
-    ids.iter().fold(0i32, |m, &(id, _)| m | (1 << (id - 1)))
-}
-
+/// The name line's quality colour, as bytes over 255 like every line colour. The line indexes the
+/// quality palette (`0xad2d84`) with no bound (`0x627b04`-`0x627b0a`): 0 to 7, heirloom (7)
+/// included, then for 8 to 16 the colours that follow it in memory (`0xad2da4`-`0xad2dc4`). A
+/// quality past those reads data that is not a colour in the reference; it is drawn Common white
+/// here.
 pub(super) fn quality_color(q: u32) -> [f32; 4] {
-    let c = QUALITY_RGB.get(q as usize).unwrap_or(&QUALITY_RGB[1]);
-    [c[0], c[1], c[2], 1.0]
+    let argb = match QUALITY_COLORS.get(q as usize) {
+        Some(&(r, g, b, _)) => u32::from_be_bytes([0xff, r, g, b]),
+        None => PAST_THE_QUALITY_PALETTE
+            .get(q as usize - QUALITY_COLORS.len())
+            .copied()
+            .unwrap_or(0xffffffff),
+    };
+    line_colour(argb)
 }
 
 pub(super) fn req_color(ok: bool) -> [f32; 4] {

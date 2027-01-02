@@ -3,7 +3,7 @@
 //! floating layer.
 //!
 //! The numbers are the device's own surfaces: the FPS is a plain frame count over a half-second
-//! window (the [`crate::perf`] journal's per-second CSV answers deeper questions), and the watts
+//! window (the [`crate::host::perf`] journal's per-second CSV answers deeper questions), and the watts
 //! come from the platform's `BatteryManager` ([`crate::android_jni::battery_watts`], µA × mV →
 //! 10⁻⁹ W), with the sysfs nodes as the fallback for devices that still expose them. A device
 //! that reports neither — a desktop box, a tablet without battery stats, a phone on a cable —
@@ -27,8 +27,9 @@ use bevy::window::PrimaryWindow;
 use benilla_ui::script::{JustifyH, JustifyV, Outline};
 
 use crate::android_prefs::UiPrefs;
-use crate::ui_pass::{UiQuad, UiQuads};
-use crate::ui_text::{layout_text_quads, FontSpec, Justify, UiFontAtlas};
+use crate::ui_host::pass::{UiQuad, UiQuads};
+use benilla_ui::text::layout::FontSpec;
+use crate::ui_host::text::{layout_text_quads, Justify, UiFontAtlas};
 
 pub(crate) struct HudMonitorPlugin;
 
@@ -47,9 +48,9 @@ impl Plugin for HudMonitorPlugin {
             .add_systems(
                 PostUpdate,
                 paint
-                    .after(crate::cinematic::FadeLayer)
-                    .before(crate::cursor::SoftwareCursorPaint)
-                    .in_set(crate::screen_layer::LayerPaints)
+                    .after(crate::game_world::cinematic::FadeLayer)
+                    .before(crate::ui_host::cursor::SoftwareCursorPaint)
+                    .in_set(crate::ui_host::screen_layer::LayerPaints)
                     .in_set(crate::game_loop::RenderStep::Layers),
             );
     }
@@ -395,7 +396,7 @@ fn paint(
                         ..default()
                     },
                 },
-                crate::ui_text::TextSeat::Exact,
+                crate::ui_host::text::TextSeat::Exact,
             );
             quads.overlays.extend(glyphs);
         };

@@ -3,8 +3,8 @@
 //! ([`M2BatchMaterials::skybox`]).
 //!
 //! 12340 keeps three blend skies, filled each frame from the area-light blend (`0x7f3230`) with a
-//! seen WMO's MOSB sky overwriting slot 0 (`0x7f31c0`), and one override sky, the ghost's. The sky
-//! render (`0x7f09b0`) draws them in that order; a non-combining sky above 0.99 hides the celestial
+//! seen WMO's MOSB sky overwriting slot 0 (`0x7f31c0`), and one override sky, the light slot's. The
+//! sky render (`0x7f09b0`) draws them in that order; a non-combining sky above 0.99 hides the celestial
 //! pass, and the glares fade by the strongest sky's weight (`0x7ef6e0`).
 //!
 //! Each sky is a whole animated M2 on its own scene clock, which runs only while the sky renders;
@@ -45,7 +45,8 @@ pub struct SkyboxSlot {
     /// The model's chain path; empty for an unnamed record's null sky, which holds its slot.
     pub path: String,
     pub weight: f32,
-    /// The record's [`benilla_formats::SKYBOX_FLAG_COMBINE`] bit; clear for the WMO and ghost sky.
+    /// The record's [`benilla_formats::SKYBOX_FLAG_COMBINE`] bit; clear for the WMO and override
+    /// skies.
     pub combine: bool,
     /// The record's `Flags`, kept on the model when first built (`0x7f30c0`).
     pub flags: u32,
@@ -72,7 +73,7 @@ impl SkyboxSlot {
 pub struct CameraSkybox {
     /// The three blend skies, `None` for a cleared slot.
     pub blend: [Option<SkyboxSlot>; 3],
-    /// The override (ghost) sky.
+    /// The light slot override's sky.
     pub over: Option<SkyboxSlot>,
 }
 
@@ -263,7 +264,7 @@ impl Plugin for SkyboxPlugin {
                     .before(crate::liquid::SubmersionVerdict)
                     .in_set(SkyboxResolve),
             )
-            // Camera-anchored placement runs after propagation, off this frame's camera pose.
+            // Camera-anchored placement runs after the animate, off this frame's camera pose.
             .add_systems(
                 PostUpdate,
                 follow_camera.in_set(crate::schedule::SkyDraw::Skybox),
@@ -292,8 +293,13 @@ fn resolve_camera_skybox(
 
     // The zone skies: the blend's pairs, compacted.
     if let (Some(s), Some(pos)) = (sampler.as_ref(), pos) {
-        let draws =
-            s.0.skybox_blend(map, pos, eye_liquid.submersion(), &overrides.current());
+        let draws = s.0.skybox_blend(
+            map,
+            pos,
+            eye_liquid.submersion(),
+            &overrides.current(),
+            eye_liquid.light(),
+        );
         for (slot, d) in next.blend.iter_mut().zip(&draws) {
             *slot = Some(SkyboxSlot::from_draw(d));
         }
@@ -332,20 +338,16 @@ fn resolve_camera_skybox(
         next.blend[1] = None;
     }
 
-    // The override sky: the ghost's, at weight 1.0, off the same ghost flag (`PLAYER_FLAGS` 0x10)
-    // the atmosphere switches on, so the two switch together.
-    if viewer.ghost {
-        if let (Some(s), Some(pos)) = (sampler.as_ref(), pos) {
-            if let Some(sky) = s.0.ghost_skybox(map, pos) {
-                next.over = Some(SkyboxSlot {
-                    path: sky.to_owned(),
-                    weight: 1.0,
-                    combine: false,
-                    flags: s.0.ghost_skybox_flags(map, pos),
-                });
-            }
-        }
-    }
+    // The override sky: the screen effect's light slot's, off the same slot the atmosphere takes, so
+    // the two switch together; it hides the celestial pass whatever its flags (`0x7f0ae0`).
+    next.over = viewer
+        .light_slot
+        .zip(sampler.as_ref())
+        .and_then(|(slot, s)| s.0.slot_skybox(map, slot, eye_liquid.light()))
+        .map(|d| SkyboxSlot {
+            combine: false,
+            ..SkyboxSlot::from_draw(&d)
+        });
 
     if *want != next {
         *want = next;
@@ -746,6 +748,7 @@ fn animate_skyboxes(
     time: Res<Time>,
     clock: Res<crate::lighting::GameClock>,
     underwater: Res<crate::liquid::Underwater>,
+    portals: Res<crate::wmo_portal::ScenePortalViews>,
     want: Res<CameraSkybox>,
     mut scene: ResMut<SkyScene>,
     mut models: ResMut<SkyModels>,
@@ -765,8 +768,9 @@ fn animate_skyboxes(
     >,
     mut commands: Commands,
 ) {
-    // The sky render, and its scene clock, stop under liquid (`0x7f09b0`).
-    let rendering = !underwater.0.any();
+    // The sky render, and its scene clock, stop under liquid and in a room with no exterior portal
+    // view (`0x7f09b0` at `0x79acbc`, skipped from `0x79ac4c`).
+    let rendering = !underwater.0.any() && portals.sky();
     if rendering && !crate::dev_state::deterministic_run() {
         scene.now += f64::from(time.delta_secs());
     }
@@ -1036,7 +1040,7 @@ fn follow_camera(
         tf.translation = eye;
         tf.rotation = Quat::IDENTITY;
         tf.scale = Vec3::ONE;
-        // Propagation already ran this frame: the direct global write is what renders.
+        // Past the animate: the direct global write is what renders.
         *gt = GlobalTransform::from(*tf);
     }
 }

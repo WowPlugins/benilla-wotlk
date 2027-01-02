@@ -172,6 +172,39 @@ impl SmoothChannel {
         Armed::Started
     }
 
+    /// The seconds the tween in flight takes from its start.
+    pub(super) fn duration(&self) -> Option<f32> {
+        self.flight.map(|f| f.duration)
+    }
+
+    /// Give the tween in flight `duration` seconds from its start.
+    pub(super) fn set_duration(&mut self, duration: f32) {
+        if let Some(f) = self.flight.as_mut() {
+            f.duration = duration;
+        }
+    }
+
+    /// Moves the target of a tween in flight, which eases on to it; `false` with none in flight.
+    pub(super) fn move_goal(&mut self, goal: impl FnOnce(f32) -> f32) -> bool {
+        if self.flight.is_some() {
+            self.to = goal(self.to);
+        }
+        self.flight.is_some()
+    }
+
+    /// Starts the tween over from `live`, to the same target in `duration` seconds, under the memo of
+    /// the last request, so arming that target again is still a repeat (`0x60772c`-`0x60774c`).
+    pub(super) fn restart(&mut self, live: f32, duration: f32) {
+        self.live = live;
+        self.from = live;
+        self.flight = Some(Flight {
+            elapsed: 0.0,
+            delay: 0.0,
+            duration,
+            memo: self.flight.map_or((0.0, 1.0), |f| f.memo),
+        });
+    }
+
     /// Steps the tween and returns the live value.
     pub(super) fn advance(&mut self, dt: f32) -> f32 {
         if let Some(f) = self.flight.as_mut() {

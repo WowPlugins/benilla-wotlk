@@ -5,6 +5,7 @@
 //! wire's slot index. FrameXML's bonus bar shows actions `(6 + offset - 1) * 12 + i` for the
 //! app-pushed `GetBonusBarOffset`.
 
+use crate::script::binding_abi::NumArg;
 use mlua::{Lua, MultiValue, Value};
 
 use super::binding_abi::flag;
@@ -133,13 +134,7 @@ impl super::UiScript {
         let mut model = self.model_mut();
         match state {
             Some(s) => {
-                let cooldown = s.cooldown.map(|(start_ms, duration_ms, enabled)| {
-                    (
-                        start_ms as f64 / 1000.0,
-                        f64::from(duration_ms) / 1000.0,
-                        enabled,
-                    )
-                });
+                let cooldown = s.cooldown.map(super::clock::ms_triple);
                 model
                     .action_states
                     .insert(action, StoredActionState { state: s, cooldown });
@@ -183,17 +178,6 @@ impl super::UiScript {
     }
 }
 
-/// `UseAction`'s flag test: `nil`, `false` and `0` are false, unlike Lua, where `0` is true.
-pub(super) fn truthy_nonzero(v: &Value) -> bool {
-    match v {
-        Value::Nil => false,
-        Value::Boolean(b) => *b,
-        Value::Integer(i) => *i != 0,
-        Value::Number(n) => *n != 0.0,
-        _ => true,
-    }
-}
-
 /// Register the action globals.
 /// The temporary bar's owners `[0xc1e5a0]` at the call: the app's, or the stand-in.
 pub(crate) fn temp_action_bar(model: &Model) -> u32 {
@@ -228,12 +212,8 @@ pub(super) fn cooldown(lua: &Lua, action: u32) -> (f64, f64, i32) {
     let (anchor, ui_now) = (model.clock_wall.get(), model.now);
     let live =
         super::read_live(|l| l.action_cooldown(action.wrapping_sub(1), anchor, ui_now)).flatten();
-    if let Some((start_ms, duration_ms, enabled)) = live {
-        return (
-            start_ms as f64 / 1000.0,
-            f64::from(duration_ms) / 1000.0,
-            i32::from(enabled),
-        );
+    if let Some((start, duration, enabled)) = live.map(super::clock::ms_triple) {
+        return (start, duration, i32::from(enabled));
     }
     drop(model);
     match stand_in(lua, action).and_then(|(_, cooldown)| cooldown) {
@@ -244,12 +224,44 @@ pub(super) fn cooldown(lua: &Lua, action: u32) -> (f64, f64, i32) {
     }
 }
 
+/// The milliseconds a tooltip setter reads as left of a `(start, duration, enabled)` cooldown, 0
+/// for one that is not running or on hold (`0x63122b`-`0x631250`). A start before this process's
+/// clock, a cooldown the login brought, is negative and runs.
+pub(super) fn cooldown_left_ms(lua: &Lua, cooldown: Option<(f64, f64, bool)>) -> u32 {
+    let Some((start, duration, true)) = cooldown.filter(|c| c.1 > 0.0) else {
+        return 0;
+    };
+    let left = start + duration - crate::script::clock::now(lua);
+    (left * 1000.0).round().clamp(0.0, f64::from(u32::MAX)) as u32
+}
+
+/// A bar slot argument as the slot bindings read it: `is-number` or the binding's usage error, then
+/// `_ftol2` (`0x5a823e` in `HasAction`), its 32 bits handed on as they are: the 1-based slot's
+/// `sub eax, 1` wraps, and a number past the i32 range is `0x8000_0000`, no slot.
+fn slot_arg(
+    lua: &Lua,
+    v: impl crate::script::binding_abi::NumberArg,
+    usage: &'static str,
+) -> mlua::Result<u32> {
+    super::binding_abi::ftol_arg(lua, v, usage).map(|n| n as u32)
+}
+
+/// [`slot_arg`] for `IsActionInRange` and `ActionHasRange`, whose failed `is-number` pushes nil
+/// instead of raising (`0x5a9e04`, `0x5a9d3c`).
+fn slot_or_nil(
+    lua: &Lua,
+    v: impl crate::script::binding_abi::NumberArg,
+) -> mlua::Result<Option<u32>> {
+    Ok(super::binding_abi::number_of(lua, v)?.map(|n| super::binding_abi::ftol(n) as u32))
+}
+
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     let g = lua.globals();
 
     g.set(
         "HasAction",
-        lua.create_function(|lua, action: u32| {
+        lua.create_function(|lua, action: NumArg| {
+            let action = slot_arg(lua, action, "Usage: HasAction(slot)")?;
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
@@ -266,7 +278,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "GetActionAutocast",
         lua.create_function(|lua, slot: Value| {
-            let slot = super::binding_abi::number_arg(lua, slot, "Usage: GetActionAutocast(slot)")?;
+            let slot = super::binding_abi::ftol_arg(lua, slot, "Usage: GetActionAutocast(slot)")?;
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
@@ -302,7 +314,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 
     g.set(
         "GetActionTexture",
-        lua.create_function(|lua, action: u32| {
+        lua.create_function(|lua, action: NumArg| {
+            let action = slot_arg(lua, action, "Usage: GetActionTexture(slot)")?;
             let tex = {
                 let model = lua
                     .app_data_ref::<crate::script::ModelCell>()
@@ -329,7 +342,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "GetActionText",
         lua.create_function(|lua, slot: Value| {
-            let slot = super::binding_abi::number_arg(lua, slot, "Usage: GetActionText(slot)")?;
+            let slot = super::binding_abi::ftol_arg(lua, slot, "Usage: GetActionText(slot)")?;
             let name = {
                 let model = lua
                     .app_data_ref::<crate::script::ModelCell>()
@@ -357,7 +370,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "GetActionInfo",
         lua.create_function(|lua, slot: Value| {
-            let slot = super::binding_abi::number_arg(lua, slot, "Usage: GetActionInfo(slot)")?;
+            let slot = super::binding_abi::ftol_arg(lua, slot, "Usage: GetActionInfo(slot)")?;
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
@@ -431,7 +444,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "UseAction",
         lua.create_function(|lua, (action, rest): (Value, MultiValue)| {
-            let action = super::binding_abi::number_arg(
+            let action = super::binding_abi::ftol_arg(
                 lua,
                 action,
                 "Usage: UseAction(slot, [, target] [, button])",
@@ -472,7 +485,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 
     g.set(
         "GetActionCount",
-        lua.create_function(|lua, action: u32| {
+        lua.create_function(|lua, action: NumArg| {
+            let action = slot_arg(lua, action, "Usage: GetActionCount(slot)")?;
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
@@ -558,7 +572,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 
     g.set(
         "IsUsableAction",
-        lua.create_function(|lua, action: u32| {
+        lua.create_function(|lua, action: NumArg| {
+            let action = slot_arg(lua, action, "Usage: IsUsableAction(slot)")?;
             // The bar's usable cache (`0x5a7e60`), which only its update sites write.
             if let Some((usable, no_power)) =
                 super::read_live(|l| l.action_usable(action)).flatten()
@@ -577,7 +592,10 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     // locked target (`0x809610`).
     g.set(
         "IsActionInRange",
-        lua.create_function(|lua, (action, unit): (u32, Value)| {
+        lua.create_function(|lua, (action, unit): (NumArg, Value)| {
+            let Some(action) = slot_or_nil(lua, action)? else {
+                return Ok(Value::Nil);
+            };
             let target = super::spell_info::range_unit(lua, &unit).unwrap_or(0);
             let slot = action.wrapping_sub(1);
             if let Some(near) = super::read_live(|l| l.action_in_range(slot, target)).flatten() {
@@ -591,7 +609,10 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 
     g.set(
         "ActionHasRange",
-        lua.create_function(|lua, action: u32| {
+        lua.create_function(|lua, action: NumArg| {
+            let Some(action) = slot_or_nil(lua, action)? else {
+                return Ok(Value::Nil);
+            };
             Ok(live_flag(
                 lua,
                 action,
@@ -602,7 +623,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     g.set(
         "IsCurrentAction",
-        lua.create_function(|lua, action: u32| {
+        lua.create_function(|lua, action: NumArg| {
+            let action = slot_arg(lua, action, "Usage: IsCurrentAction(slot)")?;
             Ok(live_flag(
                 lua,
                 action,
@@ -613,7 +635,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     g.set(
         "IsAutoRepeatAction",
-        lua.create_function(|lua, action: u32| {
+        lua.create_function(|lua, action: NumArg| {
+            let action = slot_arg(lua, action, "Usage: IsAutorepeatAction(slot)")?;
             Ok(live_flag(
                 lua,
                 action,
@@ -624,7 +647,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     g.set(
         "IsAttackAction",
-        lua.create_function(|lua, action: u32| {
+        lua.create_function(|lua, action: NumArg| {
+            let action = slot_arg(lua, action, "Usage: IsAttackAction(slot)")?;
             Ok(live_flag(
                 lua,
                 action,
@@ -637,7 +661,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     // takes reagents, read at the call.
     g.set(
         "IsConsumableAction",
-        lua.create_function(|lua, action: u32| {
+        lua.create_function(|lua, action: NumArg| {
+            let action = slot_arg(lua, action, "Usage: IsConsumableAction(slot)")?;
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
@@ -648,7 +673,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "IsStackableAction",
         lua.create_function(|lua, slot: Value| {
-            let slot = super::binding_abi::number_arg(lua, slot, "Usage: IsStackableAction(slot)")?;
+            let slot = super::binding_abi::ftol_arg(lua, slot, "Usage: IsStackableAction(slot)")?;
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
@@ -659,7 +684,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     g.set(
         "IsEquippedAction",
-        lua.create_function(|lua, action: u32| {
+        lua.create_function(|lua, action: NumArg| {
+            let action = slot_arg(lua, action, "Usage: IsEquippedAction(slot)")?;
             Ok(live_flag(
                 lua,
                 action,
@@ -674,7 +700,10 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     // replay the sweep and its finish flash.
     g.set(
         "GetActionCooldown",
-        lua.create_function(|lua, action: u32| Ok(cooldown(lua, action)))?,
+        lua.create_function(|lua, action: NumArg| {
+            let action = slot_arg(lua, action, "Usage: GetActionCooldown(slot)")?;
+            Ok(cooldown(lua, action))
+        })?,
     )?;
 
     Ok(())
@@ -694,6 +723,7 @@ mod tests {
             use crate::script::{MacroBinding, MacroState, MacroView, PetBookState, SpellSlotView};
             let mut s = UiScript::new().unwrap();
             let _book = s.set_pet_book(PetBookState {
+                unlisted: Vec::new(),
                 token: Some("PET".into()),
                 slots: vec![SpellSlotView {
                     spell_id: 3009, // Claw
@@ -754,6 +784,7 @@ mod tests {
                 assert_eq!(ask(&s, n), (2, None, None), "slot {n}");
             }
             let _book = s.set_pet_book(PetBookState {
+                unlisted: Vec::new(),
                 token: Some("PET".into()),
                 slots: vec![SpellSlotView {
                     spell_id: 3009,

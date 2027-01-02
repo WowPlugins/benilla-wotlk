@@ -70,8 +70,10 @@ pub struct EditBoxState {
     /// `countInvisibleLetters` (bit 5): `maxLetters` and `GetNumLetters` count every character of
     /// the raw text, escapes included, instead of the visible letters.
     pub count_invisible_letters: bool,
-    /// `maxLetters` (`E+0x2c8`), 0 for unlimited.
-    pub max_letters: usize,
+    /// `maxLetters` (`E+0x2c8`), a signed dword as `SetMaxLetters` and the loader store it: 0 is
+    /// unlimited. A negative cap is unlimited too, Benilla's choice: the reference's trim
+    /// (`0x965b1a`..`0x965c09`) trims toward it and never ends.
+    pub max_letters: i32,
     /// `maxBytes` (`E+0x2c4`); the client's `-1`, unlimited, is `None`.
     pub max_bytes: Option<usize>,
     /// The implicit FontString the text renders through (`E+0x2b0`).
@@ -227,6 +229,16 @@ impl Default for EditBoxState {
 }
 
 impl EditBoxState {
+    /// The history cap's store (`0x966fd0`), shared by `SetHistoryLines` and the XML
+    /// `historyLines`: keeps at most `n` lines, dropping the oldest; 0 keeps none.
+    pub fn set_history_lines(&mut self, n: usize) {
+        self.history_max = n;
+        let over = self.history.len().saturating_sub(self.history_max);
+        if over > 0 {
+            self.history.drain(..over);
+        }
+    }
+
     /// `AddHistoryLine`: append the line, dropping the oldest past the cap, and end any browse.
     pub fn add_history_line(&mut self, line: &str) {
         if self.history_max == 0 || line.is_empty() {
@@ -990,15 +1002,16 @@ impl EditBoxState {
                 self.text.pop();
             }
         }
-        if self.max_letters > 0 {
+        // 0 is no cap, and a negative one too (Benilla's choice, see the field).
+        if let Some(max_letters) = usize::try_from(self.max_letters).ok().filter(|&m| m > 0) {
             // Each pass deletes as many Backspace steps (links atomic) as there are letters over the
             // cap, then re-counts (`0x965ba3`), so a link at the end goes with the letters before it.
             loop {
                 let letters = self.num_letters();
-                if letters <= self.max_letters {
+                if letters <= max_letters {
                     break;
                 }
-                let excess = (letters - self.max_letters) as isize;
+                let excess = (letters - max_letters) as isize;
                 let map = crate::markup::ClassMap::new(&self.text);
                 let cut = map.advance(self.text.len(), -excess, true);
                 if cut >= self.text.len() {

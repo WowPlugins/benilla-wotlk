@@ -22,7 +22,7 @@ pub(crate) const SCALE_STEPS: [f32; 3] = [0.8, 1.0, 1.25];
 
 /// The UI scale steps the settings screen's own row picks between. Index 0 is `None` — the
 /// client's own rule (auto screen-size scale) stands; the rest pin the UI parent's scale
-/// ([`crate::ui_script::UiScaleSetting`]), a phone's answer to dialogs laid out for a monitor.
+/// ([`crate::ui_host::script::UiScaleSetting`]), a phone's answer to dialogs laid out for a monitor.
 pub(crate) const UI_SCALE_STEPS: [Option<f32>; 5] = [None, Some(0.8), Some(1.0), Some(1.25), Some(1.5)];
 
 /// The dialogue-text steps the settings screen's text row picks between: the multiplier on the
@@ -52,7 +52,7 @@ impl Plugin for UiPrefsPlugin {
                 // other hands: the arbiter's drag and the panel's taps write the prefs, the pass
                 // and the tradeskill drain run the frame's Lua. The pin reads whatever the frame
                 // settled on, so one declared edge after the whole set, not one per member.
-                .after(crate::ui_script::UiPress),
+                .after(crate::ui_host::script::UiPress),
         );
     }
 }
@@ -123,7 +123,7 @@ impl UiPrefs {
     }
 
     /// Applies one line of [`Self::to_text`]. The address carries no whitespace
-    /// ([`crate::realmlist::normalize`] rejects it), so a two-token split is the whole line.
+    /// ([`crate::glue::realmlist::normalize`] rejects it), so a two-token split is the whole line.
     pub(crate) fn apply_line(&mut self, line: &str) {
         let Some((key, rest)) = line.split_once(' ') else {
             return;
@@ -199,11 +199,11 @@ impl UiPrefs {
     }
 }
 
-/// Writes the pinned UI scale into the cvar resource ([`crate::ui_script::UiScaleSetting`]):
+/// Writes the pinned UI scale into the cvar resource ([`crate::ui_host::script::UiScaleSetting`]):
 /// `useUiScale` on and the row's value in, the client's own scale rule otherwise. A frame's
 /// `Option`-guarded compare-and-set — the row lands the moment the panel closes, and the env
 /// pin (`$WOW_UI_SCALE`) keeps outranking everything by never being touched.
-fn apply_ui_scale(prefs: Res<UiPrefs>, mut setting: Option<ResMut<crate::ui_script::UiScaleSetting>>) {
+fn apply_ui_scale(prefs: Res<UiPrefs>, mut setting: Option<ResMut<crate::ui_host::script::UiScaleSetting>>) {
     let Some(v) = prefs.ui_scale else {
         return;
     };

@@ -17,7 +17,7 @@ use benilla_movement::floor::{self, Floor};
 use crate::terrain_stream::{
     area_id_under, ground_effect_under, terrain_height_under, TerrainStreamer, WorldFacets,
 };
-use crate::wmo_portal::{indoors_at, WmoPortalInstance};
+use crate::wmo_portal::{indoors_at, LinkCast, LinkClaim, LinkPose, WmoPortalInstance, WmoRoom};
 
 /// The MCNK heightfield alone, for a per-step caller the full query param would weigh down.
 #[derive(bevy::ecs::system::SystemParam)]
@@ -39,6 +39,7 @@ impl TerrainHeight<'_> {
 pub(crate) struct SurfaceUnderfoot<'w, 's> {
     wmos: Res<'w, Assets<WmoModel>>,
     instances: Query<'w, 's, &'static WmoPortalInstance>,
+    links: LinkCast<'w, 's>,
     streamer: Res<'w, TerrainStreamer>,
     adt_tiles: Res<'w, Assets<AdtTile>>,
     /// The map's WMOs, the game objects' among them.
@@ -61,14 +62,32 @@ impl SurfaceUnderfoot<'_, '_> {
         }
     }
 
+    /// The group a unit linked from `mid`, half its height up, stands in, interior or exterior
+    /// (`0x7a17e0`); `None` on the terrain.
+    pub(crate) fn standing_room(&self, mid: Vec3) -> Option<WmoRoom> {
+        self.links
+            .at(LinkPose::unit(mid))
+            .standing()
+            .map(LinkClaim::place)
+    }
+
+    /// The room a unit linked from `mid` is in: [`Self::standing_room`] where that group is an
+    /// interior (`0x7a14ce`).
+    pub(crate) fn interior_room(&self, mid: Vec3) -> Option<WmoRoom> {
+        self.links
+            .at(LinkPose::unit(mid))
+            .standing()
+            .filter(|c| !c.exterior)
+            .map(LinkClaim::place)
+    }
+
     /// The MCNK `areaId` under `pos` (Bevy space), without the WMO claim that the player's own
     /// [`crate::terrain_stream::CurrentArea`] includes.
     pub fn area_id_under(&self, pos: Vec3) -> Option<u32> {
         area_id_under(&self.streamer, &self.adt_tiles, pos)
     }
 
-    /// The MCNK heightfield's height under `pos` (Bevy space), `None` off the streamed set; not
-    /// the physics trimesh, which may differ.
+    /// The MCNK heightfield's height under `pos` (Bevy space), `None` off the streamed set.
     pub fn terrain_height_under(&self, pos: Vec3) -> Option<f32> {
         terrain_height_under(&self.streamer, &self.adt_tiles, pos)
     }

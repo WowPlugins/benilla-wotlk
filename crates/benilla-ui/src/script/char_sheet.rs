@@ -8,8 +8,8 @@ use mlua::{Lua, Value};
 
 use super::char_stats::UnitCombatStats;
 
-/// The 25 combat ratings; a 1-based index past them raises (`0x60ddb0`, `cmp 0x18`).
-const COMBAT_RATINGS: i64 = 25;
+/// The 25 combat ratings; a 1-based index past them raises (`0x60ddb0`, `cmp 0x19`).
+const COMBAT_RATINGS: u32 = 25;
 
 /// Our own wording for the reference's raises; its strings are not carried.
 const RATING_INDEX_ERROR: &str = "rating index must be 1 .. 25";
@@ -48,24 +48,26 @@ fn unit_stats<T>(lua: &Lua, token: &str, absent: T, f: impl FnOnce(&UnitCombatSt
     absent
 }
 
-/// A 1-based rating index as `GetCombatRating` takes it: a number rounded by `fistp`, then range
-/// checked; anything else raises.
+/// A 1-based rating index as `GetCombatRating`, `GetCombatRatingBonus` and
+/// `GetMaxCombatRatingBonus` take it (`0x60ddfc`, `0x60debc`, `0x60830b`): `is-number`, then the
+/// inline cast under the chop control word (truncation, the qword's low dword), 1 off and an
+/// unsigned test against the count; anything else raises.
 fn rating_index(lua: &Lua, v: Value) -> mlua::Result<usize> {
-    let n = lua
-        .coerce_number(v)?
+    let n = super::binding_abi::number_of(lua, v)?
         .ok_or_else(|| mlua::Error::runtime(RATING_INDEX_ERROR))?;
-    let i = n.round_ties_even() as i64 - 1;
-    if !(0..COMBAT_RATINGS).contains(&i) {
+    let i = super::binding_abi::chop(n).wrapping_sub(1) as u32;
+    if i >= COMBAT_RATINGS {
         return Err(mlua::Error::runtime(RATING_INDEX_ERROR));
     }
     Ok(i as usize)
 }
 
-/// A 1-based school as `GetSpellCritChance` takes it: `lua_tonumber` then `_ftol2` (`0x88b9c0`),
-/// so a non-number is school 0 and raises.
+/// A 1-based school as `GetSpellCritChance` takes it: `lua_tonumber` then `_ftol2` (`0x88b9c0`,
+/// called at `0x60e2a3` and `0x60e324`) less one, checked unsigned against 6, so a non-number is
+/// school 0 and raises, and so do NaN and anything past the i32 range.
 fn school_index(lua: &Lua, v: Value) -> mlua::Result<usize> {
     let n = lua.coerce_number(v)?.unwrap_or(0.0);
-    let i = n as i64 - 1;
+    let i = i64::from(super::binding_abi::ftol(n)) - 1;
     if !(0..7).contains(&i) {
         return Err(mlua::Error::runtime(SCHOOL_ERROR));
     }
@@ -74,23 +76,25 @@ fn school_index(lua: &Lua, v: Value) -> mlua::Result<usize> {
 
 /// The player's attack power from a stat (`0x6d7070`): strength gives two attack power per point
 /// past 10, or one for a class whose damage bonus stat is agility; agility gives one per point past
-/// 10 to that class, plus the whole value in a form with flag `0x20`.
+/// 10 to that class, plus the whole value in a form with flag `0x20`. The sums are the reference's
+/// 32-bit ones, which wrap (`lea eax,[ebx-0xa]` `0x6d70ae`, `lea esi,[eax+eax]` `0x6d70cb`,
+/// `add esi,ebx` `0x6d710e`).
 fn attack_power_for_stat(s: &UnitCombatStats, stat: i32, value: i32) -> i32 {
     let Some(bonus_stat) = s.damage_bonus_stat else {
         return 0;
     };
     let agility_class = bonus_stat == 1;
-    let past_ten = (value - 10).max(0);
+    let past_ten = value.wrapping_sub(10).max(0);
     match stat {
         0 if agility_class => past_ten,
-        0 => past_ten * 2,
+        0 => past_ten.wrapping_mul(2),
         1 => {
             let base = if agility_class { past_ten } else { 0 };
-            base + if s.form_agility_attack_power {
+            base.wrapping_add(if s.form_agility_attack_power {
                 value
             } else {
                 0
-            }
+            })
         }
         _ => 0,
     }
@@ -262,8 +266,14 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             else {
                 return Err(mlua::Error::runtime(STAT_ERROR));
             };
+            // Each `_ftol2` (`0x60e5c6`, `0x60e5db`): NaN or past the i32 range is
+            // `0x8000_0000`; the stat less one wraps.
+            let (stat, value) = (
+                super::binding_abi::ftol(stat).wrapping_sub(1),
+                super::binding_abi::ftol(value),
+            );
             Ok(player_stats(lua, 0, |s| {
-                i64::from(attack_power_for_stat(s, stat as i32 - 1, value as i32))
+                i64::from(attack_power_for_stat(s, stat, value))
             }))
         })?,
     )?;
@@ -379,8 +389,8 @@ mod tests {
         let mut s = UiScript::new().unwrap();
         s.set_player_combat_stats(Some(sheet()));
         assert_eq!(s.eval::<i64>("return GetCombatRating(6)").unwrap(), 18);
-        // The index rounds to nearest: 5.6 is rating 6.
-        assert_eq!(s.eval::<i64>("return GetCombatRating(5.6)").unwrap(), 18);
+        // The index is chopped (`0x60ddfc`): 6.7 is rating 6.
+        assert_eq!(s.eval::<i64>("return GetCombatRating(6.7)").unwrap(), 18);
         assert_eq!(
             s.eval::<f64>("return GetCombatRatingBonus(6)").unwrap(),
             0.5
@@ -496,6 +506,82 @@ mod tests {
             -1.0
         );
         assert!(s.eval::<f64>("return GetMaxCombatRatingBonus(16)").unwrap() > 0.0);
+    }
+
+    /// Both arguments are `_ftol2` (`0x60e5c6`, `0x60e5db`), NaN and anything past the i32 range
+    /// `0x8000_0000`, and the sums wrap as the reference's 32-bit ones do (`0x6d70ae`,
+    /// `0x6d70cb`): value -2^31 less 10 is 2^31 - 10 and twice that is -20. The old saturating
+    /// casts overflowed there, and read NaN as 0.
+    #[test]
+    fn attack_power_for_stat_takes_12340s_ftol_and_wraps() {
+        let mut s = UiScript::new().unwrap();
+        s.set_player_combat_stats(Some(sheet()));
+        for (args, want) in [
+            ("1, 50", 80),
+            ("'0x1', '60'", 100),
+            ("1.9, 50.9", 80),
+            ("1, 2 ^ 31", -20),
+            ("1, 2 ^ 40", -20),
+            ("1, 0 / 0", -20),
+            ("1, 2e9", -294_967_316),
+            ("2 ^ 32 + 1, 50", 0),
+            ("-2 ^ 31 - 5, 50", 0),
+            ("0 / 0, 50", 0),
+        ] {
+            assert_eq!(
+                s.eval::<i64>(&format!("return GetAttackPowerForStat({args})"))
+                    .unwrap_or_else(|e| panic!("GetAttackPowerForStat({args}): {e}")),
+                want,
+                "GetAttackPowerForStat({args})"
+            );
+        }
+        let cat = UnitCombatStats {
+            damage_bonus_stat: Some(0),
+            form_agility_attack_power: true,
+            ..Default::default()
+        };
+        assert_eq!(attack_power_for_stat(&cat, 1, i32::MIN), i32::MIN);
+        // An agility class in the form: the points past 10 plus the whole value, a 32-bit sum
+        // (`add esi,ebx` `0x6d710e`) that wraps: 2^31 - 11 + 2^31 - 1 is -12.
+        let agility_form = UnitCombatStats {
+            damage_bonus_stat: Some(1),
+            form_agility_attack_power: true,
+            ..Default::default()
+        };
+        assert_eq!(attack_power_for_stat(&agility_form, 1, i32::MAX), -12);
+    }
+
+    /// The school is `_ftol2` less one (`0x60e2a3`, `0x60e324`), checked unsigned against 6: NaN
+    /// and every number past the i32 range raise, -2^63 and below as well, where a 64-bit
+    /// truncation less one overflowed.
+    #[test]
+    fn the_spell_school_takes_12340s_ftol() {
+        let mut s = UiScript::new().unwrap();
+        s.set_player_combat_stats(Some(sheet()));
+        assert_eq!(
+            s.eval::<f64>("return GetSpellCritChance(2.9)").unwrap(),
+            6.75
+        );
+        assert_eq!(
+            s.eval::<i64>("return GetSpellBonusDamage('3')").unwrap(),
+            120
+        );
+        for arg in [
+            "-1 / 0",
+            "-2 ^ 63",
+            "-1e19",
+            "1 / 0",
+            "0 / 0",
+            "2 ^ 32 + 2",
+            "-2 ^ 32 + 2",
+        ] {
+            for f in ["GetSpellCritChance", "GetSpellBonusDamage"] {
+                assert!(
+                    s.eval::<f64>(&format!("return {f}({arg})")).is_err(),
+                    "{f}({arg})"
+                );
+            }
+        }
     }
 
     #[test]

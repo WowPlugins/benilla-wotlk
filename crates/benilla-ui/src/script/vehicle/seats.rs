@@ -4,9 +4,10 @@
 //! `CanEjectPassengerFromSeat` (`0x613d20`) and `EjectPassengerFromSeat` (`0x613e10`); and the seat
 //! indicator's `GetVehicleUIIndicator` (`0x614e60`) and `GetVehicleUIIndicatorSeat` (`0x614ef0`).
 
+use crate::script::model_ref_of;
 use mlua::{Lua, MultiValue, Value};
 
-use super::super::binding_abi::{number_arg, optional_string};
+use super::super::binding_abi::{ftol, ftol_arg, optional_string};
 
 /// One virtual seat (`0x757550`): the vehicle holding it, its slot there, and its occupant.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -97,7 +98,7 @@ impl super::super::UiScript {
 /// The root vehicle of the unit `token` names (`0x74c650` with no stop) and its seats.
 fn tree_of(lua: &Lua, token: &Value) -> Option<(u64, VehicleTree)> {
     let token = optional_string(lua, token)?;
-    let model = model_of(lua);
+    let model = model_ref_of(lua);
     let guid = model.unit(&token)?.guid;
     super::read(&model, |v| {
         let root = v.root(guid)?;
@@ -119,11 +120,6 @@ fn seat_flag_set(v: &dyn super::VehicleRead, flags: u32) -> bool {
     v.input_seat_flags().is_some_and(|f| f & flags != 0)
 }
 
-fn model_of(lua: &Lua) -> mlua::AppDataRef<'_, super::super::ModelCell> {
-    lua.app_data_ref::<super::super::ModelCell>()
-        .expect("model app_data")
-}
-
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     let g = lua.globals();
     // `UnitVehicleSeatCount`: the root's count, 0 for none.
@@ -139,7 +135,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "UnitVehicleSeatInfo",
         lua.create_function(move |lua, (token, index): (Value, Value)| {
-            let index = lua.coerce_number(index)?.unwrap_or(0.0) as i32 - 1;
+            // A bare `lua_tonumber`, then `_ftol2` less one (`0x613913`), an i32 that wraps.
+            let index = ftol(lua.coerce_number(index)?.unwrap_or(0.0)).wrapping_sub(1);
             let Some((root, tree)) = tree_of(lua, &token) else {
                 return Ok(MultiValue::new());
             };
@@ -179,7 +176,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 return Ok(());
             };
             let target = {
-                let model = model_of(lua);
+                let model = model_ref_of(lua);
                 let guid = model.unit(&token).map(|u| u.guid);
                 let player = model.player_guid();
                 super::read(&model, |v| {
@@ -187,7 +184,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                         .player_vehicle()
                         .filter(|_| guid == Some(player) && player != 0)?;
                     let root = v.root(vehicle)?;
-                    let at = usize::try_from((index - 1.0) as i32).ok()?;
+                    // `_ftol2` less one (`0x613a03`): NaN is `0x7fff_ffff`, no seat.
+                    let at = usize::try_from(ftol(index).wrapping_sub(1)).ok()?;
                     v.tree(root)?
                         .seats
                         .get(at)
@@ -267,7 +265,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "CanEjectPassengerFromSeat",
         lua.create_function(move |lua, index: Value| {
-            let index = number_arg(lua, index, "Usage: CanEjectPassengerFromSeat(seatIndex)")?;
+            let index = ftol_arg(lua, index, "Usage: CanEjectPassengerFromSeat(seatIndex)")?;
             Ok(super::read_in(lua, |v| {
                 mover_seat(v, index)
                     .is_some_and(|s| s.occupant != 0 && s.under_mover && s.flags_b & 0x20 != 0)
@@ -279,7 +277,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "EjectPassengerFromSeat",
         lua.create_function(move |lua, index: Value| {
-            let index = number_arg(lua, index, "Usage: EjectPassengerFromSeat(seatIndex)")?;
+            let index = ftol_arg(lua, index, "Usage: EjectPassengerFromSeat(seatIndex)")?;
             let occupant = super::read_in(lua, |v| {
                 mover_seat(v, index).map(|s| s.occupant).filter(|&o| o != 0)
             });
@@ -293,7 +291,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "GetVehicleUIIndicator",
         lua.create_function(move |lua, id: Value| {
-            let id = number_arg(lua, id, "Usage: GetVehicleUIIndicator(indicatorID)")?;
+            let id = ftol_arg(lua, id, "Usage: GetVehicleUIIndicator(indicatorID)")?;
             let Some(ind) = u32::try_from(id)
                 .ok()
                 .and_then(|id| super::read_in(lua, |v| v.indicator(id)))
@@ -311,8 +309,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "GetVehicleUIIndicatorSeat",
         lua.create_function(move |lua, (id, index): (Value, Value)| {
             const USAGE: &str = "Usage: GetVehicleUIIndicatorSeat(indicatorID, indicatorSeatIndex)";
-            let id = number_arg(lua, id, USAGE)?;
-            let index = number_arg(lua, index, USAGE)?;
+            let id = ftol_arg(lua, id, USAGE)?;
+            let index = ftol_arg(lua, index, USAGE)?;
             let seat = u32::try_from(id)
                 .ok()
                 .and_then(|id| super::read_in(lua, |v| v.indicator(id)))
@@ -454,6 +452,50 @@ mod tests {
         assert!(s.eval::<bool>("return CanSwitchVehicleSeat()").unwrap());
         s.run("UnitSwitchToVehicleSeat('player', 3); UnitSwitchToVehicleSeat('player', 2)")
             .unwrap();
+        assert_eq!(
+            s.take_vehicle_requests(),
+            [VehicleRequest::SwitchSeat {
+                vehicle: TURRET,
+                seat: 0
+            }]
+        );
+    }
+
+    /// Both seat indexes are `_ftol2` less one, an i32 that wraps (`0x613913`, `0x613a03`): NaN
+    /// and every number past the i32 range are `0x7fff_ffff`, no seat. A number below -2^31 is
+    /// no seat either, where the old saturating cast less one overflowed, and NaN is no seat
+    /// to switch to, where `NaN - 1.0` cast to 0 named the first.
+    #[test]
+    fn the_seat_indexes_take_12340s_ftol() {
+        let mut s = script();
+        let arity = |s: &UiScript, i: &str| {
+            s.eval::<i64>(&format!(
+                "return select('#', UnitVehicleSeatInfo('vehicle', {i}))"
+            ))
+            .unwrap_or_else(|e| panic!("UnitVehicleSeatInfo('vehicle', {i}): {e}"))
+        };
+        for (i, want) in [
+            ("1.9", 5),
+            ("'0x2'", 5),
+            ("2 ^ 32 + 1", 0),
+            ("-2 ^ 32", 0),
+            ("-2 ^ 31 - 1", 0),
+            ("0 / 0", 0),
+        ] {
+            assert_eq!(arity(&s, i), want, "UnitVehicleSeatInfo('vehicle', {i})");
+        }
+        // The free turret seat first, so that seat 1 is one to switch to.
+        let mut view = s.fixture_vehicles();
+        view.trees.get_mut(&TANK).unwrap().seats.swap(0, 1);
+        s.set_vehicles(view);
+        s.run(
+            "UnitSwitchToVehicleSeat('player', 0 / 0) \
+             UnitSwitchToVehicleSeat('player', 2 ^ 32 + 1) \
+             UnitSwitchToVehicleSeat('player', -2 ^ 32 + 1)",
+        )
+        .unwrap();
+        assert!(s.take_vehicle_requests().is_empty());
+        s.run("UnitSwitchToVehicleSeat('player', 1.9)").unwrap();
         assert_eq!(
             s.take_vehicle_requests(),
             [VehicleRequest::SwitchSeat {

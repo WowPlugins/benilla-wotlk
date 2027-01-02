@@ -20,8 +20,9 @@ use crossbeam_channel::{Receiver, Sender};
 use num_bigint::BigUint;
 use sha1::{Digest, Sha1};
 
-use super::{run, writer_loop, Cycle, LoginRequest, Parks, PingClock, WriterSwap};
-use crate::net::{CharRequest, ClientCommand, ParkRequest, ParkSender, RealmRequest};
+use super::run;
+use benilla_session::net::io::{writer_loop, Cycle, LoginRequest, Parks, PingClock, WriterSwap};
+use benilla_session::net::{CharRequest, ClientCommand, ParkRequest, ParkSender, RealmRequest};
 
 pub(crate) const USER: &str = "empty";
 pub(crate) const PASS: &str = "secret";
@@ -68,6 +69,9 @@ pub(crate) struct FakeRealm {
     pub(crate) address: String,
     pub(crate) realm_type: u8,
     pub(crate) flags: u8,
+    pub(crate) lock: u8,
+    /// Major, minor, patch and build, sent for a realm flagged `0x04`.
+    pub(crate) build: ([u8; 3], u16),
     pub(crate) characters: u8,
     pub(crate) category: u8,
 }
@@ -80,6 +84,8 @@ impl FakeRealm {
             address: address.into(),
             realm_type: 0,
             flags: 0,
+            lock: 0,
+            build: ([0; 3], 0),
             characters: 0,
             category: 1,
         }
@@ -228,11 +234,15 @@ fn serve_realmd(
         let mut records = Vec::new();
         for (i, r) in realms.iter().enumerate() {
             // realm_type, locked, flags
-            records.extend_from_slice(&[r.realm_type, 0, r.flags]);
+            records.extend_from_slice(&[r.realm_type, r.lock, r.flags]);
             records.extend_from_slice(format!("{}\0{}\0", r.name, r.address).as_bytes());
             records.extend_from_slice(&1f32.to_le_bytes()); // population
                                                             // characters, category, id
             records.extend_from_slice(&[r.characters, r.category, i as u8 + 1]);
+            if r.flags & 0x04 != 0 {
+                records.extend_from_slice(&r.build.0);
+                records.extend_from_slice(&r.build.1.to_le_bytes());
+            }
         }
         let mut list = vec![0x10];
         list.extend_from_slice(&((4 + 2 + records.len() + 2) as u16).to_le_bytes());
@@ -349,10 +359,17 @@ pub(crate) struct World {
     refuse: Arc<AtomicBool>,
     /// Packets sent right behind `SMSG_LOGOUT_COMPLETE`, as the world session leaves them in flight.
     trail: Trail,
+    /// The `SMSG_ADDON_INFO` body sent behind each authentication, once set.
+    addon_info: Arc<Mutex<Option<Vec<u8>>>>,
     open: Arc<AtomicUsize>,
 }
 
 impl World {
+    /// Answer the addon block with this `SMSG_ADDON_INFO` from now on.
+    pub(crate) fn answer_addons_with(&self, body: Vec<u8>) {
+        *self.addon_info.lock().unwrap() = Some(body);
+    }
+
     /// The characters the account holds from now on.
     pub(crate) fn set_roster(&self, characters: &[benilla_protocol::Character]) {
         *self.rosters.lock().unwrap() = vec![char_enum_body(characters)];
@@ -450,6 +467,8 @@ pub(crate) fn world(listener: TcpListener, keys: Receiver<Key>) -> World {
     let refuse_flag = Arc::clone(&refuse);
     let trail: Trail = Arc::default();
     let trailing = Arc::clone(&trail);
+    let addon_info: Arc<Mutex<Option<Vec<u8>>>> = Arc::default();
+    let addon_reply = Arc::clone(&addon_info);
     let open = Arc::new(AtomicUsize::new(0));
     let sessions = Arc::clone(&open);
     thread::spawn(move || {
@@ -480,6 +499,9 @@ pub(crate) fn world(listener: TcpListener, keys: Receiver<Key>) -> World {
             let mut ok = vec![messages::AUTH_OK];
             ok.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
             send(&mut s, Some(&mut crypto), opcode::SMSG_AUTH_RESPONSE, &ok);
+            if let Some(body) = addon_reply.lock().unwrap().as_ref() {
+                send(&mut s, Some(&mut crypto), opcode::SMSG_ADDON_INFO, body);
+            }
             let log = Arc::clone(&log);
             let packet_log = Arc::clone(&packet_log);
             let roster_bodies = Arc::clone(&roster_bodies);
@@ -568,6 +590,7 @@ pub(crate) fn world(listener: TcpListener, keys: Receiver<Key>) -> World {
         cut,
         refuse,
         trail,
+        addon_info,
         open,
     }
 }

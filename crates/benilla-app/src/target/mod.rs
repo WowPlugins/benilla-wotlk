@@ -5,10 +5,10 @@
 
 use bevy::prelude::*;
 
-use crate::creature_anim::Engaged;
-use crate::net::{ClientCommand, Guid, NetCommands, ObjectStore, SelfPlayer};
-use crate::ui_script::InspectMode;
+use crate::ui_host::script::InspectMode;
+use crate::units::creature_anim::Engaged;
 use benilla_assets::AssetSet;
+use benilla_session::net::{ClientCommand, Guid, NetCommands, ObjectStore, SelfPlayer};
 use benilla_world::interact::{WorldClick, WorldRightClick};
 
 mod by_name;
@@ -52,8 +52,8 @@ pub(crate) use script::ScriptSelect;
 #[derive(bevy::ecs::system::SystemParam)]
 pub(crate) struct ReactionInputs<'w> {
     pub(crate) factions: Option<Res<'w, Factions>>,
-    pub(crate) reputations: Res<'w, crate::net::Reputations>,
-    group: Option<Res<'w, crate::ui_party::GroupState>>,
+    pub(crate) reputations: Res<'w, benilla_session::net::Reputations>,
+    group: Option<Res<'w, crate::windows::party::GroupState>>,
 }
 
 impl ReactionInputs<'_> {
@@ -77,7 +77,7 @@ pub(crate) use price_discount::vendor_price_discount;
 pub(crate) use price_discount::{human_warrior_fields, stormwind_fixture, HUMAN_WARRIOR};
 pub(crate) use relations::{
     can_assist, can_assist_dir, can_attack, can_interact, corpse_friendly, highlight_variant,
-    is_friendly, is_possessed_by, selection_color, selection_color_unheld, Assist,
+    is_friendly, is_possessed_by, pair_can, selection_color, selection_color_unheld, Assist,
     UNIT_FLAG_POSSESSED,
 };
 // The attack validator's target half, run in the call that asks, for the player's Attack and the
@@ -92,8 +92,8 @@ pub(crate) use scan::{
 };
 // The chat layer's by-name asks (`/target`, `/assist`).
 pub(crate) use by_name::{
-    arm_follow, emote_name_match, resolve_interact_unit, AssistRequest, FollowArm, InteractResolve,
-    Match as NameMatch, PlayerLookup, TargetByNameRequest, FOLLOW_TOO_FAR,
+    emote_name_match, follow_gate, resolve_interact_unit, start_follow, AssistRequest, FollowGate,
+    InteractResolve, Match as NameMatch, PlayerLookup, TargetByNameRequest, FOLLOW_TOO_FAR,
 };
 // The one selection-set path, for the loot response's select.
 pub(crate) use by_name::SelectCommit;
@@ -110,7 +110,7 @@ pub(crate) use ring::{
 pub(crate) use highlight::UnitHighlights;
 
 pub use click::Interact;
-pub(crate) use click::{deselect_guid_now, right_click_entity_in_call, DeselectGuid};
+pub(crate) use click::{deselect_guid_now, right_click_entity_in_call};
 pub(crate) use script::clear_target_in_world;
 
 /// Our target, set the instant we click, as the 1.12 client does without waiting for the server,
@@ -175,8 +175,10 @@ pub(crate) struct WorldFrameRelative(pub(crate) bool);
 
 /// The world frame dies with the world (`0x4fa3b3`), and the next one's create starts its relative
 /// bit clear (`0x4facd1`).
-fn clear_world_frame_relative(mut relative: ResMut<WorldFrameRelative>) {
-    relative.0 = false;
+pub(crate) fn clear_world_frame_relative(world: &mut World) {
+    if let Some(mut relative) = world.get_resource_mut::<WorldFrameRelative>() {
+        relative.0 = false;
+    }
 }
 
 /// Whether the world frame holds the mouse focus this layer update (`0x4fa091`, `0x4fa094`), read
@@ -220,8 +222,9 @@ pub(crate) struct PickOcclusion {
     pub(crate) point: Option<Vec3>,
     /// The cursor ray's direction, which a right-click on the sky walks along.
     pub(crate) ray: Option<Dir3>,
-    /// A GameObject hull nearer than `point`, traced only while a location is wanted: the ground
-    /// leg's trace takes GameObject meshes and the world leg's does not (`0x4f9b5c`, `0x7a2a5e`).
+    /// What the ground leg meets on the way to `point`, traced only while a location is wanted: it
+    /// takes the hulls and the faces that only collide, which the world leg does not (`0x4f9b5c`,
+    /// `0x7a2a5e`).
     pub(crate) object_ground: Option<ObjectGround>,
 }
 
@@ -237,7 +240,7 @@ impl Default for PickOcclusion {
 }
 
 impl PickOcclusion {
-    /// The location pick's point: a GameObject hull before the world.
+    /// The location pick's point: the ground leg's before the world's.
     pub(crate) fn ground_point(&self) -> Option<Vec3> {
         self.object_ground.map(|g| g.point).or(self.point)
     }
@@ -259,7 +262,7 @@ impl PickOcclusion {
     }
 }
 
-/// The ground leg's GameObject hit ([`PickOcclusion::object_ground`]).
+/// The ground leg's hit ([`PickOcclusion::object_ground`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ObjectGround {
     pub(crate) point: Vec3,
@@ -296,7 +299,9 @@ pub(crate) struct PressPick {
 impl PressPick {
     /// Whether the press was an Attack-cursor press, for the reference's new-target validation.
     pub(crate) fn attack(&self) -> bool {
-        self.cursor.kind == cursor_mode::CursorKind::Attack
+        self.attack_fork
+            .1
+            .unwrap_or(self.cursor.kind == cursor_mode::CursorKind::Attack)
     }
 
     /// The hit kind the click switches on ([`world_pick`]).
@@ -446,7 +451,7 @@ impl Default for SelectionCircle {
 
 /// The targeting rows' change callback: five flags.
 pub(crate) fn on_cvar(
-    ev: On<crate::cvars::CvarChanged>,
+    ev: On<crate::host::cvars::CvarChanged>,
     mut click: ResMut<ClickConfig>,
     mut assist: ResMut<AssistAttack>,
     mut stop: ResMut<StopAttackOnTargetChange>,
@@ -467,7 +472,7 @@ pub(crate) fn on_cvar(
 pub(crate) fn attack_probe_systems(app: &mut App) {
     app.add_message::<AttackNearestRequest>().add_systems(
         Update,
-        crate::ui_action::attack_nearest_probe
+        crate::windows::action::attack_nearest_probe
             .after(script::assist_requests)
             .before(flash::drive_flash)
             .in_set(TargetUpdate),
@@ -500,10 +505,6 @@ impl Plugin for TargetPlugin {
             .init_resource::<FocusFrameUnit>()
             .init_resource::<WorldFrameFocus>()
             .init_resource::<WorldFrameRelative>()
-            .add_systems(
-                OnExit(crate::char_select::ClientState::InWorld),
-                clear_world_frame_relative,
-            )
             .init_resource::<ReticleCell>()
             .init_resource::<MouseoverGuid>()
             .init_resource::<HoveredObject>()
@@ -520,18 +521,7 @@ impl Plugin for TargetPlugin {
             .add_message::<WorldDropClick>()
             .add_message::<TargetByNameRequest>()
             .add_message::<AssistRequest>()
-            .add_message::<click::DeselectGuid>()
-            .add_message::<click::ArrivalAttack>()
             .add_message::<Interact>()
-            .add_message::<stone::MeetingStoneUse>()
-            // At the end of the target chain, which writes the stone's use, so it leaves on the
-            // click's own frame.
-            .add_systems(
-                Update,
-                stone::drain_meeting_stone_uses
-                    .in_set(TargetUpdate)
-                    .after(ring::update_ring),
-            )
             .add_systems(
                 Startup,
                 (
@@ -574,23 +564,15 @@ impl Plugin for TargetPlugin {
                 (
                     // The verb a walk owes runs at its stop, then a crate's interaction.
                     (click::act_on_arrival, click::act_on_interact).chain(),
-                    // The loot close's guid-scoped deselect.
-                    click::clear_target_requests,
                     // The chat layer's by-name asks: `/target` and `/assist` commit through
                     // `scan::commit`.
                     (script::target_by_name_requests, script::assist_requests).chain(),
                     // The TAB keys and ATTACKTARGET run their bodies' `TargetNearestEnemy` and
                     // `AttackTarget` as script calls.
                     flash::drive_flash,
-                    // The last-enemy stamp before the ring's death-clear, so a hostile that dies
-                    // selected is still remembered (the reference's `TargetLastEnemy` has no
-                    // liveness gate).
-                    (
-                        scan::remember_last_enemy,
-                        scan::remember_last_friend,
-                        ring::update_ring,
-                    )
-                        .chain(),
+                    ring::update_ring,
+                    // The pet's target's ring off this frame's stamps (`0x716900`, `0x725bf0`).
+                    (ring::stamp_target_moves, ring::update_pet_ring).chain(),
                 )
                     .chain()
                     .in_set(TargetUpdate),

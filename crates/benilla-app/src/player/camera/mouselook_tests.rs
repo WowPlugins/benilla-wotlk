@@ -17,23 +17,27 @@ struct Hand {
 
 /// The frame's motion as one relative move the input pass takes (`0x5fba60`) with the look as
 /// the bit sets left it, charging the armed press first, then `control`'s call of
-/// [`run_look_session`], the both-button run read off the buttons the messages left.
+/// [`run_look_session`].
 fn look_frame(
     motion: Res<AccumulatedMouseMotion>,
     mut rig: ResMut<CameraControl>,
     cam: Single<&mut FlyCam>,
     window: Single<(&mut Window, &mut CursorOptions), With<PrimaryWindow>>,
     mut hand: ResMut<Hand>,
-    binds: Res<crate::bindings::BindingsState>,
+    binds: Res<crate::host::bindings::BindingsState>,
     mut tests: ResMut<WorldClickTests>,
 ) {
     let (mut window, mut opts) = window.into_inner();
     let focused = window.focused;
     let mut cam = cam.into_inner();
-    let both = rig.world_mouse.both();
     let any = binds.control_word() != 0 || rig.world_mouse.scripted();
     if any && rig.look.is_some() && look_holds_cursor(&rig, focused) {
-        charge_click_tests(&mut tests, motion.delta, LookConfig::default());
+        charge_click_tests(
+            &mut tests,
+            motion.delta,
+            LookConfig::default(),
+            window.size(),
+        );
     }
     // The mouse bits as the bindings leave them, as the handler reads them (`0x5fba69`).
     let word = binds.control_word() & 0x3 | u32::from(rig.world_mouse.scripted());
@@ -44,7 +48,7 @@ fn look_frame(
         } else {
             LookButton::Left
         };
-        let m = crate::async_clock::LookMove {
+        let m = crate::host::async_clock::LookMove {
             delta: motion.delta,
             at: 0,
         };
@@ -65,7 +69,7 @@ fn look_frame(
         }
     }
     let word = binds.control_word();
-    run_look_session(both, word, &mut rig, &mut window, &mut opts, focused);
+    run_look_session(word, &mut rig, &mut window, &mut opts, focused);
 }
 
 /// A world with the camera, the window, a VM and nothing held; `over_ui` says where the cursor is.
@@ -73,15 +77,15 @@ fn world(over_ui: bool) -> World {
     let mut world = World::new();
     world.init_resource::<ButtonInput<MouseButton>>();
     world.init_resource::<AccumulatedMouseMotion>();
-    world.insert_resource(crate::ui_script::PointerOverUi(over_ui));
+    world.insert_resource(crate::ui_host::script::PointerOverUi(over_ui));
     world.init_resource::<CameraControl>();
     world.init_resource::<Hand>();
-    world.init_resource::<crate::ui_script::PlayerUiClickConsumed>();
+    world.init_resource::<crate::ui_host::script::PlayerUiClickConsumed>();
     world.init_resource::<LookConfig>();
     world.init_resource::<WorldClickTests>();
     world.init_resource::<crate::target::WorldFrameRelative>();
-    world.init_resource::<crate::bindings::BindingsState>();
-    world.init_resource::<crate::async_clock::InputEventTime>();
+    world.init_resource::<crate::host::bindings::BindingsState>();
+    world.init_resource::<crate::host::async_clock::InputEventTime>();
     world.init_resource::<Messages<WorldClick>>();
     world.init_resource::<Messages<WorldDropClick>>();
     world.init_resource::<Messages<WorldRightClick>>();
@@ -103,7 +107,7 @@ fn world(over_ui: bool) -> World {
 /// The input pass's head for the world's buttons, the loading cover as it stands.
 fn head(world: &mut World) {
     let covered = world
-        .get_resource::<crate::loading_screen::LoadingScreen>()
+        .get_resource::<crate::glue::loading_screen::LoadingScreen>()
         .is_some_and(|c| c.covering());
     world_mouse_head(world, covered);
 }
@@ -137,7 +141,7 @@ fn pointer(world: &mut World) -> Option<Vec2> {
 
 /// Run `chunk` with the `World` lent, so its calls act inside it.
 fn lua(world: &mut World, chunk: &str) {
-    crate::ui_script::safe_world::lend(world, |s| s.run(chunk))
+    crate::ui_host::script::safe_world::lend(world, |s| s.run(chunk))
         .expect("a VM")
         .unwrap();
 }
@@ -166,11 +170,9 @@ fn cursor(world: &mut World) -> CursorOptions {
 /// owns the press, the binding's verb half; a release's Stop runs the default action in its call.
 fn binding(world: &mut World, b: MouseButton, down: bool) {
     use benilla_ui::script::{BindingInput, HeldInput};
-    let route = PressRoute {
-        other_frame: false,
-        relative: crate::player::mover_sync::mouse_bits(world),
-    };
-    let owned = world_button(world, b, down, None, route);
+    let owned = crate::player::mover_sync::mouse_bits(world)
+        || !world.resource::<crate::ui_host::script::PointerOverUi>().0;
+    world_button(world, b, down, owned);
     let held = match b {
         MouseButton::Right => HeldInput::TurnOrAction,
         _ => HeldInput::CameraOrSelectOrMove,
@@ -195,7 +197,7 @@ fn release(world: &mut World, b: MouseButton) {
 /// The UI claims the next left press for a cursor-payload drop, or not.
 fn claimed(world: &mut World, consumed: bool) {
     world
-        .resource_mut::<crate::ui_script::PlayerUiClickConsumed>()
+        .resource_mut::<crate::ui_host::script::PlayerUiClickConsumed>()
         .0 = consumed;
 }
 
@@ -208,7 +210,8 @@ fn left_click(consumed: bool, held: f32, dx: f32) -> (usize, usize) {
     frame(&mut w, 0.0);
     claimed(&mut w, false);
     frame(&mut w, dx);
-    w.resource_mut::<crate::async_clock::InputEventTime>().0 = (held * 1000.0).round() as u32;
+    w.resource_mut::<crate::host::async_clock::InputEventTime>()
+        .0 = (held * 1000.0).round() as u32;
     release(&mut w, MouseButton::Left);
     frame(&mut w, 0.0);
     (
@@ -284,7 +287,6 @@ fn mouselook_start_turns_the_camera_and_the_character_with_no_button_held() {
         Some(LookButton::Right),
         "the right button's session"
     );
-    assert!(rig.freelook);
     let turned = yaw(&mut w);
     assert!(turned < 0.0, "the mouse turns the camera: {turned}");
     assert_eq!(
@@ -303,6 +305,46 @@ fn mouselook_start_turns_the_camera_and_the_character_with_no_button_held() {
     assert!(w.resource::<CameraControl>().is_looking());
 }
 
+/// Starting a mouse-look ends the turn that a dive began, with either button or `MouselookStart` and
+/// before the mouse moves (`0x601ff0`); the turn stays ended after the look.
+#[test]
+fn starting_a_look_ends_a_dive_s_turn() {
+    use super::super::camera_water::WaterBand::{Submerged, Surface};
+    let from = -50_f32.to_radians();
+    let step = |w: &mut World, band, pitch, dt| {
+        let mut rig = w.resource_mut::<CameraControl>();
+        rig.turned_pitch(band, &CameraOptions::default(), pitch, dt)
+    };
+    // A camera half way through its turn.
+    let turning = || {
+        let mut w = world(false);
+        frame(&mut w, 0.0);
+        step(&mut w, Surface, from, 0.1);
+        let half = step(&mut w, Submerged, from, 0.5);
+        assert!(half > from + 0.1, "turning: {half}");
+        (w, half)
+    };
+    let (mut w, half) = turning();
+    assert!(step(&mut w, Submerged, half, 0.1) > half, "it turns on");
+    for button in [None, Some(MouseButton::Left), Some(MouseButton::Right)] {
+        let (mut w, half) = turning();
+        match button {
+            Some(b) => press(&mut w, b),
+            None => lua(&mut w, "MouselookStart()"),
+        }
+        frame(&mut w, 0.0);
+        assert!(w.resource::<CameraControl>().is_looking(), "{button:?}");
+        assert_eq!(step(&mut w, Submerged, half, 0.1), half, "{button:?}");
+        match button {
+            Some(b) => release(&mut w, b),
+            None => lua(&mut w, "MouselookStop()"),
+        }
+        frame(&mut w, 0.0);
+        assert!(!w.resource::<CameraControl>().is_looking(), "{button:?}");
+        assert_eq!(step(&mut w, Submerged, half, 0.1), half, "{button:?}");
+    }
+}
+
 /// A relative move under the look turns our body only past the free look's gate (`0x5fa110` at
 /// `0x5fbb03`), which reads the far-sight bit (`0x5fa0ad`), not the view's subject: with the bit
 /// set the camera turns and the body keeps its facing.
@@ -316,12 +358,12 @@ fn a_relative_move_turns_the_body_only_off_the_far_sight_bit() {
         w.init_resource::<crate::player::Player>();
         w.init_resource::<CameraOptions>();
         w.insert_resource(crate::player::ViewSubject::default());
-        w.insert_resource(crate::auto_combat::CombatModeFlags(
-            u32::from(engaged) * crate::auto_combat::MODE_FAR_SIGHT,
+        w.insert_resource(crate::spell::auto_combat::CombatModeFlags(
+            u32::from(engaged) * crate::spell::auto_combat::MODE_FAR_SIGHT,
         ));
         crate::player::take_relative_move(
             &mut w,
-            crate::async_clock::LookMove {
+            crate::host::async_clock::LookMove {
                 delta: Vec2::new(40.0, 0.0),
                 at: 0,
             },
@@ -331,6 +373,76 @@ fn a_relative_move_turns_the_body_only_off_the_far_sight_bit() {
         seen.push((turned < 0.0, face == turned));
     }
     assert_eq!(seen, [(true, true), (true, false)]);
+}
+
+/// The free look sync hands the mover its pitch under `cameraDive`'s limit (`0x6024c6`-`0x6025a8`),
+/// which the CVar off, a follow or Click to Move walk and a drunk player skip; the camera keeps
+/// its own pitch.
+#[test]
+fn a_relative_move_pitches_the_mover_under_the_dive_limit() {
+    use super::super::camera_water::WaterBand;
+    use benilla_protocol::field::{FIELD_PLAYER_BYTES_3, FIELD_PLAYER_FAKE_INEBRIATION};
+    let down = -10_f32.to_radians();
+    let pitched = |band, dive, walking: (bool, bool), field: Option<(u16, u32)>| {
+        let mut w = world(false);
+        lua(&mut w, "MouselookStart()");
+        frame(&mut w, 0.0);
+        w.insert_resource(crate::player::Player {
+            active: true,
+            auto_forward: walking.0,
+            auto_turning: walking.1,
+            ..Default::default()
+        });
+        w.insert_resource(CameraOptions {
+            dive,
+            ..Default::default()
+        });
+        w.insert_resource(crate::player::ViewSubject::default());
+        let store = benilla_protocol::ObjectFields::from_pairs(field.as_slice());
+        w.spawn((
+            benilla_session::net::Embodied,
+            benilla_session::net::ObjectStore(store),
+        ));
+        w.resource_mut::<CameraControl>().water_band = band;
+        w.query::<&mut FlyCam>().single_mut(&mut w).unwrap().pitch = down;
+        crate::player::take_relative_move(
+            &mut w,
+            crate::host::async_clock::LookMove {
+                delta: Vec2::new(40.0, 0.0),
+                at: 0,
+            },
+        );
+        let camera = w.query::<&FlyCam>().single(&w).unwrap().pitch;
+        assert_eq!(camera, down, "the camera's pitch stands");
+        w.resource::<crate::player::Player>().mover_pitch
+    };
+    let still = (false, false);
+    assert_eq!(pitched(WaterBand::Surface, true, still, None), 0.0);
+    for (band, dive, walking, field) in [
+        (WaterBand::Clear, true, still, None),
+        (WaterBand::Submerged, true, still, None),
+        (WaterBand::Surface, false, still, None),
+        (WaterBand::Surface, true, (true, false), None),
+        (WaterBand::Surface, true, (false, true), None),
+        (
+            WaterBand::Surface,
+            true,
+            still,
+            Some((FIELD_PLAYER_BYTES_3, 1 << 8)),
+        ),
+        (
+            WaterBand::Surface,
+            true,
+            still,
+            Some((FIELD_PLAYER_FAKE_INEBRIATION, 60)),
+        ),
+    ] {
+        assert_eq!(
+            pitched(band, dive, walking, field),
+            down,
+            "{band:?}, dive {dive}, walking {walking:?}, drunk {field:?}"
+        );
+    }
 }
 
 /// A long right drag keeps the camera's yaw, and the facing it syncs, inside one turn: the mouse
@@ -354,6 +466,48 @@ fn a_long_right_drag_keeps_the_yaw_inside_one_turn() {
             "the camera yaw left one turn: {now}"
         );
         assert_eq!(w.resource::<Hand>().face_yaw, now, "the facing syncs to it");
+    }
+}
+
+/// Each invert CVar flips its own axis alone, under either button (`0x60218a`-`0x6021e8`), and the
+/// right button's sync hands the body the yaw flipped once.
+#[test]
+fn each_invert_cvar_flips_its_own_axis_under_either_button() {
+    let turn = |button: LookButton, invert_yaw: bool, invert_pitch: bool| {
+        let mut rig = CameraControl::default();
+        let mut cam = FlyCam {
+            yaw: 0.0,
+            pitch: 0.0,
+            speed: 0.0,
+        };
+        let look = LookConfig {
+            invert_yaw,
+            invert_pitch,
+            ..LookConfig::default()
+        };
+        let m = crate::host::async_clock::LookMove {
+            delta: Vec2::new(100.0, 40.0),
+            at: 0,
+        };
+        let sync = turn_by_move(
+            &m,
+            (button, false),
+            &mut rig,
+            &mut cam,
+            look,
+            (&SubjectState::default(), &CameraOptions::default()),
+            false,
+        );
+        let facing = sync.map(|s| s.facing);
+        assert_eq!(facing, (button == LookButton::Right).then_some(cam.yaw));
+        (cam.yaw, cam.pitch)
+    };
+    for button in [LookButton::Left, LookButton::Right] {
+        let (yaw, pitch) = turn(button, false, false);
+        assert!(yaw < 0.0 && pitch < 0.0, "{yaw} {pitch}");
+        assert_eq!(turn(button, true, false), (-yaw, pitch));
+        assert_eq!(turn(button, false, true), (yaw, -pitch));
+        assert_eq!(turn(button, true, true), (-yaw, -pitch));
     }
 }
 
@@ -460,11 +614,25 @@ fn a_look_ending_under_a_cinematic_leaves_the_cursor_hidden() {
     let mut w = world(false);
     lua(&mut w, "MouselookStart()");
     frame(&mut w, 0.0);
-    w.insert_resource(crate::cinematic::Cinematic::playing_for_test());
+    w.insert_resource(crate::game_world::cinematic::Cinematic::playing_for_test());
     lua(&mut w, "MouselookStop()");
     let c = cursor(&mut w);
     assert_eq!(c.grab_mode, CursorGrabMode::None);
     assert!(!c.visible, "the cinematic keeps the cursor hidden");
+}
+
+/// The bit stands from the cinematic's start, ahead of its first shot (`0x528be5`): a look that
+/// ends in the start's fade leaves the cursor hidden.
+#[test]
+fn a_look_ending_in_a_cinematics_fade_leaves_the_cursor_hidden() {
+    let mut w = world(false);
+    lua(&mut w, "MouselookStart()");
+    frame(&mut w, 0.0);
+    w.insert_resource(crate::game_world::cinematic::Cinematic::started_for_test());
+    lua(&mut w, "MouselookStop()");
+    let c = cursor(&mut w);
+    assert_eq!(c.grab_mode, CursorGrabMode::None);
+    assert!(!c.visible, "the start keeps the cursor hidden");
 }
 
 /// A look engages only in the bit set (`0x6047e0` at `0x5fa264`): a right press whose bit a
@@ -493,10 +661,10 @@ fn the_cinematic_end_shows_the_cursor_a_look_left_hidden() {
     let mut w = world(false);
     lua(&mut w, "MouselookStart()");
     frame(&mut w, 0.0);
-    w.insert_resource(crate::cinematic::Cinematic::playing_for_test());
+    w.insert_resource(crate::game_world::cinematic::Cinematic::playing_for_test());
     lua(&mut w, "MouselookStop()");
     assert!(!cursor(&mut w).visible);
-    w.insert_resource(crate::cinematic::Cinematic::default());
+    w.insert_resource(crate::game_world::cinematic::Cinematic::default());
     cursor_bit_returned_in_call(&mut w);
     let c = cursor(&mut w);
     assert_eq!(c.grab_mode, CursorGrabMode::None);
@@ -555,7 +723,7 @@ fn the_cover_ends_a_scripted_mouselook() {
     let mut w = world(false);
     lua(&mut w, "MouselookStart()");
     frame(&mut w, 0.0);
-    w.insert_resource(crate::loading_screen::LoadingScreen::test_covering());
+    w.insert_resource(crate::glue::loading_screen::LoadingScreen::test_covering());
     frame(&mut w, 0.0);
     assert_eq!(w.resource::<CameraControl>().look, None);
     assert!(!is_mouselooking(&w));
@@ -794,8 +962,8 @@ fn a_charmed_players_left_click_settles_on_the_sky() {
             ..Default::default()
         });
         w.spawn((
-            crate::net::SelfPlayer,
-            crate::net::ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[(
+            benilla_session::net::SelfPlayer,
+            benilla_session::net::ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[(
                 benilla_protocol::field::FIELD_UNIT_CHARMEDBY,
                 charm,
             )])),
@@ -870,7 +1038,7 @@ fn a_keys_turn_bit_holds_the_look_until_its_stop() {
     let clicks = w.resource::<Messages<WorldRightClick>>().len();
     frame(&mut w, 40.0);
     let turned = yaw(&mut w) < 0.0;
-    w.resource_mut::<crate::bindings::BindingsState>()
+    w.resource_mut::<crate::host::bindings::BindingsState>()
         .apply_script_input(BindingInput::Stop(HeldInput::TurnOrAction, false));
     frame(&mut w, 0.0);
     let ended = w.resource::<CameraControl>().look.is_none();
@@ -954,9 +1122,120 @@ fn a_stop_of_a_bit_not_set_runs_no_default_action() {
     let mut w = world(false);
     press(&mut w, MouseButton::Right);
     let armed = w.resource::<WorldClickTests>().right.is_some();
-    w.resource_mut::<crate::bindings::BindingsState>()
+    w.resource_mut::<crate::host::bindings::BindingsState>()
         .apply_script_input(BindingInput::Stop(HeldInput::TurnOrAction, false));
     crate::player::mover_sync::stop(&mut w, BindingInput::Stop(HeldInput::TurnOrAction, false));
     let clicks = w.resource::<Messages<WorldRightClick>>().len();
     assert_eq!((armed, clicks), (true, 0));
+}
+
+/// Our character in view and drivable, with `flags` on its unit.
+fn with_body(world: &mut World, flags: u32) {
+    use benilla_protocol::field::{FIELD_UNIT_FLAGS, FIELD_UNIT_HEALTH};
+    const SELF: u64 = 1;
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    world.insert_resource(benilla_session::net::NetCommands(tx));
+    world.init_resource::<crate::items::Items>();
+    world.init_resource::<Time>();
+    world.init_resource::<CameraOptions>();
+    world.init_resource::<crate::windows::loot::LootState>();
+    world.insert_resource(benilla_session::net::SelfGuid(Some(SELF)));
+    world.insert_resource(crate::player::Player {
+        active: true,
+        ..default()
+    });
+    world.spawn((
+        benilla_session::net::ActiveMover,
+        benilla_session::net::Embodied,
+        benilla_session::net::Guid(SELF),
+        benilla_session::net::ObjectStore(benilla_protocol::messages::ObjectFields::from_pairs(&[
+            (FIELD_UNIT_HEALTH, 100),
+            (FIELD_UNIT_FLAGS, flags),
+        ])),
+    ));
+}
+
+fn open_loot(world: &mut World) {
+    world
+        .resource_mut::<crate::windows::loot::LootState>()
+        .open_for_test(2, 1, 0, Vec::new());
+}
+
+fn loot_is_open(world: &World) -> bool {
+    world
+        .resource::<crate::windows::loot::LootState>()
+        .source()
+        .is_some()
+}
+
+fn look_move(world: &mut World, dx: f32) {
+    crate::player::take_relative_move(
+        world,
+        crate::host::async_clock::LookMove {
+            delta: Vec2::new(dx, 0.0),
+            at: 0,
+        },
+    );
+}
+
+/// A move under the right button's look makes a pitch set, which closes the loot inside the move
+/// (`0x72eb53`), the pitch unchanged and the mouse still or not; the left button's orbit reaches
+/// no set.
+#[test]
+fn a_look_move_closes_the_loot_and_an_orbit_move_does_not() {
+    for (button, dx, closes) in [
+        (MouseButton::Right, 40.0, true),
+        (MouseButton::Right, 0.0, true),
+        (MouseButton::Left, 40.0, false),
+    ] {
+        let mut w = world(false);
+        with_body(&mut w, 0);
+        press(&mut w, button);
+        frame(&mut w, 0.0);
+        open_loot(&mut w);
+        look_move(&mut w, dx);
+        assert_eq!(!loot_is_open(&w), closes, "{button:?} {dx}");
+    }
+}
+
+/// The mover's extra flag that pitches it at full speed.
+const FULL_SPEED_PITCHING: u16 = 0x10;
+
+/// A body the look may not turn (`0x5fa110`: stunned) and a full-speed pitcher, whose set is
+/// another one (`0x5fb426`), leave the loot open.
+#[test]
+fn a_look_move_with_no_pitch_set_leaves_the_loot_open() {
+    let mut w = world(false);
+    with_body(&mut w, crate::player::UNIT_FLAG_STUNNED);
+    press(&mut w, MouseButton::Right);
+    frame(&mut w, 0.0);
+    open_loot(&mut w);
+    look_move(&mut w, 40.0);
+    assert!(loot_is_open(&w), "stunned");
+
+    let mut w = world(false);
+    with_body(&mut w, 0);
+    w.resource_mut::<crate::player::Player>()
+        .set_move_flags2(FULL_SPEED_PITCHING);
+    press(&mut w, MouseButton::Right);
+    frame(&mut w, 0.0);
+    open_loot(&mut w);
+    look_move(&mut w, 40.0);
+    assert!(loot_is_open(&w), "full-speed pitching");
+}
+
+/// The sync outside a move makes the same pitch set: the bit set that first holds both mouse
+/// channels, here `MouselookStart` under a left drag, closes the loot (`0x5fa2bc`). Rooted, so
+/// that the both-button run starts no walk, whose own start closes it.
+#[test]
+fn starting_the_both_button_run_closes_the_loot() {
+    let mut w = world(false);
+    with_body(&mut w, 0);
+    w.resource_mut::<crate::player::Player>().modes.rooted = true;
+    press(&mut w, MouseButton::Left);
+    frame(&mut w, 0.0);
+    open_loot(&mut w);
+    assert!(loot_is_open(&w));
+    lua(&mut w, "MouselookStart()");
+    assert!(!loot_is_open(&w));
 }

@@ -105,9 +105,9 @@ impl Plugin for OverlayButtonPlugin {
             // layer writes. No cross-schedule `.after` — the arbiter runs in `Update`, this in
             // `PostUpdate`, which is already after it.
             drive_overlay_paint
-                .after(crate::cinematic::FadeLayer)
-                .before(crate::cursor::SoftwareCursorPaint)
-                .in_set(crate::screen_layer::LayerPaints)
+                .after(crate::game_world::cinematic::FadeLayer)
+                .before(crate::ui_host::cursor::SoftwareCursorPaint)
+                .in_set(crate::ui_host::screen_layer::LayerPaints)
                 .in_set(crate::game_loop::RenderStep::Layers),
         );
     }
@@ -130,7 +130,7 @@ fn drive_overlay_paint(
     settings: Option<Res<crate::android_settings::AndroidSettings>>,
     fingers: Res<super::Fingers>,
     window: Query<&Window, With<PrimaryWindow>>,
-    mut quads: ResMut<crate::ui_pass::UiQuads>,
+    mut quads: ResMut<crate::ui_host::pass::UiQuads>,
 ) {
     if !cfg.enabled || settings.as_deref().is_some_and(|s| s.open) {
         return;
@@ -175,7 +175,7 @@ fn button(
     pressed: bool,
     win: Vec2,
     prefs: &UiPrefs,
-    quads: &mut crate::ui_pass::UiQuads,
+    quads: &mut crate::ui_host::pass::UiQuads,
 ) {
     let disc_alpha = if pressed { 0.40 } else { 0.22 };
     let centre = button_centre(n, win, prefs);
@@ -191,8 +191,8 @@ fn button(
 
 /// One circular quad filling `diameter` at `centre` — [`super::joystick`]'s `disc`, local so the
 /// button's geometry stays self-contained.
-fn disc(centre: Vec2, diameter: f32, color: [f32; 4], z_key: u64) -> crate::ui_pass::UiQuad {
-    crate::ui_pass::UiQuad {
+fn disc(centre: Vec2, diameter: f32, color: [f32; 4], z_key: u64) -> crate::ui_host::pass::UiQuad {
+    crate::ui_host::pass::UiQuad {
         rect: Rect::from_center_size(centre, Vec2::splat(diameter)),
         z_key,
         color,
@@ -203,8 +203,8 @@ fn disc(centre: Vec2, diameter: f32, color: [f32; 4], z_key: u64) -> crate::ui_p
 
 /// One rectangular quad — the bars the icons draw their lines with (`circular` off: a 3 px bar
 /// under the inscribed-circle mask would be clipped to nothing).
-fn quad(rect: Rect, z_key: u64, color: [f32; 4]) -> crate::ui_pass::UiQuad {
-    crate::ui_pass::UiQuad {
+fn quad(rect: Rect, z_key: u64, color: [f32; 4]) -> crate::ui_host::pass::UiQuad {
+    crate::ui_host::pass::UiQuad {
         rect,
         z_key,
         color,

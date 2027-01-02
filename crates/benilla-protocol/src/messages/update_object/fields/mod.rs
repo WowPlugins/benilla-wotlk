@@ -317,7 +317,8 @@ impl ObjectFields {
         self.get_guid(FIELD_DYNAMICOBJECT_CASTER)
             .filter(|&g| g != 0)
     }
-    /// `DYNAMICOBJECT_BYTES`, the type byte: 1 (area spell) for a persistent-area cast.
+    /// `DYNAMICOBJECT_BYTES`, the type byte: 1 (area spell) for a persistent-area cast, 2 for a
+    /// far-sight focus (`0x705338`).
     pub fn dynamicobject_bytes(&self) -> Option<u32> {
         self.get_u32(FIELD_DYNAMICOBJECT_BYTES)
     }
@@ -463,8 +464,8 @@ impl ObjectFields {
         true
     }
 
-    /// Relative predicted-health adjustment (`0x71c260`, called from `0x751187` for environmental
-    /// damage): skips a negative delta when `UNIT_FIELD_FLAGS_2 & 0x100` is set (`0x71c266`-`0x71c27b`),
+    /// Relative predicted-health adjustment (`0x71c260`, called by the environmental, damage, heal
+    /// and damage-shield logs): skips a negative delta when `UNIT_FIELD_FLAGS_2 & 0x100` is set (`0x71c266`-`0x71c27b`),
     /// otherwise adds `delta` to the live predicted health, clamping a result below 1 to 1
     /// (`0x71c285`-`0x71c28f`) and otherwise capping at `UNIT_FIELD_MAXHEALTH` (`0x71c299`-`0x71c2a8`).
     pub fn nudge_predicted_health(&mut self, delta: i32) -> bool {
@@ -523,6 +524,17 @@ impl ObjectFields {
             0 => self.unit_mount_display_id(),
             kept => kept,
         }
+    }
+
+    /// The raw `UNIT_FIELD_MOUNTDISPLAYID` descriptor word (`[unit+0xd0]+0xfc`), without the
+    /// client's dropped-mount shadow (`0x741a40`), which leaves it until the field moves.
+    pub fn unit_mount_field(&self) -> u32 {
+        self.get_u32(FIELD_UNIT_MOUNTDISPLAYID).unwrap_or(0)
+    }
+
+    /// Whether a dismount held the mount for its passengers (`[unit+0xa30] & 0x10000000`).
+    pub fn unit_mount_held(&self) -> bool {
+        self.shadow.as_deref().is_some_and(|s| s.mount_kept != 0)
     }
 
     /// Mounted (`0x51a230`): a mount copy and no held dismount.

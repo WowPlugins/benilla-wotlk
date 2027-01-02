@@ -689,6 +689,59 @@ fn spell_schema_decodes_token_float_columns() {
     );
 }
 
+/// Column 22 is read into [`SpellDisplay::exclude_caster_aura_state`] on every row.
+#[test]
+fn real_spell_catalog_reads_excluded_caster_aura_state() {
+    let data = crate::wow_data_or_skip!();
+    let mut chain = crate::open_chain(&data).expect("open chain");
+    let cat = load_spell_catalog(&mut chain).expect("load Spell/SpellIcon");
+    let raw = chain.read_file(SPELL).expect("Spell.dbc");
+    let set = parse(&raw, spell_schema(), "Spell.dbc").expect("parse Spell.dbc");
+    let mut rows = 0usize;
+    let mut nonzero = 0usize;
+    for r in set.records() {
+        let id = u32_at(r, 0).unwrap_or(0);
+        let Some(d) = cat.get(id) else { continue };
+        // The record's column 22 word (record `+0x58`), independent of the production constant.
+        let col = u32_at(r, 22).unwrap_or(0);
+        assert_eq!(d.exclude_caster_aura_state, col, "spell {id}");
+        rows += 1;
+        nonzero += usize::from(col != 0);
+    }
+    assert!(rows > 40_000);
+    assert!(nonzero > 0, "no 12340 row carries ExcludeCasterAuraState");
+}
+
+/// The excluded caster state is the record's word at `+0x58` (read at `0x73a1d1` and `0x80b8ee`), not a neighbouring column.
+#[test]
+fn the_excluded_caster_aura_state_is_the_records_word_at_0x58() {
+    let data = crate::wow_data_or_skip!();
+    let mut chain = crate::open_chain(&data).expect("open chain");
+    let spells = load_spell_catalog(&mut chain).expect("load Spell/SpellIcon");
+    let raw = chain.read_file(SPELL).expect("Spell.dbc");
+    let word = |at: usize| u32::from_le_bytes(raw[at..at + 4].try_into().expect("a word"));
+    let (rows, size) = (word(4) as usize, word(12) as usize);
+    let (mut seen, mut carriers) = (0, 0);
+    for row in 0..rows {
+        let at = 20 + row * size;
+        let Some(d) = spells.get(word(at)) else {
+            continue;
+        };
+        let states = [0x50, 0x54, 0x58, 0x5c].map(|offset| word(at + offset));
+        let read = [
+            d.caster_aura_state,
+            d.target_aura_state,
+            d.exclude_caster_aura_state,
+            d.exclude_target_aura_state,
+        ];
+        assert_eq!(read, states, "spell {}", word(at));
+        seen += 1;
+        carriers += usize::from(states[2] != 0 && states[2] != states[1]);
+    }
+    assert_eq!(seen, rows, "every row is in the catalog");
+    assert!(carriers > 0, "rows tell the column from its neighbours");
+}
+
 /// The attack-start masks: [`SpellDisplay::on_next_swing`] (`0x404`),
 /// [`SpellDisplay::initiates_auto_attack`] (adding `AttributesEx & 0x200`) and
 /// [`SpellDisplay::initiates_auto_attack_at_go`] (`AttributesEx2 & 0x100000`), whose union is
@@ -957,6 +1010,39 @@ fn the_tooltip_gates_read_effect_and_mask() {
         ..Default::default()
     };
     assert!(trade_skill.tooltip_omits_cast_line());
+    // The craft flag (`0x6239ae`): `Attributes & 0x20` and effect 53, 24, 157 or 59 in any slot.
+    for effect in [53u32, 24, 157, 59] {
+        for slot in 0..3 {
+            let mut effects = [0u32; 3];
+            effects[slot] = effect;
+            let craft = SpellDisplay {
+                attributes: 0x20,
+                effects,
+                ..Default::default()
+            };
+            assert!(
+                craft.tooltip_omits_cast_line(),
+                "0x20 with effect {effect} in slot {slot}"
+            );
+        }
+        let mut effects = [0u32; 3];
+        effects[0] = effect;
+        let bare = SpellDisplay {
+            effects,
+            ..Default::default()
+        };
+        assert!(
+            !bare.tooltip_omits_cast_line(),
+            "effect {effect} without 0x20"
+        );
+    }
+    // `Attributes & 0x20` alone is not the craft flag: the effect must be a craft one.
+    let tradeskill_only = SpellDisplay {
+        attributes: 0x20,
+        effects: [6, 0, 0],
+        ..Default::default()
+    };
+    assert!(!tradeskill_only.tooltip_omits_cast_line());
 }
 
 /// The weapon auto-pick family (`Attributes & 0x200`): for a player caster the cast binds an
@@ -1191,6 +1277,32 @@ fn gcd_wildcard_and_shape_corners_hold_on_the_real_data() {
     assert_eq!(
         (scroll.start_recovery_category, scroll.start_recovery_ms),
         (133, 0)
+    );
+}
+
+/// `SpellCategory` flag `0x1`, the weapon-delay scale (`0x7fef60`): on 12340 categories 170 and
+/// 1193 carry it, and no shipped spell names either.
+#[test]
+fn weapon_speed_categories_on_the_real_data() {
+    let data = crate::wow_data_or_skip!();
+    let mut chain = crate::open_chain(&data).expect("open chain");
+    let cat = load_spell_catalog(&mut chain).expect("catalog");
+    let bytes = chain
+        .read_file("DBFilesClient\\SpellCategory.dbc")
+        .expect("SpellCategory.dbc");
+    let rows =
+        parse(&bytes, spell_category_schema(), "SpellCategory.dbc").expect("SpellCategory.dbc");
+
+    let flagged: Vec<u32> = rows
+        .records()
+        .iter()
+        .filter(|r| u32_at(r, 1).unwrap_or(0) & 0x1 != 0)
+        .filter_map(|r| u32_at(r, 0))
+        .collect();
+    assert_eq!(flagged, [170, 1193]);
+    assert_eq!(
+        cat.iter().filter(|(_, d)| d.category_weapon_speed).count(),
+        0
     );
 }
 
@@ -1502,6 +1614,88 @@ fn real_spell_family_columns_carry_the_modifier_gate() {
     }
 }
 
+/// `EffectSpellClassMask[3][3]` (columns 122-130): the three type-275 waivers carry a nonzero
+/// mask on their 275 effect and name spells of their own family; Warbringer names Charge and
+/// Shadow Dance names Ambush.
+#[test]
+fn real_effect_class_masks_carry_the_waiver_spells() {
+    let data = crate::wow_data_or_skip!();
+    let mut chain = crate::open_chain(&data).expect("open chain");
+    let cat = load_spell_catalog(&mut chain).expect("load Spell/SpellIcon");
+
+    let mut carriers: Vec<u32> = cat
+        .iter()
+        .filter(|(_, d)| d.effect_apply_aura.contains(&275))
+        .map(|(id, _)| id)
+        .collect();
+    carriers.sort_unstable();
+    assert_eq!(
+        carriers,
+        [51713, 54879, 57499],
+        "the type-275 aura carriers (Shadow Dance, Metamorphosis, Warbringer)"
+    );
+    let find = |id: u32| {
+        let d = cat.get(id).unwrap_or_else(|| panic!("spell {id}"));
+        let effect = (0..3)
+            .find(|&e| d.effect_apply_aura[e] == 275)
+            .unwrap_or_else(|| panic!("{id} {:?} has no 275 effect", d.name));
+        assert_ne!(
+            d.effect_spell_class_mask[effect], [0; 3],
+            "{id} {:?} carries no class mask",
+            d.name
+        );
+        assert!(
+            cat.iter()
+                .any(|(other, s)| other != id && s.is_affected_by(d, effect)),
+            "{id} {:?} names no spell",
+            d.name
+        );
+        (d, effect)
+    };
+    let (warbringer, effect) = find(57499);
+    assert!(
+        cat.get(100).unwrap().is_affected_by(warbringer, effect),
+        "Warbringer names Charge"
+    );
+    let (dance, effect) = find(51713);
+    assert!(
+        cat.get(8676).unwrap().is_affected_by(dance, effect),
+        "Shadow Dance names Ambush"
+    );
+    assert!(
+        !cat.get(133).unwrap().is_affected_by(dance, effect),
+        "another spell family is never named"
+    );
+    find(54879);
+}
+
+/// Each effect's three class-mask words come off its own record offset (`0x7fde80`): `0x1e8`,
+/// `0x1f4` and `0x200`, for every spell.
+#[test]
+fn real_class_mask_words_come_off_each_effects_own_offset() {
+    let data = crate::wow_data_or_skip!();
+    let mut chain = crate::open_chain(&data).expect("open chain");
+    let cat = load_spell_catalog(&mut chain).expect("load Spell/SpellIcon");
+    let bytes = chain.read_file(SPELL).expect("Spell.dbc");
+    let dword = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let (rows, size) = (dword(4) as usize, dword(12) as usize);
+    // Spells seen with a nonzero word, per effect and word.
+    let mut seen = [[0u32; 3]; 3];
+    for row in 0..rows {
+        let base = 20 + row * size;
+        let d = cat.get(dword(base)).expect("every row loads");
+        for (effect, offset) in [0x1e8, 0x1f4, 0x200].into_iter().enumerate() {
+            let words: [u32; 3] = std::array::from_fn(|w| dword(base + offset + 4 * w));
+            let read = d.effect_class_mask(effect);
+            assert_eq!(read, Some(&words), "{} effect {effect}", dword(base));
+            for (count, word) in seen[effect].iter_mut().zip(words) {
+                *count += u32::from(word != 0);
+            }
+        }
+    }
+    assert!(seen.iter().flatten().all(|&n| n > 0), "{seen:?}");
+}
+
 /// The pet bar's GCD starts from the pressed spell's `StartRecoveryCategory`/`StartRecoveryTime`
 /// pair, which every learnable pet ability carries as category 133, and its press route branches
 /// on `AttributesEx4 & 0x20` (`0x5d4210`), column 8.
@@ -1682,4 +1876,57 @@ fn real_spell_catalog_reads_spell_priority() {
 
     assert_eq!(cat.get(52987).expect("Penance").priority, 50);
     assert_eq!(cat.get(61451).expect("Flying Carpet").priority, 0);
+}
+
+/// `0x6e0340`: each weapon subclass maps to its passive `EquippedItemClass` 2 proficiency spell
+/// with a single-bit subclass mask, the subclasses with no such spell reading 0.
+#[test]
+fn real_weapon_proficiency_spells_fill_the_weapon_skill_table() {
+    let data = crate::wow_data_or_skip!();
+    let mut chain = crate::open_chain(&data).expect("open chain");
+    let cat = load_spell_catalog(&mut chain).expect("load Spell/SpellIcon");
+    for (sub, id) in [
+        (0u32, 196u32),
+        (2, 264),
+        (7, 201),
+        (15, 1180),
+        (18, 5011),
+        (19, 5009),
+    ] {
+        assert_eq!(cat.weapon_skill_spell(sub), id, "subclass {sub}");
+    }
+    for sub in [9u32, 11, 12, 17] {
+        assert_eq!(cat.weapon_skill_spell(sub), 0, "subclass {sub}");
+    }
+    for sub in 0..32u32 {
+        let id = cat.weapon_skill_spell(sub);
+        if id == 0 {
+            continue;
+        }
+        let d = cat.get(id).expect("the proficiency spell's row");
+        assert!(d.passive, "{id} is passive");
+        assert_eq!(d.equipped_item_class, 2, "{id} is a weapon spell");
+        assert_eq!(
+            d.equipped_item_subclass_mask,
+            1 << sub,
+            "{id} names subclass {sub} alone"
+        );
+    }
+}
+
+/// `MinFactionID` and `MinReputation` are columns 219 and 220: 42636 needs rank 2 with faction
+/// 570, 51186 rank 3 with 1104.
+#[test]
+fn real_reputation_columns_name_their_faction_and_rank() {
+    let data = crate::wow_data_or_skip!();
+    let mut chain = crate::open_chain(&data).expect("open chain");
+    let spells = load_spell_catalog(&mut chain).expect("load Spell/SpellIcon");
+    for (id, faction, rank) in [(42636u32, 570u32, 2u32), (51186, 1104, 3)] {
+        let d = spells.get(id).expect("the spell");
+        assert_eq!(
+            (d.min_faction_id, d.min_reputation),
+            (faction, rank),
+            "{id}"
+        );
+    }
 }

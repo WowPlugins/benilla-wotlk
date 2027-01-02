@@ -28,11 +28,13 @@ use benilla_ui::script::{
 };
 use benilla_world::view::WorldCamera;
 
-use crate::creature_anim::wrap_pi;
+use crate::units::creature_anim::wrap_pi;
+
+pub(crate) mod motion;
 
 use super::camera::{CameraControl, FlyCam, CAM_PITCH_LIMIT};
 use super::camera_saved::{pitch_from_file, pitch_to_file};
-use super::camera_zoom::{CAM_DIST_MAX, CAM_DIST_MIN};
+use super::camera_zoom::{CAM_DIST_MAX, CAM_DIST_MIN, CAM_MOVE_SPEED};
 use super::Player;
 
 /// The reference's eight views (`0xad1b54`), through the UI crate's constant so both sides agree.
@@ -43,11 +45,18 @@ const VIEW_COUNT: usize = CAMERA_VIEW_COUNT as usize;
 const USER_VIEW_MIN: usize = CAMERA_USER_VIEW_MIN as usize;
 const USER_VIEW_MAX: usize = CAMERA_USER_VIEW_MAX as usize;
 
+/// The barber chair's view, internal index 7, which its open writes and selects (`0x603900`).
+const BARBER_VIEW: usize = 7;
+
+/// How near a stored field must be to its default string to count as it (`[0xa1e34c]`): yards of
+/// distance, radians of pitch and yaw.
+const VIEW_DEFAULT_EPS: f32 = 1.0e-3;
+
 /// The live view's CVar (`0x5fdc3c`, flags `0x10`), holding the internal index as `"%d"`.
 pub(crate) const CVAR_ACTIVE_VIEW: &str = "cameraView";
 
 /// The twenty-four saved-view CVars, `[view][field]` (distance, pitch, yaw), as `0x5fdcb3` composes
-/// them from `0xad1b74` and `0xad1b54`; [`crate::cvars::REGISTERED`] must hold the same names
+/// them from `0xad1b74` and `0xad1b54`; [`crate::host::cvars::REGISTERED`] must hold the same names
 /// (tested).
 pub(crate) const VIEW_CVARS: [[&str; 3]; VIEW_COUNT] = [
     ["cameraDistance", "cameraPitch", "cameraYaw"],
@@ -64,8 +73,8 @@ pub(crate) const VIEW_CVARS: [[&str; 3]; VIEW_COUNT] = [
     ],
 ];
 
-/// The reference's default strings (`0xad1ba8`), kept as text: [`crate::cvars`]'s file is a diff
-/// against the registered default string, so a reset strips the key only by writing this text.
+/// The reference's default strings (`0xad1ba8`), kept as text: [`crate::host::cvars`]'s file is a
+/// diff against the registered default string, so a reset strips the key only by writing this text.
 pub(crate) const VIEW_DEFAULTS: [[&str; 3]; VIEW_COUNT] = [
     ["0.0", "0.0", "0.0"],
     ["0.0", "0.0", "0.0"],
@@ -153,6 +162,35 @@ impl CameraViews {
         self.views[view]
     }
 
+    /// Whether the current view's stored pose is its default (`0x5ff8e0`), wherever the camera is
+    /// now: `0x5fff40` arms no return on one that is not. The chair's view is current while it is up.
+    pub(crate) fn current_is_default(&self) -> bool {
+        let view = if self.barber_left.is_some() {
+            BARBER_VIEW
+        } else {
+            self.current
+        };
+        let (stored, shipped) = (self.views[view], ViewPose::shipped(view));
+        [
+            stored.distance - shipped.distance,
+            stored.pitch - shipped.pitch,
+            stored.yaw - shipped.yaw,
+        ]
+        .iter()
+        .all(|off| off.abs() < VIEW_DEFAULT_EPS)
+    }
+
+    /// The chair's open stores its pose in view 7 and selects it (`0x603900`): level and from the
+    /// front (`0x52fc57`, `0x52fc62`), so never the default, and no return arms while seated.
+    fn enter_barber(&mut self, distance: f32) {
+        self.barber_left.get_or_insert(self.current);
+        self.views[BARBER_VIEW] = ViewPose {
+            distance,
+            pitch: 0.0,
+            yaw: std::f32::consts::PI,
+        };
+    }
+
     /// `SetView`, and whether the index moved: the gate on writing the CVar.
     fn set(&mut self, view: usize) -> (ViewPose, bool) {
         let moved = self.current != view;
@@ -184,7 +222,7 @@ impl CameraViews {
 
 /// Seed all eight views and the live index from the CVar registry (`0x5fe510`); an absent or
 /// unparseable key falls back to its shipped default.
-fn apply_cvars(cvars: &crate::cvars::Cvars, views: &mut CameraViews) {
+fn apply_cvars(cvars: &crate::host::cvars::Cvars, views: &mut CameraViews) {
     for (view, slot) in views.views.iter_mut().enumerate() {
         // Each field falls back on its own: a bad value costs that number, not the view.
         let field = |i: usize| {
@@ -215,19 +253,19 @@ fn apply_cvars(cvars: &crate::cvars::Cvars, views: &mut CameraViews) {
 }
 
 /// Startup: seed the views and the live index from the CVar registry before entering the world.
-fn load_saved_views(cvars: Res<crate::cvars::Cvars>, mut views: ResMut<CameraViews>) {
+fn load_saved_views(cvars: Res<crate::host::cvars::Cvars>, mut views: ResMut<CameraViews>) {
     apply_cvars(&cvars, &mut views);
 }
 
 /// Reload the views from the CVar registry once the account-data CVar slots have loaded
 /// (`0x518c80` → `0x5fe510`).
 pub(crate) fn load_from_cvars(world: &mut World) {
-    if !world.contains_resource::<crate::cvars::Cvars>()
+    if !world.contains_resource::<crate::host::cvars::Cvars>()
         || !world.contains_resource::<CameraViews>()
     {
         return;
     }
-    world.resource_scope(|world, cvars: Mut<crate::cvars::Cvars>| {
+    world.resource_scope(|world, cvars: Mut<crate::host::cvars::Cvars>| {
         let mut views = world.resource_mut::<CameraViews>();
         apply_cvars(&cvars, &mut views);
     });
@@ -259,9 +297,10 @@ fn drain_view_requests(mut targets: ViewTargets, mut barber: MessageReader<Barbe
         let face_yaw = targets.player.facing();
         match *request {
             BarberView::Enter { distance } => {
-                let current = targets.views.current;
-                targets.views.barber_left.get_or_insert(current);
-                targets.rig.target_distance = distance.clamp(CAM_DIST_MIN, CAM_DIST_MAX);
+                let distance = distance.clamp(CAM_DIST_MIN, CAM_DIST_MAX);
+                targets.views.enter_barber(distance);
+                targets.rig.target_distance = distance;
+                targets.rig.zoom_glide = Some(CAM_MOVE_SPEED);
                 cam.pitch = 0.0;
                 cam.yaw = wrap_pi(face_yaw + std::f32::consts::PI);
             }
@@ -283,7 +322,7 @@ pub(crate) fn run_request(world: &mut World, request: CameraViewRequest) {
 /// [`run_request`]'s body over the rig and the registry.
 fn apply_request(
     In(request): In<CameraViewRequest>,
-    mut cvars: ResMut<crate::cvars::Cvars>,
+    mut cvars: ResMut<crate::host::cvars::Cvars>,
     mut targets: ViewTargets,
 ) {
     let Ok(mut cam) = targets.cam.single_mut() else {
@@ -380,6 +419,8 @@ pub(crate) fn seat_view(
 ) -> bool {
     let (pose, moved) = views.set(view);
     rig.target_distance = pose.distance;
+    // An eased zoom, as the reference arms one for a view (`0x600e00` -> `0x5fe950`).
+    rig.zoom_glide = Some(CAM_MOVE_SPEED);
     cam.pitch = pose.pitch.clamp(-CAM_PITCH_LIMIT, CAM_PITCH_LIMIT);
     cam.yaw = wrap_pi(face_yaw + pose.yaw);
     moved
@@ -389,7 +430,10 @@ pub(super) fn plugin(app: &mut App) {
     app.init_resource::<CameraViews>()
         .add_message::<BarberView>()
         // After the config load, so the persisted views are in before anything selects one.
-        .add_systems(Startup, load_saved_views.after(crate::cvars::CvarLoad))
+        .add_systems(
+            Startup,
+            load_saved_views.after(crate::host::cvars::CvarLoad),
+        )
         .add_systems(
             Update,
             drain_view_requests
@@ -399,6 +443,16 @@ pub(super) fn plugin(app: &mut App) {
                 .before(super::controller::seat)
                 // Capture parks the camera itself; the barber's view must not move it.
                 .run_if(not(resource_exists::<crate::run_mode::CaptureMode>)),
+        )
+        // The `MoveView*` verbs' motion, after every `OnUpdate`'s calls and ahead of the seat.
+        .add_systems(
+            Update,
+            motion::move_view
+                .in_set(super::CameraSeatSet)
+                .after(drain_view_requests)
+                .before(super::controller::seat)
+                .run_if(not(resource_exists::<crate::run_mode::CaptureMode>))
+                .in_set(benilla_session::char_select::InWorldGated),
         );
 }
 
@@ -499,6 +553,65 @@ mod tests {
         assert_eq!(views.pose(1).distance, 0.0);
     }
 
+    /// `0x5ff8e0` reads the stored view against the default strings, within 0.001, and a default
+    /// view is still one after its trip through the CVars' `%f` text.
+    #[test]
+    fn only_a_stored_pose_off_its_default_makes_a_view_custom() {
+        for view in 0..VIEW_COUNT {
+            let [d, p, y] = ViewPose::shipped(view).to_reference();
+            let mut views = CameraViews::default();
+            views.set(view);
+            views.save(
+                view,
+                ViewPose::from_reference(
+                    d.parse().unwrap(),
+                    p.parse().unwrap(),
+                    y.parse().unwrap(),
+                ),
+            );
+            assert!(views.current_is_default(), "view {view} reloaded");
+        }
+        let shipped = ViewPose::shipped(2);
+        for (distance, pitch, yaw, default) in [
+            (5.0e-4, -5.0e-4, 5.0e-4, true),
+            (2.0e-3, 0.0, 0.0, false),
+            (0.0, 2.0e-3, 0.0, false),
+            (0.0, 0.0, -2.0e-3, false),
+        ] {
+            let mut views = CameraViews::default();
+            views.save(
+                2,
+                ViewPose {
+                    distance: shipped.distance + distance,
+                    pitch: shipped.pitch + pitch,
+                    yaw: shipped.yaw + yaw,
+                },
+            );
+            assert_eq!(
+                views.current_is_default(),
+                default,
+                "{distance} {pitch} {yaw}"
+            );
+            views.set(3);
+            assert!(views.current_is_default(), "only the current view is asked");
+        }
+    }
+
+    /// The barber chair selects view 7 with a pose of its own (`0x603900`), never the default one,
+    /// even at the default's distance; the view left behind is not asked until it is back.
+    #[test]
+    fn the_barber_chair_asks_its_own_view() {
+        for left in [ViewPose::shipped(2), ViewPose::shipped(4)] {
+            let mut views = CameraViews::default();
+            views.save(2, left);
+            let before = views.current_is_default();
+            views.enter_barber(ViewPose::shipped(BARBER_VIEW).distance);
+            assert!(!views.current_is_default(), "seated");
+            assert_eq!(views.barber_left.take(), Some(2));
+            assert_eq!(views.current_is_default(), before, "stood up");
+        }
+    }
+
     #[test]
     fn next_and_prev_stop_at_the_ends() {
         let mut views = CameraViews::default();
@@ -555,7 +668,7 @@ mod tests {
     #[test]
     fn the_view_cvars_are_registered_with_the_references_defaults_and_flags() {
         let registered = |name: &str| {
-            crate::cvars::REGISTERED
+            crate::host::cvars::REGISTERED
                 .iter()
                 .find(|r| r.name.eq_ignore_ascii_case(name))
         };
@@ -564,17 +677,21 @@ mod tests {
                 let name = VIEW_CVARS[view][field];
                 let row = registered(name).unwrap_or_else(|| panic!("{name} is not registered"));
                 assert_eq!(row.default, VIEW_DEFAULTS[view][field], "{name} default");
-                assert_eq!(row.scope, crate::cvars::Scope::Account, "{name} scope");
+                assert_eq!(
+                    row.scope,
+                    crate::host::cvars::Scope::Account,
+                    "{name} scope"
+                );
                 assert!(row.hidden, "{name} must be hidden from Lua (flag 0x40)");
             }
         }
         let active = registered(CVAR_ACTIVE_VIEW).expect("cameraView is registered");
         assert_eq!(active.default, ACTIVE_VIEW_DEFAULT);
-        assert_eq!(active.scope, crate::cvars::Scope::Account);
+        assert_eq!(active.scope, crate::host::cvars::Scope::Account);
         assert!(!active.hidden, "cameraView is visible to Lua (flag 0x10)");
 
         // Hidden rows never reach the Lua VM mirror; `cameraView` does.
-        let cvars = crate::cvars::Cvars::default();
+        let cvars = crate::host::cvars::Cvars::default();
         let seeded = cvars.vm_seed();
         assert!(
             seeded
@@ -594,9 +711,9 @@ mod tests {
 
     #[test]
     fn reference_config_cache_restores_the_same_views() {
-        let mut cvars = crate::cvars::Cvars::default();
+        let mut cvars = crate::host::cvars::Cvars::default();
         cvars.load_scope(
-            crate::cvars::Scope::Account,
+            crate::host::cvars::Scope::Account,
             concat!(
                 "SET cameraView \"4\"\n",
                 "SET cameraDistanceB \"9.250000\"\n",
@@ -618,7 +735,7 @@ mod tests {
         assert_eq!(views.pose(3), ViewPose::shipped(3));
 
         // Account config-cache.wtf carries the modified rows back out.
-        let saved = cvars.compose_scope(crate::cvars::Scope::Account);
+        let saved = cvars.compose_scope(crate::host::cvars::Scope::Account);
         assert!(saved.contains("SET cameraView \"4\"\n"), "{saved}");
         assert!(
             saved.contains("SET cameraDistanceB \"9.250000\"\n"),

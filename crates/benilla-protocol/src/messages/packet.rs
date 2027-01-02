@@ -143,13 +143,15 @@ pub struct CreatureQueryInfo {
     pub rank: u32,
     /// Bit `0x10` (HIDE_FACTION_TOOLTIP) drops the tooltip's faction line.
     pub type_flags: u32,
-    /// The tooltip's green CIVILIAN line and the dishonorable-kill mark.
+    /// The dishonorable-kill mark; the 3.3.5a record carries none.
     pub civilian: bool,
     /// The tooltip's white LEADER line.
     pub racial_leader: bool,
     /// The template's first display id, `0` if none, for drawing an unseen creature; a spawned
     /// unit may use any of its four ids, so its own display id wins.
     pub display_id: u32,
+    /// The template's second to fourth display ids, `0` where unset (record `+0x28`-`+0x30`).
+    pub other_display_ids: [u32; 3],
     /// The health and power multipliers, which `GetUnitHealthModifier`/`GetUnitPowerModifier`
     /// answer for a non-hunter's pet (`0x71b8d0`, `0x71b960`).
     pub health_modifier: f32,
@@ -579,6 +581,7 @@ pub enum ServerPacket {
     PetNameQueryResponse {
         pet_number: u32,
         name: String,
+        name_timestamp: u32,
         /// The name's five declined forms, when the answer carries them.
         declensions: Option<[String; 5]>,
     },
@@ -1856,7 +1859,7 @@ pub enum ServerPacket {
         statuses: Vec<u8>,
         /// Full parsed per-addon records (status, optional 256-byte `.pub` key, optional `.url`).
         records: Vec<crate::messages::AddonInfoRecord>,
-        /// The trailing banned list, read whole; nothing applies it.
+        /// The trailing banned list.
         banned: Vec<crate::messages::BannedAddon>,
     },
     /// `SMSG_HEALTH_UPDATE`: a unit's predicted health.

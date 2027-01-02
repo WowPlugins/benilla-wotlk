@@ -157,6 +157,8 @@ pub(crate) fn set_shown(lua: &Lua, h: FrameHandle, shown: bool) {
 /// after its whole subtree has. Each step re-reads the gate, so a frame an earlier handler hid, or
 /// whose parent it hid, is not shown.
 pub(super) fn show_this(lua: &Lua, h: FrameHandle) {
+    // A model pane's show override copies its unit before the base show (`0x597870`).
+    super::modelframe::copy_on_show(lua, h, false);
     if is_tooltip(lua, h) && !super::tooltip::show_this_override(lua, h) {
         return;
     }
@@ -445,6 +447,7 @@ pub(super) fn fire_visibility_changes(lua: &Lua, changed: Vec<FrameHandle>) {
     focus_left_index(lua, world_exit);
     for (h, id, visible) in items {
         if visible {
+            super::modelframe::copy_on_show(lua, h, true);
             let mut model = crate::script::model_mut_of(lua);
             super::object::toplevel::raise_on_show(&mut model, h);
         } else {
@@ -598,6 +601,30 @@ fn arg_name(n: usize) -> std::borrow::Cow<'static, str> {
         Some(name) => (*name).into(),
         None => format!("arg{n}").into(),
     }
+}
+
+/// Fire `OnValueChanged` when `changed` carries a new value, a Slider's slot `+0x330` and a StatusBar's
+/// `+0x32c`, outside any model borrow; errors are recorded in [`Model::errors`].
+pub(super) fn fire_value_changed(
+    lua: &Lua,
+    this: &Table,
+    changed: Option<f32>,
+) -> mlua::Result<()> {
+    let Some(value) = changed else { return Ok(()) };
+    let id = {
+        let h = crate::script::object::frame_handle_of(lua, this)?;
+        let mut model = crate::script::model_mut_of(lua);
+        model.frame_id(h)
+    };
+    if let Err(e) = fire_widget_handler(
+        lua,
+        id,
+        "OnValueChanged",
+        vec![Value::Number(f64::from(value))],
+    ) {
+        crate::script::model_mut_of(lua).record_lua_error(&e);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

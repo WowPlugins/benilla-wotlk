@@ -4,6 +4,7 @@
 //! `getglobal("ADDON_"..reason)` (`UIParent.lua:642`), so its spelling is the contract. Verdicts
 //! come from [`super::addon_gate`], the reference's load gate (`0x5f7e90`).
 
+use crate::script::binding_abi::string;
 use std::path::PathBuf;
 
 use mlua::{Lua, MultiValue, Value};
@@ -52,6 +53,9 @@ pub struct AddOnInfo {
     /// of 2 and otherwise only zeroed, so an addon the reply skips stays visible. A retail server
     /// answers 2 for all twelve `Blizzard_*` addons.
     pub hidden: bool,
+    /// Banned, the record's status 2 once the server has replied (`0x5f79a0`): it does not load,
+    /// its security token is `BANNED` and it shows no URL.
+    pub banned: bool,
     /// The files live in the patch chain, not the AddOns folder: Blizzard's twelve LoadOnDemand
     /// addons, read at `Interface/AddOns/<Name>/<file>` and loaded as a player's addon is.
     pub chain: bool,
@@ -200,6 +204,7 @@ fn gate_rows(model: &Model) -> Vec<GateRow<'_>> {
         .map(|a| GateRow {
             name: &a.name,
             enabled: a.enabled,
+            banned: a.banned,
             interface: a.interface,
             load_on_demand: a.load_on_demand,
             loaded: a.loaded,
@@ -227,13 +232,18 @@ fn verdict(model: &Model, i: usize) -> Verdict {
     can_load(&gate_rows(model), i, false, version_check(model))
 }
 
-fn lua_str(lua: &Lua, s: &str) -> mlua::Result<Value> {
-    Ok(Value::String(lua.create_string(s)?))
+/// The security token (`0x5f4c90`).
+fn security(a: &AddOnInfo) -> &'static str {
+    match (a.banned, a.secure) {
+        (true, _) => "BANNED",
+        (false, true) => "SECURE",
+        (false, false) => "INSECURE",
+    }
 }
 
 fn opt_str(lua: &Lua, s: &Option<String>) -> mlua::Result<Value> {
     match s {
-        Some(s) => lua_str(lua, s),
+        Some(s) => string(lua, s),
         None => Ok(Value::Nil),
     }
 }
@@ -269,13 +279,13 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                     // An unknown name answers placeholders, the caller's own string first.
                     None => {
                         return Ok(MultiValue::from_vec(vec![
-                            lua_str(lua, &name)?,
+                            string(lua, &name)?,
                             Value::Nil,
                             Value::Nil,
                             Value::Nil,
                             Value::Nil,
-                            lua_str(lua, "MISSING")?,
-                            lua_str(lua, "INSECURE")?,
+                            string(lua, "MISSING")?,
+                            string(lua, "INSECURE")?,
                         ]))
                     }
                 },
@@ -283,16 +293,16 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let reason = verdict(&model, i).token();
             let a = &model.addons[i];
             Ok(MultiValue::from_vec(vec![
-                lua_str(lua, &a.name)?,
+                string(lua, &a.name)?,
                 opt_str(lua, &a.title)?,
                 opt_str(lua, &a.notes)?,
                 flag(a.enabled),
                 flag(reason.is_none()),
                 match &reason {
-                    Some(r) => lua_str(lua, r)?,
+                    Some(r) => string(lua, r)?,
                     None => Value::Nil,
                 },
-                lua_str(lua, if a.secure { "SECURE" } else { "INSECURE" })?,
+                string(lua, security(a))?,
             ]))
         })?,
     )?;
@@ -339,7 +349,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             };
             let mut out = Vec::new();
             for dep in &model.addons[i].dependencies {
-                out.push(lua_str(lua, dep)?);
+                out.push(string(lua, dep)?);
             }
             Ok(MultiValue::from_iter(out))
         })?,
@@ -363,7 +373,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case(&field))
             {
-                Some((_, v)) => lua_str(lua, v),
+                Some((_, v)) => string(lua, v),
                 None => Ok(Value::Nil),
             }
         })?,
@@ -484,7 +494,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let Some(i) = index else {
                 return Ok(MultiValue::from_vec(vec![
                     Value::Nil,
-                    lua_str(lua, "MISSING")?,
+                    string(lua, "MISSING")?,
                 ]));
             };
             // One record for the call and the calls inside it (`ds:` counts them), drained when the
@@ -504,7 +514,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 Ok(()) => Ok(MultiValue::from_vec(vec![Value::Integer(1), Value::Nil])),
                 Err(reason) => Ok(MultiValue::from_vec(vec![
                     Value::Nil,
-                    lua_str(lua, &reason)?,
+                    string(lua, &reason)?,
                 ])),
             }
         })?,
@@ -895,16 +905,17 @@ pub(super) fn install_glue(lua: &Lua) -> mlua::Result<()> {
             let reason = verdict.token();
             let a = &model.addons[i];
             Ok(MultiValue::from_vec(vec![
-                lua_str(lua, &a.name)?,
+                string(lua, &a.name)?,
                 opt_str(lua, &a.title)?,
                 opt_str(lua, &a.notes)?,
-                opt_str(lua, &a.url)?,
+                // None for a banned addon (`0x5f74b0`).
+                opt_str(lua, if a.banned { &None } else { &a.url })?,
                 flag(reason.is_none()),
                 match &reason {
-                    Some(r) => lua_str(lua, r)?,
+                    Some(r) => string(lua, r)?,
                     None => Value::Nil,
                 },
-                lua_str(lua, if a.secure { "SECURE" } else { "INSECURE" })?,
+                string(lua, security(a))?,
                 Value::Nil,
             ]))
         })?,
@@ -920,7 +931,7 @@ pub(super) fn install_glue(lua: &Lua) -> mlua::Result<()> {
             let i = glue_index(lua, &model, index, "Usage: GetAddOnDependencies(index)")?;
             let mut out = Vec::new();
             for dep in &model.addons[i].dependencies {
-                out.push(lua_str(lua, dep)?);
+                out.push(string(lua, dep)?);
             }
             Ok(MultiValue::from_iter(out))
         })?,

@@ -6,14 +6,16 @@
 //! and the bare self-addressed move ([`apply_self_move`]): a `MSG_MOVE_*` naming our own guid,
 //! which owes no ack and which the reference applies.
 
-use crate::creature_anim::move_flags::MoveFlags;
+use crate::units::creature_anim::move_event::Repicks;
+use crate::units::creature_anim::move_flags::MoveFlags;
 use benilla_protocol::MoveMode;
 use bevy::prelude::*;
 
 use benilla_assets::coords::{bevy_to_wow, wow_to_bevy};
+use benilla_movement::blend::BLENDS;
 
-use crate::creature_anim::{move_flags, wrap_pi};
-use crate::net::{
+use crate::units::creature_anim::{move_flags, wrap_pi};
+use benilla_session::net::{
     ClientCommand, KnockBackMessage, MoveModeMessage, NetCommands, SelfCreateMover,
     SelfMoveMessage, SpeedChangeMessage, TeleportMessage, WorldportMessage,
 };
@@ -36,26 +38,31 @@ pub(super) fn flush_outgoing(world: &mut World, unit: Option<u64>) {
     flush_queue(world, true, unit);
 }
 
-/// The queue's flush (`0x6ed7e0`) on the body we drive, the unit `unit`: its passenger record's
-/// wait on its vehicle ended, the held change run ([`crate::vehicle::flush_transit_wait`],
+/// The queue's flush (`0x6ed7e0`) on the body we drive, the unit `unit`: the blend bits leave its
+/// second word first (`0x6ed7f3`), so no event's ack carries them; its passenger record's
+/// wait on its vehicle ended, the held change run ([`crate::units::vehicle::flush_transit_wait`],
 /// `0x6ed7f9`-`0x6ed829`); each queued event in order ([`flush_events`]); then the halt
 /// (`0x6ed871` -> `0x6e9980`), which the outgoing mover's flush always runs (`halt_always`,
 /// `0x6ee920` pushes 1) and the incoming one's only when no path without `0x400` holds the body
-/// (`0x6ed85c`-`0x6ed86d`, `0x6ee870` pushes 0). The blend bits' clear ahead of it (`0x6ed7f3`)
-/// is #1973.
+/// (`0x6ed85c`-`0x6ed86d`, `0x6ee870` pushes 0).
 fn flush_queue(world: &mut World, halt_always: bool, unit: Option<u64>) {
-    if let Some(e) = unit.and_then(|g| {
+    // The mover's second word: the one its statuses carry, and the block's own.
+    let mut player = world.resource_mut::<Player>();
+    player.modes.flags2 &= !BLENDS;
+    player.driven.block.flags2 &= !BLENDS;
+    let unit = unit.and_then(|g| {
         world
-            .get_resource::<crate::net::GuidIndex>()
+            .get_resource::<benilla_session::net::GuidIndex>()
             .and_then(|i| i.0.get(&g).copied())
-    }) {
-        crate::vehicle::flush_transit_wait(world, e);
+    });
+    if let Some(e) = unit {
+        crate::units::vehicle::flush_transit_wait(world, e);
     }
     let decks = world
         .run_system_cached(|t: super::TransportQuery| super::driven::decks(&t))
         .unwrap_or_default();
     // The packet clock less the clock now (`0x86ae20`).
-    let now_ms = crate::async_clock::now(world);
+    let now_ms = crate::host::async_clock::now(world);
     let packet_offset = benilla_protocol::client_uptime_ms().wrapping_sub(now_ms);
     let sender = world.get_resource::<NetCommands>().map(|n| n.0.clone());
     // The loop reads the queue's head afresh each pass (`0x6ed832`), so what a sync queues
@@ -69,11 +76,36 @@ fn flush_queue(world: &mut World, halt_always: bool, unit: Option<u64>) {
     }
     let mut player = world.resource_mut::<Player>();
     if halt_always || !player.path_holds() {
+        let (flags, speed) = {
+            let b = &player.driven.block;
+            (b.flags, b.move_speed(false) as f32)
+        };
+        player.driven.repick.halted(flags, speed);
         player.driven.block.halt();
         player.move_flags = MoveFlags::empty();
         player.wire_tail = Default::default();
     }
     player.walking = player.driven.block.flags & benilla_movement::flags::WALKING != 0;
+    // The events are the flushed unit's own, stamped before the body changes hands.
+    if let Some(cue) = player.driven.repick.take() {
+        let body = unit.or_else(|| {
+            let mut q = world.query_filtered::<Entity, With<benilla_session::net::Embodied>>();
+            q.single(world).ok()
+        });
+        stamp_repick(world, body, cue);
+    }
+}
+
+/// Stamps a move event that re-picks on `unit`.
+fn stamp_repick(world: &mut World, unit: Option<Entity>, cue: crate::net::MoveEventCue) {
+    if let Some(mut u) = unit.and_then(|e| world.get_entity_mut(e).ok()) {
+        match u.get_mut::<crate::net::MoveEventCue>() {
+            Some(mut held) => held.tell(cue),
+            None => {
+                u.insert(cue);
+            }
+        }
+    }
 }
 
 /// One batch of the flush's events, in order ([`flush_outgoing`]).
@@ -124,7 +156,7 @@ fn flush_events(
 /// The snap of a flushed teleport that waited on its transport ([`flush_events`]).
 fn snap_flushed_teleport(
     In(t): In<TeleportMessage>,
-    clock: crate::async_clock::AsyncClock,
+    clock: crate::host::async_clock::AsyncClock,
     mut player: ResMut<Player>,
     mut cameras: Query<&mut FlyCam, With<Camera>>,
     transports: super::TransportQuery,
@@ -148,7 +180,11 @@ fn snap_flushed_teleport(
 /// block's as the flush halted it, with its seat or deck (`0x71f0c0`).
 fn send_not_active_mover(net_cmds: &NetCommands, player: &mut Player, me: u64) {
     super::move_trace::mover_claim("NOT_ACTIVE_MOVER", me);
-    let transport = movement_net::wire_transport(player);
+    let transport = player
+        .transport_clock
+        .fill_mover(movement_net::wire_transport(player));
+    // The mover is being handed over: the next one's boarding is no change of transport.
+    player.transport_clock.hand_over();
     let b = player.driven.block;
     let flags =
         movement_net::outbound_flags(b.flags, transport.is_some()) | player.modes.wire_flags();
@@ -167,7 +203,7 @@ fn send_not_active_mover(net_cmds: &NetCommands, player: &mut Player, me: u64) {
         pitch,
         fall_time: b.fall_time_ms,
         jump: flags
-            .intersects(crate::creature_anim::move_flags::FALLING)
+            .intersects(crate::units::creature_anim::move_flags::FALLING)
             .then_some(benilla_protocol::JumpInfo {
                 zspeed: b.fall_velocity,
                 cos_angle: b.move_dir_2d.x,
@@ -193,7 +229,7 @@ fn hand_back_control(player: &mut Player) {
 /// control update later in the same poll wins.
 pub(crate) fn hand_back_control_at_create(world: &mut World) {
     let me = world
-        .get_resource::<crate::net::SelfGuid>()
+        .get_resource::<benilla_session::net::SelfGuid>()
         .and_then(|g| g.0);
     if let Some(e) = me.and_then(|g| unit_entity(world, g)) {
         world.entity_mut(e).insert(LocalControl);
@@ -236,12 +272,12 @@ pub(crate) fn clear_deferred_control(world: &mut World) {
 /// The unit `guid` names, held as a unit (`0x4d4db0`, mask 8).
 fn unit_entity(world: &World, guid: u64) -> Option<Entity> {
     let e = *world
-        .get_resource::<crate::net::GuidIndex>()?
+        .get_resource::<benilla_session::net::GuidIndex>()?
         .0
         .get(&guid)?;
     world
-        .get::<crate::net::ObjectStore>(e)
-        .is_some_and(crate::net::ObjectStore::is_unit)
+        .get::<benilla_session::net::ObjectStore>(e)
+        .is_some_and(benilla_session::net::ObjectStore::is_unit)
         .then_some(e)
 }
 
@@ -250,15 +286,15 @@ pub(crate) fn in_local_control(world: &World, guid: u64) -> bool {
     unit_entity(world, guid).is_some_and(|e| world.get::<LocalControl>(e).is_some())
 }
 
-/// The active camera's target (`[camera+0x88]`): the far-sight toggle's object, else our player
-/// (`0x5186a0`).
+/// The active camera's target (`[camera+0x88]`, set at `0x4f6f50`): the far-sight toggle's
+/// object, else our player (`0x5186a0`).
 fn camera_target(world: &World) -> Option<u64> {
     world
-        .get_resource::<crate::far_sight::FarSightCamera>()
+        .get_resource::<crate::player::far_sight::FarSightCamera>()
         .and_then(|c| c.0)
         .or_else(|| {
             world
-                .get_resource::<crate::net::SelfGuid>()
+                .get_resource::<benilla_session::net::SelfGuid>()
                 .and_then(|g| g.0)
         })
 }
@@ -301,7 +337,7 @@ fn run_control_update(world: &mut World, unit: Entity, guid: u64, allow: bool) {
     };
     crate::net::handlers::step(world, crate::net::control_flag_half, ev);
     let global = world
-        .get_resource::<crate::vehicle::MoverGlobal>()
+        .get_resource::<crate::units::vehicle::MoverGlobal>()
         .map_or(0, |g| g.0);
     let camera = camera_target(world);
     let store = if camera == Some(guid) {
@@ -320,7 +356,7 @@ fn run_control_update(world: &mut World, unit: Entity, guid: u64, allow: bool) {
         None
     };
     if let Some(guid) = store {
-        crate::vehicle::set_active_mover(world, guid);
+        crate::units::vehicle::set_active_mover(world, guid);
     }
 }
 
@@ -331,7 +367,7 @@ fn run_control_update(world: &mut World, unit: Entity, guid: u64, allow: bool) {
 /// (`0x7290ee`-`0x7290fd`).
 pub(crate) fn mover_outgoing(world: &mut World, old: u64) {
     let self_guid = world
-        .get_resource::<crate::net::SelfGuid>()
+        .get_resource::<benilla_session::net::SelfGuid>()
         .and_then(|g| g.0);
     let Some(net) = world
         .get_resource::<NetCommands>()
@@ -357,10 +393,16 @@ pub(crate) fn mover_outgoing(world: &mut World, old: u64) {
 /// re-seat.
 pub(crate) fn mover_stored(world: &mut World, guid: u64) {
     let self_guid = world
-        .get_resource::<crate::net::SelfGuid>()
+        .get_resource::<benilla_session::net::SelfGuid>()
         .and_then(|g| g.0);
+    if let Some(unit) = world
+        .get_resource::<benilla_session::net::GuidIndex>()
+        .and_then(|i| i.0.get(&guid).copied())
+    {
+        crate::net::keep_relayed_word(world, unit);
+    }
     let modes = (guid != 0).then(|| unit_modes(world, guid));
-    let seat = crate::vehicle::seat_of(world, guid);
+    let seat = crate::units::vehicle::seat_of(world, guid);
     if guid != 0 {
         keep_ended_path(world, guid);
     }
@@ -394,7 +436,7 @@ fn keep_ended_path(world: &mut World, new: u64) {
         .filter(|&g| g != new)
         .and_then(|g| {
             world
-                .get_resource::<crate::net::GuidIndex>()?
+                .get_resource::<benilla_session::net::GuidIndex>()?
                 .0
                 .get(&g)
                 .copied()
@@ -438,7 +480,7 @@ pub(crate) fn queue_fall(world: &mut World) {
 /// both push 0.
 pub(crate) fn flush_for_move(world: &mut World, guid: u64) {
     let self_guid = world
-        .get_resource::<crate::net::SelfGuid>()
+        .get_resource::<benilla_session::net::SelfGuid>()
         .and_then(|g| g.0);
     if world
         .get_resource::<Player>()
@@ -457,11 +499,11 @@ pub(crate) fn flush_for_move(world: &mut World, guid: u64) {
 /// time (`0x6eccf0` at `0x6ee910`).
 pub(crate) fn mover_activated(world: &mut World, guid: u64) {
     let self_guid = world
-        .get_resource::<crate::net::SelfGuid>()
+        .get_resource::<benilla_session::net::SelfGuid>()
         .and_then(|g| g.0);
     let ours = self_guid == Some(guid);
     let unit = world
-        .get_resource::<crate::net::GuidIndex>()
+        .get_resource::<benilla_session::net::GuidIndex>()
         .and_then(|i| i.0.get(&guid).copied());
     if world.get_resource::<Player>().is_none() {
         return;
@@ -479,6 +521,18 @@ pub(crate) fn mover_activated(world: &mut World, guid: u64) {
         }
     }
     flush_queue(world, false, Some(guid));
+    // The flush halts the unit's own word (`0x6ed871`), which waits on its relayed motion until the
+    // re-seat; a path the re-seat drops stops as one that ends does (`0x6eb1f5`).
+    if !ours {
+        let mut repick = Repicks::default();
+        if let Some(m) = unit.and_then(|e| world.get::<crate::net::RemoteMotion>(e)) {
+            repick.halted(m.flags.bits(), m.base_speed.unwrap_or(m.speed));
+        }
+        repick.event(unit.is_some_and(|e| world.get::<crate::net::Spline>(e).is_some()));
+        if let Some(cue) = repick.take() {
+            stamp_repick(world, unit, cue);
+        }
+    }
     let at = world
         .resource::<Player>()
         .driven
@@ -486,11 +540,13 @@ pub(crate) fn mover_activated(world: &mut World, guid: u64) {
         .unwrap_or_default();
     // A path marked `0x400` stops as the active mover's (`0x6eaec9`-`0x6eaf36`): removed, a fall
     // tried, its done sent and the done's sync run (`0x71f280`, `0x71f28a`). Our body's is on the
-    // block we drive; another unit's on its own body.
+    // block we drive; another unit's on its own body. A parabolic one lands again (`0x6eae9c`).
+    let mut landed = Repicks::default();
     let ended = if ours {
         let mut player = world.resource_mut::<Player>();
         match player.driven.path.take() {
             Some(p) if !p.live() => {
+                landed.path_stopped(p.flags, &player.driven.block);
                 let b = super::driven::drop_path(&mut player.driven.block);
                 Some((p.id, b))
             }
@@ -504,9 +560,13 @@ pub(crate) fn mover_activated(world: &mut World, guid: u64) {
             .and_then(|mut body| {
                 let body = &mut *body;
                 let p = body.path.take_if(|p| !p.live())?;
+                landed.path_stopped(p.flags, &body.block);
                 Some((p.id, super::driven::drop_path(&mut body.block)))
             })
     };
+    if let Some(cue) = landed.take() {
+        stamp_repick(world, unit, cue);
+    }
     if let Some((id, b)) = ended {
         let decks = world
             .run_system_cached(|t: super::TransportQuery| super::driven::decks(&t))
@@ -582,6 +642,10 @@ fn hand_over_driven(
     // The block is the new unit's from here (`[movement+0x44]`), put where that unit stands as it
     // is taken, however alike the last one's pose.
     player.driven.wrote = None;
+    // The activation queues an event on the unit taken, which lists it (`0x6ee910` -> `0x6eccf0`,
+    // `0x6ecd3f`), or keeps its live path, which keeps it listed; its update ends in a decision.
+    player.driven.unlisted = false;
+    player.driven.passed_over = false;
     let queue = std::mem::take(&mut player.driven.queue);
     let own_block = player.driven.block;
     let path = player.driven.path.take().map(|p| (p, player.driven.block));
@@ -637,7 +701,7 @@ fn hand_over_driven(
 /// The modes `guid`'s own word and second word hold, as the take-control edge reads them.
 fn unit_modes(world: &World, guid: u64) -> super::state::MoveModes {
     let Some(e) = world
-        .get_resource::<crate::net::GuidIndex>()
+        .get_resource::<benilla_session::net::GuidIndex>()
         .and_then(|i| i.0.get(&guid).copied())
     else {
         return Default::default();
@@ -651,7 +715,7 @@ fn unit_modes(world: &World, guid: u64) -> super::state::MoveModes {
         0
     };
     let word2 = world
-        .get::<crate::vehicle::MoveFlags2>(e)
+        .get::<crate::units::vehicle::MoveFlags2>(e)
         .map_or(0, |m| m.0)
         | swim_fly;
     super::state::MoveModes::of_unit(word, word2)
@@ -684,7 +748,7 @@ pub(super) fn run_body_queue(
         return;
     }
     // A path run out stops as a unit we do not move stops it, kept marked `0x400` (`0x6eae7c`,
-    // the return at `0x6eaecb`).
+    // the return at `0x6eaecb`); its walk's end has told the landing or the event.
     if let Some((mut path, mut block)) = player.body_path.take() {
         path.stop(&mut block);
         player.body_ended = Some(path);
@@ -701,11 +765,16 @@ pub(super) fn run_body_queue(
             & (benilla_movement::flags::ROOT | benilla_movement::flags::PENDING_ROOT)
             != 0;
         match q.event {
-            super::move_queue::MoveEvent::Server(ack) => player.body_owed.push(ack),
+            super::move_queue::MoveEvent::Server(ack) => {
+                player.body_repick.event(ack.repicks(block.flags));
+                player.body_owed.push(ack);
+            }
             // A movement event under the hold or a root is dropped (`0x6ef927`, `0x6ef967`).
             e if e.is_movement() && (held || rooted) => {}
             e => {
-                let _ = super::driven::run_case(&mut block, e, liquid);
+                if let super::driven::Case::Ran = super::driven::run_case(&mut block, e, liquid) {
+                    player.body_repick.event(e.repicks(block.flags));
+                }
             }
         }
     }
@@ -718,14 +787,28 @@ pub(super) fn body_update(
     mut player: ResMut<Player>,
     point: benilla_world::world_point::WorldPoint,
     transports: super::TransportQuery,
-    me: Query<Has<crate::vehicle::TransitWait>, With<crate::net::SelfPlayer>>,
+    mut me: Query<
+        (
+            Has<crate::units::vehicle::TransitWait>,
+            Option<&mut crate::net::MoveEventCue>,
+        ),
+        With<benilla_session::net::SelfPlayer>,
+    >,
 ) {
     let decks = super::driven::decks(&transports);
     let liquid = |b: &benilla_movement::block::MoveBlock| {
         super::swim::surface_over_feet(&point, super::driven::world_of(b, &decks)).is_some()
     };
-    let waiting = me.single().unwrap_or(false);
+    let (waiting, cue) = match me.single_mut() {
+        Ok((waiting, cue)) => (waiting, cue),
+        Err(_) => (false, None),
+    };
     run_body_queue(&mut player, now_ms, waiting, &liquid);
+    if let Some(found) = player.body_repick.take() {
+        if let Some(mut cue) = cue {
+            cue.tell(found);
+        }
+    }
 }
 
 /// The update of the units neither ours nor the mover (`0x6f13e0`): each off a path (`0x6f1421`)
@@ -734,7 +817,7 @@ pub(super) fn body_update(
 pub(super) fn other_units_update(world: &mut World) {
     use movement_net::OwedAck;
     let self_guid = world
-        .get_resource::<crate::net::SelfGuid>()
+        .get_resource::<benilla_session::net::SelfGuid>()
         .and_then(|g| g.0);
     let Some(player) = world.get_resource::<Player>() else {
         return;
@@ -752,12 +835,12 @@ pub(super) fn other_units_update(world: &mut World) {
     units.dedup();
     for guid in units {
         let unit = world
-            .get_resource::<crate::net::GuidIndex>()
+            .get_resource::<benilla_session::net::GuidIndex>()
             .and_then(|i| i.0.get(&guid).copied());
         // One whose move waits on its vehicle keeps its queue whole (`0x6ef8b5`).
         if unit.is_some_and(|e| {
             world.get::<crate::net::Spline>(e).is_some()
-                || world.get::<crate::vehicle::TransitWait>(e).is_some()
+                || world.get::<crate::units::vehicle::TransitWait>(e).is_some()
         }) {
             continue;
         }
@@ -807,18 +890,32 @@ pub(super) fn other_units_update(world: &mut World) {
         }
         owed.sort_by_key(OwedAck::arrival);
         info!("{} move events run on {guid:#x} (acked)", owed.len());
-        let Some(net) = world.get_resource::<NetCommands>() else {
-            continue;
-        };
-        movement_net::ack_body(
-            &net.0,
-            &owed,
-            now.wire_flags(),
-            now.flags2,
-            body.pos,
-            body.yaw,
-            body.tail,
-        );
+        // Each is an event of the unit's own (`0x7413f0` -> `0x73ed10`) over its word.
+        let moves = unit.map_or(0, |e| {
+            let relayed = world.get::<crate::net::RemoteMotion>(e);
+            let body = || world.get::<crate::net::UnitBody>(e).map(|b| b.block.flags);
+            relayed.map(|m| m.flags.bits()).or_else(body).unwrap_or(0)
+        });
+        let mut repick = Repicks::default();
+        for ack in &owed {
+            repick.event(ack.repicks(moves));
+        }
+        let net = world.get_resource::<NetCommands>().map(|n| n.0.clone());
+        if let (Some(net), Some(mut player)) = (net, world.get_resource_mut::<Player>()) {
+            movement_net::ack_body(
+                &net,
+                &mut player.transport_clock,
+                &owed,
+                now.wire_flags(),
+                now.flags2,
+                body.pos,
+                body.yaw,
+                body.tail,
+            );
+        }
+        if let Some(cue) = repick.take() {
+            stamp_repick(world, unit, cue);
+        }
     }
 }
 
@@ -857,11 +954,21 @@ pub(super) fn our_body_moved(
             },
         ),
     };
-    // The flush (`0x6ed7e0`): the server's events owed, the walk toggle's mode set (`0x6ed0f0`),
-    // the input's other events let go with no send.
+    // The flush (`0x6ed7e0`): the blend bits first (`0x6ed7f3`), then the server's events owed, the
+    // walk toggle's mode set (`0x6ed0f0`), the input's other events let go with no send.
+    block.flags2 &= !BLENDS;
+    if let Some(own) = player.own_modes.as_mut() {
+        own.flags2 &= !BLENDS;
+    }
     for q in player.body_queue.take() {
         match q.event {
-            super::move_queue::MoveEvent::Server(ack) => player.body_owed.push(ack),
+            super::move_queue::MoveEvent::Server(mut ack) => {
+                // The word it held ahead of the event, which an earlier ack is sent with.
+                if let movement_net::OwedAck::Mode { before2, .. } = &mut ack {
+                    *before2 &= !BLENDS;
+                }
+                player.body_owed.push(ack);
+            }
             super::move_queue::MoveEvent::RunMode { run } => block.set_run_mode(run),
             _ => {}
         }
@@ -918,13 +1025,13 @@ impl OwnBody {
     /// Our body's pose, with its seat's tail as the vehicle follow writes a seated body's.
     pub(super) fn of(
         t: &Transform,
-        rider: Option<&crate::transport::TransportRider>,
-        seat: Option<&crate::vehicle::Passenger>,
+        rider: Option<&crate::game_world::transport::TransportRider>,
+        seat: Option<&crate::units::vehicle::Passenger>,
     ) -> Self {
         Self {
             pos: t.translation,
             yaw: super::server_ride::yaw_of(t.rotation),
-            tail: crate::vehicle::seat_tail(rider, seat),
+            tail: crate::units::vehicle::seat_tail(rider, seat),
         }
     }
 }
@@ -935,7 +1042,7 @@ impl OwnBody {
 /// already on its state.
 pub(crate) fn body_acks_before_the_return(world: &mut World, guid: u64) {
     let ours = world
-        .get_resource::<crate::net::SelfGuid>()
+        .get_resource::<benilla_session::net::SelfGuid>()
         .is_some_and(|g| g.0 == Some(guid));
     let away = world
         .get_resource::<Player>()
@@ -951,9 +1058,9 @@ pub(crate) fn body_acks_before_the_return(world: &mut World, guid: u64) {
     };
     let mut q = world.query_filtered::<(
         &Transform,
-        Option<&crate::transport::TransportRider>,
-        Option<&crate::vehicle::Passenger>,
-    ), With<crate::net::SelfPlayer>>();
+        Option<&crate::game_world::transport::TransportRider>,
+        Option<&crate::units::vehicle::Passenger>,
+    ), With<benilla_session::net::SelfPlayer>>();
     let body = q
         .single(world)
         .ok()
@@ -970,6 +1077,7 @@ pub(crate) fn body_acks_before_the_return(world: &mut World, guid: u64) {
     let own = player.own_modes.unwrap_or(player.modes);
     movement_net::ack_body(
         &net.0,
+        &mut player.transport_clock,
         &owed,
         own.wire_flags(),
         own.flags2,
@@ -982,13 +1090,14 @@ pub(crate) fn body_acks_before_the_return(world: &mut World, guid: u64) {
 /// Apply this frame's server-authored movement and send each ack. Returns the forced speed and
 /// mode changes for the controller to queue as the mover's events in wire order, except
 /// pre-control or detached, where they are acked here.
-/// `self_pose` is the streamed self entity's translation and yaw, the take-control target, and
-/// `driven` that body's guid, its own modes word ([`crate::net::UnitMoveModes`]) and its second
-/// flags word.
+/// `now_ms` is the movement clock, `self_pose` the streamed self entity's translation and yaw, the
+/// take-control target, and `driven` that body's guid, its own modes word
+/// ([`crate::net::UnitMoveModes`]) and its second flags word.
 // `control`'s own transports query, passed through.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(super) fn apply_server_moves(
     time: &Time,
+    now_ms: u32,
     commands: &mut Commands,
     player: &mut Player,
     cam: &mut FlyCam,
@@ -1016,6 +1125,8 @@ pub(super) fn apply_server_moves(
     // Cross-map worldport: snap, bump `CurrentMap` for the terrain streamer, ack if required.
     for w in worldports.read() {
         player.teleported = true;
+        // The port's load ran at this pass's timers, so a create read beside it is the new map's.
+        player.awaits_create = w.needs_ack;
         let riding = w.transport_entry.is_some() && player.ride.is_some();
         if riding {
             // Riding through: the pose is deck-local (`Player.cpp:2114`) and the boat survived the
@@ -1078,8 +1189,10 @@ pub(super) fn apply_server_moves(
     }
     // Our body's create forces its mover state in (`0x6f1520`), not a possessed unit's.
     for c in &creates {
+        // The body is there again, whichever unit we drive.
+        player.awaits_create = false;
         if player.foreign_mover.is_none() {
-            apply_self_create(player, c);
+            apply_self_create(player, c, now_ms);
         }
     }
     // Bare self-addressed moves, after the teleports so a same-frame teleport wins the pose.
@@ -1105,7 +1218,7 @@ pub(super) fn apply_server_moves(
             let yaw = player.seat.map_or(yaw, |s| s.facing());
             // A mover change tears down the outgoing mover's state, as the reference's mover
             // setter halts the mover it takes (`0x6ed7e0` -> `0x6e9980`). A login needs none:
-            // `release_on_session_end` already reset the whole resource.
+            // the game's destroy already reset the whole resource.
             if !first {
                 player.vel_y = 0.0;
                 player.horiz_vel = Vec3::ZERO;
@@ -1136,7 +1249,7 @@ pub(super) fn apply_server_moves(
                 // possessed unit's, and a taken unit keeps the `FLYING` its own block holds
                 // (`0x729010` hands that block the control).
                 let taken_flying = driven.is_some_and(|(_, w, _)| {
-                    w.intersects(crate::creature_anim::move_flags::FLYING)
+                    w.intersects(crate::units::creature_anim::move_flags::FLYING)
                 });
                 if player.foreign_mover.is_some() && taken_flying {
                     use benilla_movement::flags as bf;
@@ -1165,6 +1278,7 @@ pub(super) fn apply_server_moves(
             }
             if first {
                 player.settling = true; // settle once the initial ground loads
+                player.tells_fall = true;
                 player.settle_since = time.elapsed_secs();
                 player.settle_deadline = time.elapsed_secs() + SETTLE_TIMEOUT;
                 player.world_stale = true;
@@ -1212,6 +1326,7 @@ pub(super) fn apply_server_moves(
         let own = player.own_modes.unwrap_or_default();
         movement_net::ack_body(
             &net_cmds.0,
+            &mut player.transport_clock,
             &body_owed,
             own.wire_flags(),
             own.flags2,
@@ -1377,7 +1492,7 @@ fn release_held(
         if Some(h.guid) == body {
             body_owed.push(movement_net::OwedAck::Height(h));
         } else {
-            player.collision_height = crate::entities::CollisionHeight(h.height);
+            player.collision_height = crate::units::entities::CollisionHeight(h.height);
             owed.push(movement_net::OwedAck::Height(h));
         }
     }
@@ -1426,7 +1541,7 @@ pub(crate) fn receive_server_moves(world: &mut World) {
 /// [`receive_server_moves`]'s step.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn receive(
-    clock: crate::async_clock::AsyncClock,
+    clock: crate::host::async_clock::AsyncClock,
     mut commands: Commands,
     mut player: ResMut<Player>,
     mut cameras: Query<&mut FlyCam, With<Camera>>,
@@ -1437,14 +1552,14 @@ fn receive(
         MessageReader<KnockBackMessage>,
     ),
     transports: super::TransportQuery,
-    index: Option<Res<crate::net::GuidIndex>>,
-    self_guid: Res<crate::net::SelfGuid>,
-    driven: Query<&crate::net::Guid, With<super::Embodied>>,
+    index: Option<Res<benilla_session::net::GuidIndex>>,
+    self_guid: Res<benilla_session::net::SelfGuid>,
+    driven: Query<&benilla_session::net::Guid, With<benilla_session::net::Embodied>>,
     own_body: Query<
         (),
         (
-            With<crate::net::SelfPlayer>,
-            Without<super::Embodied>,
+            With<benilla_session::net::SelfPlayer>,
+            Without<benilla_session::net::Embodied>,
             Without<Camera>,
         ),
     >,
@@ -1568,7 +1683,7 @@ fn apply_teleport(
             transports
                 .iter()
                 .find(|(_, g, .., store)| g.0 == guid && super::is_transport(store))
-                .map(|(boat, _, _, _, entity, _)| (*boat, entity, guid, local, yaw))
+                .map(|(boat, _, _, entity, _)| (*boat, entity, guid, local, yaw))
         });
     match (deck, boat, board) {
         (Some((_, local, local_yaw)), Some(boat), _) => {
@@ -1592,12 +1707,12 @@ fn apply_teleport(
 
 /// A unit's collision height becomes the granted one (`0x6e9600` writes the block's `+0xcc`).
 fn set_collision_height(world: &mut World, guid: u64, height: f32) {
-    let index = world.get_resource::<crate::net::GuidIndex>();
+    let index = world.get_resource::<benilla_session::net::GuidIndex>();
     let Some(e) = index.and_then(|i| i.0.get(&guid).copied()) else {
         return;
     };
     if let Ok(mut unit) = world.get_entity_mut(e) {
-        unit.insert(crate::entities::CollisionHeight(height));
+        unit.insert(crate::units::entities::CollisionHeight(height));
     }
 }
 
@@ -1609,7 +1724,7 @@ fn seat_on_create_deck(
     transports: &super::TransportQuery,
     t: benilla_protocol::TransportPose,
 ) {
-    let Some((boat, guid, _, _, entity, _)) = transports
+    let Some((boat, guid, _, entity, _)) = transports
         .iter()
         .find(|(_, g, .., store)| g.0 == t.guid && super::is_transport(store))
     else {
@@ -1674,6 +1789,7 @@ fn snap_near_teleport(player: &mut Player, cam_yaw: &mut f32, t: &TeleportMessag
     player.move_flags = MoveFlags::empty();
     player.airborne_since = None; // a snap ends any jump arc (no phantom FALL_LAND)
     player.settling = true; // hold (gravity off) until the destination loads
+    player.tells_fall = true;
     player.settle_since = now;
     player.settle_deadline = now + SETTLE_TIMEOUT;
     // The destination's ground may not have streamed yet.
@@ -1689,7 +1805,7 @@ const CREATE_FLAG_MASK: u32 = 0x77ff_fdff;
 /// Our body's create-block mover state, forced over a zeroed word (the create block's movement
 /// apply, `0x6f1520`, `0x77fffdff` with force set): the modes, root included, swimming, flight, the
 /// gait and the pitch, so a login mid-flight is flying from its first frame.
-fn apply_self_create(player: &mut Player, c: &SelfCreateMover) {
+fn apply_self_create(player: &mut Player, c: &SelfCreateMover, now_ms: u32) {
     player.modes.merge_from_wire(c.flags);
     player.modes.flags2 = c.flags2;
     player.modes.rooted = c.flags.intersects(move_flags::ROOT);
@@ -1699,11 +1815,33 @@ fn apply_self_create(player: &mut Player, c: &SelfCreateMover) {
     // The block's word zeroed (`0x6f1584`), then the create's forced in (`0x6eb730` at `0x6f161c`):
     // a key held into a far worldport leaves no move behind it.
     player.driven.block.flags = c.flags.bits() & CREATE_FLAG_MASK;
+    // A block left still by the apply is decided there (`0x6eb9a6`), in the constructor, over no
+    // liquid: dry, it runs the splash line with no sound yet ([`super::swim::DryDecision`]);
+    // swimming, it stops the swim. Our first decision makes it, ahead of the init's.
+    let still = player.driven.block.flags & benilla_movement::flags::KEEPS_LISTED == 0;
+    player.created_still = still;
     // The pitch goes into the block as it is, a write from outside the move.
     player.mover_pitch = c.pitch;
     player.driven.block.pitch = c.pitch;
     player.driven.block.update_anchors(false);
+    // The create decides the body at once (`0x6e8397`) and lists it (`0x7b5020` at `0x6f1658`,
+    // `0x6f16cd`), still or not.
+    player.driven.unlisted = false;
+    player.driven.passed_over = false;
     player.create_deck = c.transport;
+    // Our own create counts as a fall told (`0x73c2d6`), so the first landing is reported at any
+    // drop (`0x73d4b8`).
+    player.told_falling = true;
+    // The fall of a body the server put down at rest. The create queues one (`0x6f16a7`), which the
+    // executor drops under the hold our own init sets (`0x6e7f5f`); the server's time sync behind
+    // the create ends the hold, starts it (`0x6f05d2`-`0x6f05e6`) and sets the heartbeat's deadline
+    // whether it fell or not (`0x6f0629`). We keep no hold, so both are done here. Under the settle
+    // hold they wait for the release.
+    player.driven.block.flags2 = c.flags2;
+    if player.active && !player.settling {
+        player.driven.block.start_falling_unless_free();
+        player.driven.deadline = now_ms.wrapping_add(super::driven::HEARTBEAT_MS);
+    }
 }
 
 /// The reference's masked merge of a server-authored `MOVEMENTFLAGS` (`old ^ ((old ^ wire) &
@@ -1786,7 +1924,6 @@ fn apply_self_move(
             let (vel_y, xy) = crate::net::jump_seed(m.jump, m.fall_time, player.modes.feather_fall);
             let t = m.fall_time as f32 / 1000.0;
             player.airborne_since = Some(time.elapsed_secs() - t);
-            player.jump_zspeed = m.jump.map_or(0.0, |j| -j.zspeed);
             player.vel_y = vel_y;
             player.horiz_vel = wow_to_bevy([xy[0], xy[1], 0.0]);
         }
@@ -1836,18 +1973,12 @@ pub(crate) fn movement_destroyed(world: &mut World) {
     p.teleport_wait = None;
 }
 
-/// On a `/logout` or a lost session, reset the whole resource to its boot state, so the next login
-/// owes nothing to the ended one. Whole, not by field: `/logout` roots us for the countdown
-/// (`MiscHandler.cpp:329`) and the next session never unroots, so any kept mover state persists.
-/// The reference also keeps no mover state, shutting the game down on logout.
-pub(super) fn release_on_session_end(
-    mut logouts: MessageReader<crate::net::LoggedOutMessage>,
-    mut lost: MessageReader<crate::net::DisconnectedMessage>,
-    mut player: ResMut<Player>,
-) {
-    // `|`, not `||`: both readers must drain, or the unread one carries into the next frame.
-    if logouts.read().next().is_some() | lost.read().any(|m| m.session_over) {
-        // vmangos re-sends the modes the new session holds (`Player.cpp:19297-19311`).
+/// The game's end resets the whole resource to its boot state, so the next login owes nothing to
+/// the ended one. Whole, not by field: `/logout` roots us for the countdown
+/// (`MiscHandler.cpp:329`) and the next session never unroots, so any kept mover state persists; a
+/// server re-sends the modes the new session holds (`Player.cpp:19297-19311`).
+pub(crate) fn release(world: &mut World) {
+    if let Some(mut player) = world.get_resource_mut::<Player>() {
         *player = Player::default();
     }
 }
@@ -1899,22 +2030,9 @@ mod worldport_teardown_tests {
 #[cfg(test)]
 mod session_end_tests {
     use super::*;
-    use crate::net::{DisconnectedMessage, LoggedOutMessage};
-    use benilla_protocol::SessionEnd;
-
-    fn harness() -> App {
-        let mut app = App::new();
-        app.add_plugins(MinimalPlugins)
-            .init_resource::<Player>()
-            .add_message::<LoggedOutMessage>()
-            .add_message::<DisconnectedMessage>()
-            .add_systems(Update, release_on_session_end);
-        app
-    }
-
     /// A session that ran: in world, moving, every mode granted, the reins in other hands.
-    fn a_session_that_ran(app: &mut App) {
-        let mut p = app.world_mut().resource_mut::<Player>();
+    fn a_session_that_ran(world: &mut World) {
+        let mut p = world.resource_mut::<Player>();
         p.active = true;
         p.modes = super::super::state::MoveModes {
             rooted: true,
@@ -1931,7 +2049,7 @@ mod session_end_tests {
         p.foreign_mover = Some(0xBB);
         p.server_riding = true;
         p.swimming = true;
-        p.move_flags = crate::creature_anim::move_flags::FORWARD;
+        p.move_flags = crate::units::creature_anim::move_flags::FORWARD;
         p.pos = Vec3::new(10.0, 20.0, 30.0);
         p.owes_worldport_ack = true;
         p.airborne_since = Some(4.0);
@@ -1942,12 +2060,12 @@ mod session_end_tests {
     /// Checked against `Player::default()` whole, so a new field is covered.
     #[test]
     fn a_logout_takes_every_grant_the_ended_session_made() {
-        let mut app = harness();
-        a_session_that_ran(&mut app);
-        app.world_mut().write_message(LoggedOutMessage);
-        app.update();
+        let mut world = World::new();
+        world.init_resource::<Player>();
+        a_session_that_ran(&mut world);
+        release(&mut world);
 
-        let p = app.world().resource::<Player>();
+        let p = world.resource::<Player>();
         assert!(
             p.modes == Default::default(),
             "the granted modes belonged to the mover that just ended — a root that survives \
@@ -1959,50 +2077,13 @@ mod session_end_tests {
              state `player::setup` inserts at boot"
         );
     }
-
-    /// A lost session is a different message on a different reader; the `|` draining both matters.
-    #[test]
-    fn a_lost_session_takes_them_too() {
-        let mut app = harness();
-        a_session_that_ran(&mut app);
-        app.world_mut().write_message(DisconnectedMessage {
-            reason: "world stream closed".into(),
-            end: SessionEnd::Lost,
-            session_over: true,
-            kick_reason: 0,
-        });
-        app.update();
-
-        assert!(*app.world().resource::<Player>() == Player::default());
-    }
-
-    /// `session_over: false` (the logout's own teardown, a seamless reconnect) keeps the body ours.
-    #[test]
-    fn a_teardown_that_is_not_the_end_keeps_the_avatar() {
-        let mut app = harness();
-        a_session_that_ran(&mut app);
-        app.world_mut().write_message(DisconnectedMessage {
-            reason: "logged out".into(),
-            end: SessionEnd::LoggedOut,
-            session_over: false,
-            kick_reason: 0,
-        });
-        app.update();
-
-        let p = app.world().resource::<Player>();
-        assert!(
-            p.active,
-            "the session is not over — the avatar is still ours"
-        );
-        assert!(p.modes.rooted, "and so is everything granted to its mover");
-    }
 }
 
 #[cfg(test)]
 mod self_move_tests {
     use super::merge_server_flags;
-    use crate::creature_anim::move_flags as f;
-    use crate::creature_anim::move_flags::MoveFlags;
+    use crate::units::creature_anim::move_flags as f;
+    use crate::units::creature_anim::move_flags::MoveFlags;
 
     /// `ON_TRANSPORT` is outside the merge mask `0x77e03dff`; `FALLING` is inside, which is
     /// how `.go forward` ends an arc.
@@ -2080,26 +2161,55 @@ mod self_move_tests {
         let mut p = super::Player::default();
         super::apply_self_create(
             &mut p,
-            &crate::net::SelfCreateMover {
+            &benilla_session::net::SelfCreateMover {
                 transport: None,
                 flags: f::CAN_FLY | f::FLYING | f::HOVER | f::ROOT,
                 flags2: 0x2,
                 pitch: 0.4,
             },
+            0,
         );
         assert!(p.modes.can_fly && p.flying && p.modes.hover && p.modes.rooted);
         assert!(!p.swimming);
         assert_eq!(p.mover_pitch, 0.4);
         super::apply_self_create(
             &mut p,
-            &crate::net::SelfCreateMover {
+            &benilla_session::net::SelfCreateMover {
                 transport: None,
                 flags: MoveFlags::empty(),
                 flags2: 0,
                 pitch: 0.0,
             },
+            0,
         );
         assert!(!p.modes.can_fly && !p.flying && !p.modes.hover && !p.modes.rooted);
+    }
+
+    /// A create block left still is swim-decided in the constructor (`0x6eb98f` -> `0x6eb9a6`),
+    /// swimming or not; a moving one (`0xc010ff`) is not.
+    #[test]
+    fn our_still_create_owes_its_constructor_decision() {
+        for (flags, want) in [
+            (MoveFlags::empty(), true),
+            (f::ROOT, true),
+            (f::FORWARD, false),
+            (f::FALLING, false),
+            (f::SWIMMING, true),
+            (f::SWIMMING | f::FORWARD, false),
+        ] {
+            let mut p = super::Player::default();
+            super::apply_self_create(
+                &mut p,
+                &benilla_session::net::SelfCreateMover {
+                    transport: None,
+                    flags,
+                    flags2: 0,
+                    pitch: 0.0,
+                },
+                0,
+            );
+            assert_eq!(p.created_still, want, "{flags:?}");
+        }
     }
 
     /// The create zeroes the block's word (`0x6f1584`) and forces its own in (`0x6eb8f3`): a move
@@ -2110,24 +2220,118 @@ mod self_move_tests {
         p.driven.block.flags = (f::FORWARD | f::LEFT).bits();
         super::apply_self_create(
             &mut p,
-            &crate::net::SelfCreateMover {
+            &benilla_session::net::SelfCreateMover {
                 transport: None,
                 flags: f::SWIMMING | f::ON_TRANSPORT,
                 flags2: 0,
                 pitch: 0.0,
             },
+            0,
         );
         assert_eq!(p.driven.block.flags, f::SWIMMING.bits());
+    }
+
+    /// A create for a body we drive in a loaded world starts its fall (`0x98b710` at `0x6f05e6`),
+    /// unless it swims, flies, floats or has gravity off (`0x6eaba0`) or is rooted (`0x98837b`). A
+    /// hover or a move in the create stops none. Before the seat and under the settle hold it
+    /// starts none.
+    #[test]
+    fn our_create_starts_the_fall_of_a_body_at_rest() {
+        let falls = |active, settling, flags: MoveFlags, flags2| {
+            let mut p = super::Player {
+                active,
+                settling,
+                ..Default::default()
+            };
+            super::apply_self_create(
+                &mut p,
+                &benilla_session::net::SelfCreateMover {
+                    transport: None,
+                    flags,
+                    flags2,
+                    pitch: 0.0,
+                },
+                0,
+            );
+            p.driven.block.flags & f::FALLING.bits() != 0
+        };
+        for (flags, flags2, want) in [
+            (MoveFlags::empty(), 0, true),
+            (f::HOVER, 0, true),
+            (f::FORWARD, 0, true),
+            (f::SWIMMING, 0, false),
+            (f::CAN_FLY | f::FLYING, 0, false),
+            (f::DISABLE_GRAVITY, 0, false),
+            (MoveFlags::empty(), 0x4, false),
+            (f::ROOT, 0, false),
+        ] {
+            assert_eq!(
+                falls(true, false, flags, flags2),
+                want,
+                "{flags:?} {flags2:#x}"
+            );
+        }
+        assert!(!falls(true, true, MoveFlags::empty(), 0), "settling");
+        assert!(!falls(false, false, MoveFlags::empty(), 0), "not seated");
+    }
+
+    /// Our create puts the first heartbeat 500 ms off, whether the body falls or not (`0x6f0629`
+    /// -> `0x6e9b70`). Under the settle hold the deadline is the release's to set.
+    #[test]
+    fn our_create_sets_the_heartbeat_s_deadline() {
+        let created = |settling, flags| {
+            let mut p = super::Player {
+                active: true,
+                settling,
+                ..Default::default()
+            };
+            p.driven.deadline = 7;
+            super::apply_self_create(
+                &mut p,
+                &benilla_session::net::SelfCreateMover {
+                    transport: None,
+                    flags,
+                    flags2: 0,
+                    pitch: 0.0,
+                },
+                9000,
+            );
+            p.driven.deadline
+        };
+        assert_eq!(created(false, MoveFlags::empty()), 9500);
+        assert_eq!(created(false, f::SWIMMING), 9500);
+        assert_eq!(created(true, MoveFlags::empty()), 7, "settling");
+    }
+
+    /// Our create counts as a fall told (`0x73c2d6`), so the landing after a map change is reported
+    /// at any drop (`0x73d4b8`).
+    #[test]
+    fn our_create_counts_as_a_fall_told() {
+        let mut p = super::Player {
+            active: true,
+            ..Default::default()
+        };
+        super::apply_self_create(
+            &mut p,
+            &benilla_session::net::SelfCreateMover {
+                transport: None,
+                flags: MoveFlags::empty(),
+                flags2: 0,
+                pitch: 0.0,
+            },
+            0,
+        );
+        assert!(p.told_falling);
     }
 }
 
 #[cfg(test)]
 mod control_tests {
     use super::*;
-    use crate::far_sight::FarSightCamera;
-    use crate::net::{GuidIndex, ObjectStore, SelfGuid};
-    use crate::vehicle::MoverGlobal;
+    use crate::player::far_sight::FarSightCamera;
+    use crate::units::vehicle::MoverGlobal;
     use benilla_protocol::field::FIELD_OBJECT_TYPE;
+    use benilla_session::net::{GuidIndex, ObjectStore, SelfGuid};
 
     const ME: u64 = 0x0000_0000_0000_0045;
     const VEHICLE: u64 = 0xF150_0000_0000_0106;
@@ -2161,8 +2365,8 @@ mod control_tests {
         world.insert_resource(SelfGuid(Some(ME)));
         world.init_resource::<GuidIndex>();
         world.init_resource::<Player>();
-        world.init_resource::<crate::net::ControlFlag>();
-        world.init_resource::<crate::ui_script::live::UiEvents>();
+        world.init_resource::<benilla_session::net::ControlFlag>();
+        world.init_resource::<crate::ui_host::script::live::UiEvents>();
         hold(&mut world, ME, 0x19);
         hand_back_control_at_create(&mut world);
         world.insert_resource(MoverGlobal(ME));
@@ -2301,7 +2505,7 @@ mod control_tests {
                 p.driven.queue.enqueue(Queued { time, event });
             }
         }
-        crate::vehicle::set_active_mover(&mut world, ME);
+        crate::units::vehicle::set_active_mover(&mut world, ME);
         let p = world.resource::<Player>();
         assert_eq!(
             p.driven.queue.events().collect::<Vec<_>>(),
@@ -2354,7 +2558,7 @@ mod control_tests {
                 event: MoveEvent::Server(movement_net::OwedAck::Teleport(t)),
             });
         }
-        crate::vehicle::set_active_mover(&mut world, VEHICLE);
+        crate::units::vehicle::set_active_mover(&mut world, VEHICLE);
         let p = world.resource::<Player>();
         assert_eq!(p.teleport_wait, None, "snapped at the flush");
         assert!(p.teleported);
@@ -2376,9 +2580,141 @@ mod control_tests {
             p.driven.block.flags = benilla_movement::flags::FORWARD;
             p.move_flags = move_flags::FORWARD;
         }
-        crate::vehicle::set_active_mover(&mut world, 0);
+        crate::units::vehicle::set_active_mover(&mut world, 0);
         assert_eq!(sends(&rx), [format!("not {ME:#x}")]);
         assert!(world.resource::<Player>().move_flags.is_empty());
+    }
+
+    /// The second words and counters of what was sent: the acks, and our hand-over as counter 0.
+    fn words(rx: &crossbeam_channel::Receiver<ClientCommand>) -> Vec<(u32, u16)> {
+        rx.try_iter()
+            .filter_map(|c| match c {
+                ClientCommand::MoveModeAck {
+                    counter, flags2, ..
+                } => Some((counter, flags2)),
+                ClientCommand::NotActiveMover { flags2, .. } => Some((0, flags2)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn queued_mode(counter: u32, mode: MoveMode, before2: u16) -> super::super::move_queue::Queued {
+        super::super::move_queue::Queued {
+            time: 10,
+            event: super::super::move_queue::MoveEvent::Server(movement_net::OwedAck::Mode {
+                msg: benilla_session::net::MoveModeMessage {
+                    guid: ME,
+                    counter,
+                    mode,
+                    apply: true,
+                    arrival: u64::from(counter),
+                },
+                flipped: MoveFlags::empty(),
+                before: MoveFlags::empty(),
+                before2,
+            }),
+        }
+    }
+
+    const STALE: u16 = benilla_movement::blend::BLENDS | 0x20;
+
+    /// The outgoing mover's flush clears the blend bits ahead of its events (`0x6ed7f3`), so the
+    /// ack it runs and the hand-over behind it carry them cleared; the mover a path keeps from the
+    /// flush (`0x7290c7`-`0x7290d8`) keeps them.
+    #[test]
+    fn the_outgoing_flush_clears_the_blend_bits_before_its_events() {
+        for holds in [false, true] {
+            let (mut world, rx) = fixture();
+            {
+                let mut p = world.resource_mut::<Player>();
+                p.modes.flags2 = STALE;
+                p.driven.block.flags2 = STALE;
+                p.server_riding = holds;
+                p.driven
+                    .queue
+                    .enqueue(queued_mode(3, MoveMode::FeatherFall, STALE));
+            }
+            mover_outgoing(&mut world, ME);
+            let p = world.resource::<Player>();
+            let seen = (words(&rx), p.modes.flags2, p.driven.block.flags2);
+            if holds {
+                assert_eq!(seen, (vec![], STALE, STALE), "no flush");
+            } else {
+                assert_eq!(seen, (vec![(3, 0x20), (0, 0x20)], 0x20, 0x20));
+            }
+        }
+    }
+
+    /// A monster move's flush of the mover clears the bits, also under a path that keeps the block
+    /// from the halt (`0x6ed7f3` is ahead of `0x6ed85c`); one for another unit leaves ours.
+    #[test]
+    fn a_monster_moves_flush_clears_the_movers_blend_bits() {
+        for (unit, left) in [(ME, 0x20), (CREATURE, STALE)] {
+            let (mut world, _rx) = fixture();
+            {
+                let mut p = world.resource_mut::<Player>();
+                p.active = true;
+                p.server_riding = true;
+                p.modes.flags2 = STALE;
+                p.driven.block.flags2 = STALE;
+            }
+            flush_for_move(&mut world, unit);
+            let p = world.resource::<Player>();
+            assert_eq!((p.modes.flags2, p.driven.block.flags2), (left, left));
+        }
+    }
+
+    /// A unit taken brings its own second word, whose blend bits its activation's flush clears
+    /// (`0x6ee878` -> `0x6ed7f3`).
+    #[test]
+    fn the_activation_clears_the_taken_units_blend_bits() {
+        let (mut world, _rx) = fixture();
+        hold(&mut world, VEHICLE, 0x9);
+        let e = world.resource::<GuidIndex>().0[&VEHICLE];
+        world
+            .entity_mut(e)
+            .insert(crate::units::vehicle::MoveFlags2(STALE));
+        crate::units::vehicle::set_active_mover(&mut world, VEHICLE);
+        assert_eq!(world.resource::<Player>().move_flags2(), 0x20);
+    }
+
+    /// A monster move on our body off the mover flushes it (`0x73c90b`): its own second word loses
+    /// the blend bits before its queued events are acked, each ack carrying them cleared.
+    #[test]
+    fn a_move_on_our_body_off_the_mover_clears_its_blend_bits() {
+        let (mut world, rx) = fixture();
+        hold(&mut world, VEHICLE, 0x9);
+        let me = world.resource::<GuidIndex>().0[&ME];
+        world
+            .entity_mut(me)
+            .insert((Transform::default(), benilla_session::net::SelfPlayer));
+        world.resource_mut::<Player>().modes.flags2 = STALE;
+        // Not off the mover: nothing of this runs.
+        {
+            let mut p = world.resource_mut::<Player>();
+            our_body_moved(&mut p, Default::default(), 1000, None::<fn(&mut _)>);
+            assert_eq!(p.modes.flags2, STALE);
+        }
+        world.resource_mut::<Player>().server_riding = true;
+        crate::units::vehicle::set_active_mover(&mut world, VEHICLE);
+        rx.try_iter().count();
+        {
+            let mut p = world.resource_mut::<Player>();
+            for counter in [3, 4] {
+                p.body_queue
+                    .enqueue(queued_mode(counter, MoveMode::FeatherFall, STALE));
+            }
+            let seed = benilla_movement::block::MoveBlock {
+                flags2: STALE,
+                ..Default::default()
+            };
+            let end = our_body_moved(&mut p, seed, 1000, None::<fn(&mut _)>);
+            assert_eq!(end, None);
+            assert_eq!(p.body_block.map(|b| b.flags2), Some(0x20));
+            assert_eq!(p.own_modes.map(|m| m.flags2), Some(0x20));
+        }
+        body_acks_before_the_return(&mut world, ME);
+        assert_eq!(words(&rx), [(3, 0x20), (4, 0x20)]);
     }
 
     /// A server's event queued on the outgoing mover runs in the flush: applied to the block and
@@ -2393,7 +2729,7 @@ mod control_tests {
             let mut p = world.resource_mut::<Player>();
             p.driven.block.flags = benilla_movement::flags::FORWARD;
             p.driven.last_ms = Some(20);
-            let root = crate::net::MoveModeMessage {
+            let root = benilla_session::net::MoveModeMessage {
                 guid: ME,
                 counter: 3,
                 mode: MoveMode::Root,
@@ -2412,7 +2748,7 @@ mod control_tests {
                 p.driven.queue.enqueue(Queued { time: 10, event });
             }
         }
-        crate::vehicle::set_active_mover(&mut world, 0);
+        crate::units::vehicle::set_active_mover(&mut world, 0);
         let sent: Vec<String> = rx
             .try_iter()
             .map(|c| match c {
@@ -2455,7 +2791,7 @@ mod control_tests {
                 });
             }
             hold(&mut world, VEHICLE, 0x9);
-            crate::vehicle::set_active_mover(&mut world, VEHICLE);
+            crate::units::vehicle::set_active_mover(&mut world, VEHICLE);
             let p = world.resource::<Player>();
             seen.push((
                 sends(&rx),
@@ -2511,7 +2847,7 @@ mod control_tests {
             });
         }
         hold(&mut world, VEHICLE, 0x9);
-        crate::vehicle::set_active_mover(&mut world, VEHICLE);
+        crate::units::vehicle::set_active_mover(&mut world, VEHICLE);
         let start = MoveEvent::Start { forward: true };
         let walk = MoveEvent::RunMode { run: false };
         let body = |world: &World| {
@@ -2537,7 +2873,7 @@ mod control_tests {
         let ran = (sends(&rx), body(&world));
         update(&mut world, 1800, false);
         let walked = (sends(&rx), body(&world));
-        crate::vehicle::set_active_mover(&mut world, ME);
+        crate::units::vehicle::set_active_mover(&mut world, ME);
         let back = world.resource::<Player>().driven.block.flags & (FORWARD | WALKING);
         assert_eq!(
             stored,
@@ -2577,7 +2913,7 @@ mod control_tests {
             });
         }
         hold(&mut world, VEHICLE, 0x9);
-        crate::vehicle::set_active_mover(&mut world, VEHICLE);
+        crate::units::vehicle::set_active_mover(&mut world, VEHICLE);
         let p = world.resource::<Player>();
         assert_eq!(
             (
@@ -2610,11 +2946,11 @@ mod control_tests {
     fn our_bodys_owed_acks_go_out_before_the_reins_come_back() {
         use super::super::movement_net::OwedAck;
         let (mut world, rx) = fixture();
-        world.spawn((crate::net::SelfPlayer, Transform::default()));
+        world.spawn((benilla_session::net::SelfPlayer, Transform::default()));
         hold(&mut world, VEHICLE, 0x9);
-        crate::vehicle::set_active_mover(&mut world, VEHICLE);
+        crate::units::vehicle::set_active_mover(&mut world, VEHICLE);
         let root = |counter, arrival| OwedAck::Mode {
-            msg: crate::net::MoveModeMessage {
+            msg: benilla_session::net::MoveModeMessage {
                 guid: ME,
                 counter,
                 mode: MoveMode::Root,
@@ -2631,7 +2967,7 @@ mod control_tests {
             p.body_owed.push(root(5, 1));
         }
         let _ = sends(&rx);
-        crate::vehicle::set_active_mover(&mut world, ME);
+        crate::units::vehicle::set_active_mover(&mut world, ME);
         let sent: Vec<String> = rx
             .try_iter()
             .filter_map(|c| match c {
@@ -2683,8 +3019,8 @@ mod control_tests {
                 });
             }
             hold(&mut world, VEHICLE, 0x9);
-            crate::vehicle::set_active_mover(&mut world, VEHICLE);
-            crate::vehicle::set_active_mover(&mut world, ME);
+            crate::units::vehicle::set_active_mover(&mut world, VEHICLE);
+            crate::units::vehicle::set_active_mover(&mut world, ME);
             let p = world.resource::<Player>();
             seen.push((
                 p.driven.path.as_ref().map(|p| p.id),
@@ -2709,6 +3045,38 @@ mod control_tests {
         );
     }
 
+    /// A still body off the movers list is listed again as the reins come home: the activation
+    /// of the unit taken (`0x7291f3` -> `0x6ee870`), with no live path on it, queues the event
+    /// `0x6eccf0`, which lists it (`0x6ecd3f`), so its next update runs and ends in the swim
+    /// decision (`0x6f147f` -> `0x6f0bba`). The flush runs first (`0x6ee878`), so the queue holds
+    /// that fall alone (`0x6ee910`), and the hand-over's own mark lists it.
+    #[test]
+    fn the_reins_coming_home_list_a_still_body_again() {
+        use super::super::move_queue::MoveEvent;
+        let (mut world, _rx) = fixture();
+        {
+            let mut p = world.resource_mut::<Player>();
+            p.driven.last_ms = Some(1000);
+            p.driven.unlisted = true;
+            p.driven.passed_over = true;
+        }
+        hold(&mut world, VEHICLE, 0x9);
+        crate::units::vehicle::set_active_mover(&mut world, VEHICLE);
+        crate::units::vehicle::set_active_mover(&mut world, ME);
+        let p = world.resource::<Player>();
+        assert!(p.foreign_mover.is_none(), "our body is the mover again");
+        assert_eq!(
+            p.driven.queue.timed(),
+            [(1000, MoveEvent::FallTry)],
+            "the activation's fall, queued last on no path"
+        );
+        assert!(p.driven.path.is_none(), "no path on it");
+        assert!(
+            !p.driven.unlisted && !p.driven.passed_over,
+            "listed: its next update ends in a decision"
+        );
+    }
+
     /// The incoming mover's activation flushes its queue with (0, 0) (`0x6ee878` -> `0x6ed7e0`):
     /// our body's queued root, held while a vehicle moved, is applied and acked with our body the
     /// mover, after the store's claim (`0x729157`), and its move start is let go unsent
@@ -2719,12 +3087,12 @@ mod control_tests {
         use super::super::movement_net::OwedAck;
         let (mut world, rx) = fixture();
         hold(&mut world, VEHICLE, 0x9);
-        crate::vehicle::set_active_mover(&mut world, VEHICLE);
+        crate::units::vehicle::set_active_mover(&mut world, VEHICLE);
         let _ = sends(&rx);
         {
             let mut p = world.resource_mut::<Player>();
             p.driven.last_ms = Some(500);
-            let root = crate::net::MoveModeMessage {
+            let root = benilla_session::net::MoveModeMessage {
                 guid: ME,
                 counter: 4,
                 mode: MoveMode::Root,
@@ -2743,7 +3111,7 @@ mod control_tests {
                 p.body_queue.enqueue(Queued { time: 400, event });
             }
         }
-        crate::vehicle::set_active_mover(&mut world, ME);
+        crate::units::vehicle::set_active_mover(&mut world, ME);
         let sent: Vec<String> = rx
             .try_iter()
             .filter_map(|c| match c {
@@ -2790,10 +3158,10 @@ mod control_tests {
                 });
             }
             hold(&mut world, VEHICLE, 0x9);
-            crate::vehicle::set_active_mover(&mut world, VEHICLE);
+            crate::units::vehicle::set_active_mover(&mut world, VEHICLE);
             world.resource_mut::<Player>().driven.last_ms = Some(1600);
             let _ = sends(&rx);
-            crate::vehicle::set_active_mover(&mut world, ME);
+            crate::units::vehicle::set_active_mover(&mut world, ME);
             let dones: Vec<u32> = rx
                 .try_iter()
                 .filter_map(|c| match c {
@@ -2814,7 +3182,7 @@ mod control_tests {
     fn a_unit_taken_with_an_ended_path_owes_its_done_at_the_activation() {
         let (mut world, rx) = fixture();
         hold(&mut world, VEHICLE, 0x9);
-        let e = world.resource::<crate::net::GuidIndex>().0[&VEHICLE];
+        let e = world.resource::<benilla_session::net::GuidIndex>().0[&VEHICLE];
         let mut ended = benilla_movement::spline::Path {
             id: 9,
             ..Default::default()
@@ -2826,7 +3194,7 @@ mod control_tests {
             path: Some(ended),
             ..Default::default()
         });
-        crate::vehicle::set_active_mover(&mut world, VEHICLE);
+        crate::units::vehicle::set_active_mover(&mut world, VEHICLE);
         let dones: Vec<u32> = rx
             .try_iter()
             .filter_map(|c| match c {
@@ -2847,7 +3215,7 @@ mod control_tests {
         world.resource_mut::<Player>().told_falling = true;
         let mut told = Vec::new();
         for mover in [0, ME, VEHICLE, ME] {
-            crate::vehicle::set_active_mover(&mut world, mover);
+            crate::units::vehicle::set_active_mover(&mut world, mover);
             told.push(world.resource::<Player>().told_falling);
         }
         assert_eq!(told, [true, true, false, true]);
@@ -2871,10 +3239,19 @@ mod control_tests {
             let p = &mut *p;
             let mut path = benilla_movement::spline::Path {
                 id,
+                flags: benilla_movement::spline::PARABOLIC,
                 ..Default::default()
             };
             path.stop(&mut p.driven.block);
             p.driven.path = Some(path);
+        };
+        // A parabolic one's stop lands it again (`0x6eae9c`).
+        let landed = |world: &World| {
+            let &e = world
+                .resource::<benilla_session::net::GuidIndex>()
+                .0
+                .get(&VEHICLE)?;
+            world.get::<crate::net::MoveEventCue>(e)?.1.landed
         };
         let (mut world, rx) = fixture();
         control_update(&mut world, ME, false);
@@ -2884,13 +3261,15 @@ mod control_tests {
         assert_eq!(dones(&rx), [7]);
 
         hold(&mut world, VEHICLE, 0x9);
-        crate::vehicle::set_active_mover(&mut world, VEHICLE);
-        crate::vehicle::set_active_mover(&mut world, 0);
+        crate::units::vehicle::set_active_mover(&mut world, VEHICLE);
+        crate::units::vehicle::set_active_mover(&mut world, 0);
         end(&mut world, 9);
-        crate::vehicle::set_active_mover(&mut world, ME);
+        crate::units::vehicle::set_active_mover(&mut world, ME);
         assert!(dones(&rx).is_empty());
-        crate::vehicle::set_active_mover(&mut world, VEHICLE);
+        assert_eq!(landed(&world), None);
+        crate::units::vehicle::set_active_mover(&mut world, VEHICLE);
         assert_eq!(dones(&rx), [9]);
+        assert!(landed(&world).is_some_and(|l| l.loud));
     }
 
     /// The activation queues a fall at the last update's time when no path runs on the incoming
@@ -2902,7 +3281,7 @@ mod control_tests {
         for live in [false, true] {
             let (mut world, _rx) = fixture();
             hold(&mut world, VEHICLE, 0x9);
-            let e = world.resource::<crate::net::GuidIndex>().0[&VEHICLE];
+            let e = world.resource::<benilla_session::net::GuidIndex>().0[&VEHICLE];
             world.entity_mut(e).insert(crate::net::UnitBody {
                 path: live.then(|| benilla_movement::spline::Path {
                     id: 3,
@@ -2911,7 +3290,7 @@ mod control_tests {
                 ..Default::default()
             });
             world.resource_mut::<Player>().driven.last_ms = Some(250);
-            crate::vehicle::set_active_mover(&mut world, VEHICLE);
+            crate::units::vehicle::set_active_mover(&mut world, VEHICLE);
             seen.push(world.resource::<Player>().driven.queue.timed());
         }
         assert_eq!(seen, [vec![(250, MoveEvent::FallTry)], vec![]]);
@@ -2923,21 +3302,21 @@ mod control_tests {
     fn the_setter_unseeds_both_movers_relay_chains() {
         let (mut world, _rx) = fixture();
         hold(&mut world, VEHICLE, 0x9);
-        let e = world.resource::<crate::net::GuidIndex>().0[&VEHICLE];
+        let e = world.resource::<benilla_session::net::GuidIndex>().0[&VEHICLE];
         let seeded = || {
             let mut m = crate::net::RemoteMotion::for_test(0.0, 0.0);
             m.relay.schedule(0, 0.0, MoveFlags::empty(), true);
             m
         };
         world.entity_mut(e).insert(seeded());
-        crate::vehicle::set_active_mover(&mut world, VEHICLE);
+        crate::units::vehicle::set_active_mover(&mut world, VEHICLE);
         let taken = world
             .get::<crate::net::RemoteMotion>(e)
             .unwrap()
             .relay
             .is_seeded();
         world.entity_mut(e).insert(seeded());
-        crate::vehicle::set_active_mover(&mut world, ME);
+        crate::units::vehicle::set_active_mover(&mut world, ME);
         let left = world
             .get::<crate::net::RemoteMotion>(e)
             .unwrap()
@@ -2956,10 +3335,10 @@ mod control_tests {
         hold(&mut world, VEHICLE, 0x9);
         hold(&mut world, OTHER, 0x9);
         world.resource_mut::<Player>().driven.block.flags |= 0x200;
-        crate::vehicle::set_active_mover(&mut world, VEHICLE);
+        crate::units::vehicle::set_active_mover(&mut world, VEHICLE);
         let first = world.resource::<Player>().driven.block.flags & 0x200;
         world.resource_mut::<Player>().driven.block.flags &= !0x200;
-        crate::vehicle::set_active_mover(&mut world, OTHER);
+        crate::units::vehicle::set_active_mover(&mut world, OTHER);
         let second = world.resource::<Player>().driven.block.flags & 0x200;
         assert_eq!((first, second), (0x200, 0x200));
     }
@@ -2984,7 +3363,7 @@ mod control_tests {
             let (mut world, _rx) = fixture();
             world.resource_mut::<Player>().modes.rooted = rooted;
             hold(&mut world, VEHICLE, 0x9);
-            crate::vehicle::set_active_mover(&mut world, VEHICLE);
+            crate::units::vehicle::set_active_mover(&mut world, VEHICLE);
             let mut p = world.resource_mut::<Player>();
             let build = |body: &mut crate::net::UnitBody| {
                 crate::net::body_monster_move(
@@ -3045,7 +3424,7 @@ mod control_tests {
                 p.driven.queue.enqueue(Queued {
                     time: 10,
                     event: MoveEvent::Server(OwedAck::Mode {
-                        msg: crate::net::MoveModeMessage {
+                        msg: benilla_session::net::MoveModeMessage {
                             guid: ME,
                             counter: 5,
                             mode: MoveMode::Root,
@@ -3059,7 +3438,7 @@ mod control_tests {
                 });
             }
             hold(&mut world, VEHICLE, 0x9);
-            crate::vehicle::set_active_mover(&mut world, VEHICLE);
+            crate::units::vehicle::set_active_mover(&mut world, VEHICLE);
             {
                 let mut p = world.resource_mut::<Player>();
                 let build = |body: &mut crate::net::UnitBody| {
@@ -3085,7 +3464,7 @@ mod control_tests {
                 let p = world.resource::<Player>();
                 (p.body_owed.len(), p.body_queue.is_empty())
             };
-            crate::vehicle::set_active_mover(&mut world, ME);
+            crate::units::vehicle::set_active_mover(&mut world, ME);
             let p = world.resource::<Player>();
             seen.push((
                 flushed,
@@ -3128,7 +3507,7 @@ mod control_tests {
         let (mut world, _rx) = fixture();
         control_update(&mut world, VEHICLE, true);
         assert_eq!(world.resource::<DeferredControl>().0, Some((VEHICLE, true)));
-        crate::vehicle::init_unit_system(&mut world);
+        crate::units::vehicle::init_unit_system(&mut world);
         assert_eq!(world.resource::<DeferredControl>().0, None);
         assert_eq!(global(&world), 0);
         hold(&mut world, VEHICLE, 0x9);
@@ -3189,6 +3568,7 @@ mod teleport_tests {
             },
             orientation: 0.0,
             seat: -1,
+            time: Default::default(),
         };
         board_at(&mut player, &boat, deck, t.guid, t);
         let ride = player.ride.as_ref().expect("aboard");
@@ -3208,7 +3588,7 @@ mod teleport_tests {
         for (flags, aboard) in [(0x8, true), (0x0, false)] {
             let mut world = World::new();
             world.spawn((
-                crate::net::Guid(DECK),
+                benilla_session::net::Guid(DECK),
                 Transform::from_xyz(10.0, 5.0, -3.0),
                 super::super::go_store(flags),
             ));
@@ -3222,6 +3602,7 @@ mod teleport_tests {
                 },
                 orientation: 0.0,
                 seat: -1,
+                time: Default::default(),
             };
             world
                 .run_system_once(
@@ -3276,10 +3657,11 @@ mod teleport_tests {
 #[cfg(test)]
 mod handover_tests {
     use super::*;
-    use crate::creature_anim::move_flags;
-    use crate::net::{Embodied, Guid};
-    use crate::net::{GuidIndex, MoveKind, UnitMoveModes};
+    use crate::net::UnitMoveModes;
+    use crate::units::creature_anim::move_flags;
     use benilla_protocol::SpeedKind;
+    use benilla_session::net::{Embodied, Guid};
+    use benilla_session::net::{GuidIndex, MoveKind};
     use crossbeam_channel::Receiver;
 
     const ME: u64 = 0x45;
@@ -3324,21 +3706,28 @@ mod handover_tests {
                 &Transform,
                 &Guid,
                 Option<&UnitMoveModes>,
-                Option<&crate::vehicle::MoveFlags2>,
+                Option<&crate::units::vehicle::MoveFlags2>,
             ),
             With<Embodied>,
         >,
-        own: Query<(&Transform, &Guid), Without<Embodied>>,
+        own: Query<
+            (
+                &Transform,
+                &Guid,
+                Option<&crate::game_world::transport::TransportRider>,
+                Option<&crate::units::vehicle::Passenger>,
+            ),
+            Without<Embodied>,
+        >,
         mut out: ResMut<Returned>,
         mut cam: ResMut<TestCam>,
     ) {
         let cam = &mut cam.0;
         let driven = body.single().ok();
-        let own_body = own.iter().find(|(_, g)| g.0 == ME).map(|(t, _)| OwnBody {
-            pos: t.translation,
-            yaw: t.rotation.to_euler(EulerRot::YXZ).0,
-            tail: None,
-        });
+        let own_body = own
+            .iter()
+            .find(|(_, g, ..)| g.0 == ME)
+            .map(|(t, _, rider, seat)| OwnBody::of(t, rider, seat));
         // The frame's packets in their handlers' step, then the movement idle's take-over.
         receive_messages(
             &time,
@@ -3355,6 +3744,7 @@ mod handover_tests {
         );
         let mut acks = apply_server_moves(
             &time,
+            time.elapsed().as_millis() as u32,
             &mut commands,
             &mut player,
             cam,
@@ -3434,7 +3824,7 @@ mod handover_tests {
             .spawn((
                 Guid(BOAT),
                 Transform::from_xyz(100.0, 0.0, 100.0),
-                crate::transport::Transport::parked(),
+                crate::game_world::transport::Transport::parked(),
                 super::super::go_store(0x8),
             ))
             .id();
@@ -3511,7 +3901,7 @@ mod handover_tests {
             .spawn((
                 Guid(BOAT),
                 Transform::from_xyz(100.0, 0.0, 100.0),
-                crate::transport::Transport::parked(),
+                crate::game_world::transport::Transport::parked(),
                 super::super::go_store(0),
             ))
             .id();
@@ -3566,7 +3956,7 @@ mod handover_tests {
     /// when it was the mover (`0x7290fd`), then the store and its claim (`0x72910a`, `0x729157`).
     fn control(world: &mut World, mover: u64, allow_move: bool) {
         assert!(allow_move, "the setter stores a unit in control");
-        world.insert_resource(crate::net::SelfGuid(Some(ME)));
+        world.insert_resource(benilla_session::net::SelfGuid(Some(ME)));
         if mover != ME && world.resource::<Player>().foreign_mover.is_none() {
             mover_outgoing(world, ME);
         }
@@ -3694,7 +4084,7 @@ mod handover_tests {
     fn a_unit_not_the_mover_acks_its_own_changes_off_a_path() {
         let (mut app, _, eye, rx) = harness();
         let w = app.world_mut();
-        w.insert_resource(crate::net::SelfGuid(Some(ME)));
+        w.insert_resource(benilla_session::net::SelfGuid(Some(ME)));
         w.resource_mut::<GuidIndex>().0.insert(EYE, eye);
         w.entity_mut(eye).insert(crate::net::Spline {
             points: vec![[0.0; 3], [1.0, 0.0, 0.0]],
@@ -3709,6 +4099,7 @@ mod handover_tests {
             catmull_rom: false,
             end_facing: benilla_protocol::MonsterMoveFacing::None,
             cycle: None,
+            backward: false,
         });
         // The handler's own write to the word, then the two events it queued.
         w.entity_mut(eye).insert(UnitMoveModes(MoveFlags::empty()));
@@ -3740,6 +4131,8 @@ mod handover_tests {
                 (EYE, MoveMode::Root, false, MoveFlags::empty(), at),
             ]
         );
+        let cue = app.world().get::<crate::net::MoveEventCue>(eye);
+        assert!(cue.is_some_and(|c| c.0 != 0), "the root re-picks its base");
         app.update();
         other_units_update(app.world_mut());
         assert!(mode_acks(&rx).is_empty(), "each once");
@@ -3778,12 +4171,415 @@ mod handover_tests {
         assert_eq!(acks, [(ME, MoveMode::CanFly, false)]);
     }
 
+    /// The mover's flush halts the unit it leaves: a turn's or a strafe's stop re-picks its base
+    /// (`0x6e99c4`, `0x6e9a3a`), a forward run's none (`0x6e9a43`), and never the unit taken. The
+    /// pick finds the run still set, and a pending root none of them (`0x9884b8`).
+    #[test]
+    fn a_hand_over_re_picks_the_unit_left_for_its_turn_or_strafe_alone() {
+        use benilla_movement::flags as mf;
+        let run = Some((move_flags::FORWARD, 7.0));
+        for (flags, want, walk) in [
+            (0, false, None),
+            (mf::FORWARD, false, None),
+            (mf::FORWARD | mf::LEFT, true, run),
+            (mf::FORWARD | mf::STRAFE_LEFT, true, run),
+            (mf::STRAFE_RIGHT, true, None),
+            (mf::LEFT, true, None),
+            (0x10_0000 | mf::LEFT, false, None),
+        ] {
+            let (mut app, me, eye, _rx) = harness();
+            let world = app.world_mut();
+            {
+                let b = &mut world.resource_mut::<Player>().driven.block;
+                (b.flags, b.run_speed) = (flags, 7.0);
+            }
+            control(world, EYE, true);
+            let found = world.get::<crate::net::MoveEventCue>(me);
+            assert_eq!(found.and_then(|c| c.1.walk), walk, "{flags:#x}");
+            let cue = |e| {
+                world
+                    .get::<crate::net::MoveEventCue>(e)
+                    .is_some_and(|c| c.0 != 0)
+            };
+            assert_eq!(cue(me), want, "{flags:#x}");
+            assert!(!cue(eye), "{flags:#x}: the unit taken");
+            assert!(!world.resource::<Player>().driven.repick.due(), "spent");
+        }
+    }
+
+    /// A unit we watched is taken with the word its relays left (`0x729010` leaves it): what it may
+    /// do and its flight stay, its direction does not.
+    #[test]
+    fn a_watched_unit_taken_over_keeps_the_modes_its_relays_left() {
+        let (mut app, me, eye, _rx) = harness();
+        let world = app.world_mut();
+        world.resource_mut::<GuidIndex>().0.insert(EYE, eye);
+        let mut m = crate::net::RemoteMotion::for_test(0.0, 0.0);
+        m.flags = move_flags::WATERWALKING
+            | move_flags::HOVER
+            | move_flags::CAN_FLY
+            | move_flags::FLYING
+            | move_flags::FORWARD;
+        world
+            .entity_mut(eye)
+            .insert((m, UnitMoveModes(MoveFlags::empty())));
+        control(world, EYE, true);
+        app.update();
+        // The hand-over drops the relay state, and the re-seat reads the modes again.
+        app.world_mut().entity_mut(me).remove::<Embodied>();
+        app.world_mut()
+            .entity_mut(eye)
+            .insert(Embodied)
+            .remove::<crate::net::RemoteMotion>();
+        app.world_mut().resource_mut::<Player>().reseat = true;
+        app.update();
+        let player = app.world().resource::<Player>();
+        assert!(player.foreign_mover.is_some());
+        let m = player.modes;
+        assert!(m.water_walking && m.hover && m.can_fly && player.flying);
+        assert!(!m.rooted && !m.levitating && !m.feather_fall);
+        assert!(!player.move_flags.intersects(move_flags::FORWARD));
+    }
+
+    /// The unit taken is halted too (`0x6ed871`): its relayed turn's stop re-picks it.
+    #[test]
+    fn an_activation_re_picks_the_unit_taken_for_its_own_turn() {
+        let (fwd, left) = (move_flags::FORWARD, move_flags::LEFT);
+        for (flags, want, walk) in [
+            (fwd, false, None),
+            (left, true, None),
+            (fwd | left, true, Some((fwd, 7.0))),
+        ] {
+            let (mut app, _, eye, _rx) = harness();
+            let world = app.world_mut();
+            world.resource_mut::<GuidIndex>().0.insert(EYE, eye);
+            let mut m = crate::net::RemoteMotion::for_test(0.0, 0.0);
+            (m.flags, m.base_speed) = (flags, Some(7.0));
+            world.entity_mut(eye).insert(m);
+            control(world, EYE, true);
+            mover_activated(world, EYE);
+            let cue = world.get::<crate::net::MoveEventCue>(eye).unwrap();
+            assert_eq!((cue.0 != 0, cue.1.walk), (want, walk), "{flags:?}");
+        }
+    }
+
+    /// Our own body's queue while another unit is the mover re-picks our body as its events do
+    /// (`0x6ef860` -> `0x73ed10`).
+    #[test]
+    fn our_undriven_bodys_queue_re_picks_as_its_events_do() {
+        use super::super::move_queue::{MoveEvent as E, Queued};
+        for (event, want) in [
+            (E::Stop, true),
+            (E::RunMode { run: false }, false),
+            (E::Facing(1.0), false),
+        ] {
+            let mut p = Player {
+                foreign_mover: Some(EYE),
+                ..Default::default()
+            };
+            p.body_queue.enqueue(Queued { time: 100, event });
+            run_body_queue(&mut p, 100, false, &|_| false);
+            assert_eq!(p.body_repick.due(), want, "{event:?}");
+        }
+    }
+
+    /// Our own body's path run out off the mover has told its landing or event at its walk's end, so
+    /// its queue tells its own events alone, once each.
+    #[test]
+    fn our_undriven_bodys_queue_tells_no_path_end_again() {
+        use super::super::move_queue::{MoveEvent, Queued};
+        use benilla_movement::spline::{FALLS, PARABOLIC};
+        for flags in [0, FALLS, PARABOLIC] {
+            let block = benilla_movement::block::MoveBlock {
+                flags: benilla_movement::flags::FORWARD,
+                ..Default::default()
+            };
+            let path = benilla_movement::spline::Path {
+                flags,
+                duration_ms: 500,
+                duration_mod: 1.0,
+                ..Default::default()
+            };
+            let mut p = Player {
+                foreign_mover: Some(EYE),
+                body_path: Some((path, block)),
+                ..Default::default()
+            };
+            let event_of = MoveEvent::Facing(1.0);
+            p.body_queue.enqueue(Queued {
+                time: 1000,
+                event: event_of,
+            });
+            run_body_queue(&mut p, 1000, false, &|_| false);
+            assert!(p.body_ended.is_some(), "{flags:#x}: stopped");
+            assert_eq!(p.body_repick.take(), None, "{flags:#x}");
+        }
+    }
+
+    /// A worldport's fall waits for our create, which the server sends once it has our ack: until
+    /// then 12340 has no body to drop (`0x4d6750` at `0x403ba7`, the ack at `0x403cd0`). A login's
+    /// create comes under the hold, whose release starts the fall.
+    #[test]
+    fn the_fall_after_a_map_change_outlives_our_create() {
+        let falling = |app: &App| {
+            let p = app.world().resource::<Player>();
+            p.driven.block.flags & benilla_movement::flags::FALLING != 0
+        };
+        let port = |needs_ack| WorldportMessage {
+            map_id: 571,
+            position: [10.0, 20.0, 30.0],
+            orientation: 0.0,
+            needs_ack,
+            transport_entry: None,
+        };
+        let create = SelfCreateMover {
+            transport: None,
+            flags: MoveFlags::empty(),
+            flags2: 0,
+            pitch: 0.0,
+        };
+
+        let (mut app, ..) = harness();
+        app.world_mut().resource_mut::<Player>().active = true;
+        app.world_mut().write_message(port(true));
+        app.update();
+        {
+            let mut p = app.world_mut().resource_mut::<Player>();
+            assert!(p.settling && p.owes_worldport_ack);
+            // The release, then the ack it sends.
+            p.end_settle(true, 1.0);
+            p.owes_worldport_ack = false;
+        }
+        assert!(!falling(&app), "no fall ahead of our create");
+        app.world_mut().write_message(create);
+        app.update();
+        assert!(falling(&app), "our create starts it");
+
+        let (mut app, ..) = harness();
+        app.world_mut().resource_mut::<Player>().active = true;
+        app.world_mut().write_message(port(false));
+        app.world_mut().write_message(create);
+        app.update();
+        assert!(!falling(&app), "held while the world loads");
+        app.world_mut()
+            .resource_mut::<Player>()
+            .end_settle(true, 1.0);
+        assert!(falling(&app), "the release starts it");
+    }
+
+    /// A map change aboard a transport acks at once and has no hold, but its fall and the first
+    /// heartbeat's 500 ms wait for our create all the same (`0x403ba7`, `0x6f05e6`, `0x6f0629`).
+    #[test]
+    fn a_map_change_aboard_falls_at_our_create() {
+        const SHIP: u64 = 0x1FC0_0000_0000_0006;
+        let (mut app, _, _, rx) = harness();
+        let entity = app
+            .world_mut()
+            .spawn((
+                Guid(SHIP),
+                Transform::from_xyz(5.0, 6.0, 7.0),
+                crate::player::go_store(0x8),
+            ))
+            .id();
+        {
+            let mut p = app.world_mut().resource_mut::<Player>();
+            p.settling = false;
+            p.driven.deadline = 7;
+            p.ride = Some(crate::player::state::PlayerRide {
+                entity,
+                guid: SHIP,
+                local_pos: Vec3::ZERO,
+                boat_yaw: 0.0,
+            });
+        }
+        let state = |app: &App| {
+            let p = app.world().resource::<Player>();
+            let falls = p.driven.block.flags & benilla_movement::flags::FALLING != 0;
+            (falls, p.driven.deadline)
+        };
+        app.world_mut().write_message(WorldportMessage {
+            map_id: 1,
+            position: [0.0, 0.0, -16.5],
+            orientation: 0.0,
+            needs_ack: true,
+            transport_entry: Some(164_871),
+        });
+        app.update();
+        assert!(rx
+            .try_iter()
+            .any(|c| matches!(c, ClientCommand::WorldportAck)));
+        // The controller's step for the pose the worldport wrote.
+        let mut p = app.world_mut().resource_mut::<Player>();
+        assert!(p.ride.is_some() && !p.settling);
+        p.teleport_fall(9000);
+        assert_eq!(state(&app), (false, 7), "no fall ahead of our create");
+
+        app.world_mut().write_message(SelfCreateMover {
+            transport: None,
+            flags: MoveFlags::empty(),
+            flags2: 0,
+            pitch: 0.0,
+        });
+        app.update();
+        let now = app.world().resource::<Time>().elapsed().as_millis() as u32;
+        assert_eq!(state(&app), (true, now + 500), "our create starts it");
+
+        // From the create on a teleport has a body to drop.
+        let mut p = app.world_mut().resource_mut::<Player>();
+        p.driven.block.stop_falling();
+        p.teleport_fall(9000);
+        assert_eq!(state(&app), (true, 9500), "a later teleport falls at once");
+    }
+
+    /// Our create ends the wait of a map change whichever unit is the mover by then: a control
+    /// update behind it in the poll takes another at once (`dispatch_queued`), while the create is
+    /// read in the frame. Only its mover state is not forced on that unit.
+    #[test]
+    fn our_create_ends_the_wait_under_another_mover() {
+        let (mut app, ..) = harness();
+        app.world_mut().write_message(WorldportMessage {
+            map_id: 571,
+            position: [10.0, 20.0, 30.0],
+            orientation: 0.0,
+            needs_ack: true,
+            transport_entry: None,
+        });
+        app.update();
+        assert!(app.world().resource::<Player>().awaits_create);
+        app.world_mut().write_message(SelfCreateMover {
+            transport: None,
+            flags: move_flags::SWIMMING,
+            flags2: 0,
+            pitch: 0.0,
+        });
+        control(app.world_mut(), EYE, true);
+        app.update();
+        let p = app.world().resource::<Player>();
+        assert_eq!(p.foreign_mover, Some(EYE));
+        assert!(!p.awaits_create, "our body is there again");
+        assert!(!p.swimming, "the unit we drive takes none of its state");
+    }
+
+    /// A port's load runs at a pass's timers (`0x481100`), ahead of its poll: our create in the
+    /// port's own batch, a pass earlier, is the old world's, destroyed by the load (`0x403ba7`),
+    /// and ends no wait, while one the load's own pass polls is the new map's. A login's worldport
+    /// loads in its handler, and its create behind it is the one to take.
+    #[test]
+    fn a_create_ends_the_wait_of_the_map_change_ahead_of_it() {
+        let port = |needs_ack| WorldportMessage {
+            map_id: 571,
+            position: [10.0, 20.0, 30.0],
+            orientation: 0.0,
+            needs_ack,
+            transport_entry: None,
+        };
+        let create = SelfCreateMover {
+            transport: None,
+            flags: move_flags::SWIMMING,
+            flags2: 0,
+            pitch: 0.0,
+        };
+        let (mut app, ..) = harness();
+        app.world_mut().write_message(create);
+        app.update();
+        app.world_mut().write_message(port(true));
+        app.update();
+        assert!(
+            app.world().resource::<Player>().awaits_create,
+            "the create of the port's batch was the old world's"
+        );
+        for needs_ack in [true, false] {
+            let (mut app, ..) = harness();
+            app.world_mut().write_message(port(needs_ack));
+            app.world_mut().write_message(create);
+            app.update();
+            let p = app.world().resource::<Player>();
+            assert!(!p.awaits_create && p.swimming, "needs_ack {needs_ack}");
+        }
+    }
+
+    /// The settle hold's release over resident ground: whether the body falls, and as one told.
+    fn released(app: &mut App) -> (bool, bool) {
+        use benilla_world::terrain_stream::WorldLoadProgress;
+        use bevy::ecs::system::RunSystemOnce;
+        let at = bevy_to_wow(app.world().resource::<Player>().pos);
+        let (tx, ty) = benilla_formats::world_to_tile(at[0], at[1]);
+        app.insert_resource(WorldLoadProgress {
+            focus_tile: Some((tx as i32, ty as i32)),
+            total: 1,
+            focus_resident: true,
+            scene_ready: true,
+            ..Default::default()
+        });
+        app.world_mut()
+            .run_system_once(crate::player::world_focus::release_post_snap_hold)
+            .unwrap();
+        let p = app.world().resource::<Player>();
+        assert!(!p.settling);
+        let falling = p.driven.block.flags & benilla_movement::flags::FALLING != 0;
+        (falling, p.told_falling)
+    }
+
+    /// A login's landing is told at any drop, though an ack under the hold said no fall: the server
+    /// revokes flight behind our create, and 12340 keeps the create's bit under its own hold
+    /// (`0x71f015`-`0x71f01f`).
+    #[test]
+    fn a_login_s_fall_is_told_over_an_ack_under_the_hold() {
+        let (mut app, _, _, rx) = harness();
+        app.world_mut().write_message(SelfCreateMover {
+            transport: None,
+            flags: MoveFlags::empty(),
+            flags2: 0,
+            pitch: 0.0,
+        });
+        app.update();
+        assert!(app.world().resource::<Player>().told_falling, "the create");
+        app.world_mut().write_message(MoveModeMessage {
+            guid: ME,
+            counter: 1,
+            mode: MoveMode::CanFly,
+            apply: false,
+            arrival: 0,
+        });
+        app.update();
+        assert_eq!(mode_acks(&rx).len(), 1, "acked under the hold");
+        let p = app.world().resource::<Player>();
+        assert!(p.settling && !p.told_falling, "the ack said no fall");
+        assert_eq!(released(&mut app), (true, true));
+    }
+
+    /// A same-map teleport's landing is told at any drop: 12340 starts the fall (`0x6ed06c`) ahead
+    /// of the ack, which records it (`0x71f030`).
+    #[test]
+    fn a_same_map_teleport_s_fall_is_told() {
+        let (mut app, ..) = harness();
+        // The login's hold is over.
+        released(&mut app);
+        {
+            let mut p = app.world_mut().resource_mut::<Player>();
+            p.told_falling = false;
+            p.driven.block.stop_falling();
+        }
+        app.world_mut().write_message(TeleportMessage {
+            guid: ME,
+            counter: 1,
+            position: [1.0, 2.0, 3.0],
+            orientation: 0.0,
+            transport: None,
+            arrival: 0,
+        });
+        app.update();
+        let p = app.world().resource::<Player>();
+        assert!(p.settling && !p.told_falling, "held");
+        assert_eq!(released(&mut app), (true, true));
+    }
+
     /// The heartbeats on the wire as `(flags, pos)`.
     fn heartbeats(rx: &Receiver<ClientCommand>) -> Vec<(MoveFlags, [f32; 3])> {
         rx.try_iter()
             .filter_map(|c| match c {
                 ClientCommand::Move {
-                    kind: crate::net::MoveKind::Heartbeat,
+                    kind: benilla_session::net::MoveKind::Heartbeat,
                     flags,
                     pos,
                     ..
@@ -3886,7 +4682,7 @@ mod handover_tests {
             .spawn((
                 Guid(VEHICLE),
                 Transform::from_xyz(4.0, 5.0, 6.0),
-                crate::vehicle::MoveFlags2(0x20 | 0x1),
+                crate::units::vehicle::MoveFlags2(0x20 | 0x1),
             ))
             .id();
         control(app.world_mut(), VEHICLE, true);
@@ -3910,8 +4706,8 @@ mod handover_tests {
                 pitch,
                 movement_net::ArcEdges {
                     ran: [
-                        crate::net::MoveKind::Heartbeat,
-                        crate::net::MoveKind::StartForward,
+                        benilla_session::net::MoveKind::Heartbeat,
+                        benilla_session::net::MoveKind::StartForward,
                     ]
                     .into_iter()
                     .map(|kind| movement_net::Outgoing {
@@ -4210,6 +5006,82 @@ mod handover_tests {
         assert!(player.foreign_mover.is_none());
         assert!(player.modes.rooted, "our body takes back its own root");
         assert!(player.own_modes.is_none());
+    }
+
+    /// The ack's status is our body's own (`0x71eff7`): seated, the transport flag with the
+    /// vehicle's guid, our place on it and the seat (`0x987187`-`0x9871d8`), beside our world pose.
+    #[test]
+    fn a_root_and_a_speed_for_our_seated_body_are_acked_with_its_seat() {
+        let (mut app, me, eye, rx) = harness();
+        control(app.world_mut(), EYE, true);
+        app.world_mut().write_message(MoveModeMessage {
+            guid: ME,
+            counter: 2,
+            ..root(true)
+        });
+        app.world_mut().write_message(SpeedChangeMessage {
+            guid: ME,
+            kind: SpeedKind::Run,
+            counter: 3,
+            speed: 3.5,
+            arrival: 1,
+        });
+        app.world_mut().entity_mut(me).remove::<Embodied>().insert((
+            crate::units::vehicle::Passenger {
+                vehicle: EYE,
+                seat: 1,
+                state: crate::units::vehicle::SEATED,
+            },
+            crate::game_world::transport::TransportRider {
+                transport_guid: EYE,
+                local_pos: [0.5, 1.5, 2.5],
+                local_orientation: 0.25,
+                seat: 1,
+            },
+        ));
+        app.world_mut().entity_mut(eye).insert(Embodied);
+        app.world_mut().resource_mut::<Player>().reseat = true;
+        app.update();
+
+        let tail = Some(benilla_protocol::TransportPose {
+            guid: EYE,
+            pos: benilla_protocol::wire::Vector3d {
+                x: 0.5,
+                y: 1.5,
+                z: 2.5,
+            },
+            orientation: 0.25,
+            seat: 1,
+            time: Default::default(),
+        });
+        let status = (
+            move_flags::ROOT | move_flags::ON_TRANSPORT,
+            bevy_to_wow(Vec3::new(1.0, 2.0, 3.0)),
+            tail,
+        );
+        let acks: Vec<_> = rx
+            .try_iter()
+            .filter_map(|c| match c {
+                ClientCommand::MoveModeAck {
+                    guid,
+                    counter,
+                    flags,
+                    pos,
+                    transport,
+                    ..
+                }
+                | ClientCommand::ForceSpeedAck {
+                    guid,
+                    counter,
+                    flags,
+                    pos,
+                    transport,
+                    ..
+                } => Some((guid, counter, (flags, pos, transport))),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(acks, [(ME, 2, status), (ME, 3, status)]);
     }
 
     /// A root taken mid-fall off a spline is held off as a pending root (`0x98c4f0`), and its ack

@@ -68,8 +68,9 @@ pub struct LiquidMesh {
     pub shared: Vec<bool>,
     /// Vertex positions in WoW yards, `cols·rows` of them.
     pub positions: Vec<[f32; 3]>,
-    /// Texture UVs: generated at ¼ per cell, world-continuous (WMO liquid in model space, same
-    /// period); authored per vertex under vertex format 1 (`u = s · 3/256`, `0x7ce390`).
+    /// Texture UVs. Terrain: generated at ¼ per cell, world-continuous, or authored per vertex under
+    /// vertex format 1 (`u = s · 3/256`, `0x7ce390`). WMO: one per cell in model space, or authored
+    /// for magma and slime (`u = s / 256`, `0x7a7bc8`).
     pub uvs: Vec<[f32; 2]>,
     /// Per-vertex swatch coord V (0..1) from the depth byte through the type's depth table. The
     /// reference indexes the depth swatch with this one V for both the body colour and the opacity
@@ -81,7 +82,7 @@ pub struct LiquidMesh {
     /// WMO group's as `0x7d7310` resolves it. Its row picks the ambient loop (`0x4d2390`).
     pub liquid_type: u32,
     /// WMO only: the MLIQ header's `materialId`, an index into the root's MOMT, whose `diffColor`
-    /// is the reference's interior water body colour. `None` on the ADT path.
+    /// is an interior pool's body colour. `None` on the ADT path.
     pub material_id: Option<u16>,
     /// An ADT layer's stored height range (`+0x28`, `+0x2c`): the MCLQ header's (`0x7c5857`) or
     /// the MH2O instance's (`0x7c5a0f`), the cull box z (`0x7cde80`) and sphere (`0x7ce520`);
@@ -314,17 +315,16 @@ pub(crate) fn build_mh2o_mesh(
 }
 
 impl LiquidMesh {
-    /// Drop the cells `keep` rejects (indexed like [`Self::wet`]) and rebuild [`Self::indices`];
-    /// the vertex grid stays whole. Applies [`Self::shared`] once the model has every group.
+    /// Draw only the wet cells `keep` accepts (indexed like [`Self::wet`]): rebuild
+    /// [`Self::indices`]. The vertex grid and [`Self::wet`] stay whole, as every group's liquid
+    /// query reads its own MLIQ (`0x7c8360`). Applies [`Self::shared`] once the model has every
+    /// group.
     pub fn retain_cells(&mut self, keep: impl Fn(usize) -> bool) {
         let (cols, rows) = (self.grid[0] as usize, self.grid[1] as usize);
         let (xt, yt) = (cols.saturating_sub(1), rows.saturating_sub(1));
         let mut dropped = false;
         for c in 0..self.wet.len() {
-            if self.wet[c] && !keep(c) {
-                self.wet[c] = false;
-                dropped = true;
-            }
+            dropped |= self.wet[c] && !keep(c);
         }
         if !dropped {
             return;
@@ -332,7 +332,7 @@ impl LiquidMesh {
         self.indices.clear();
         for ty in 0..yt {
             for tx in 0..xt {
-                if !self.wet[ty * xt + tx] {
+                if !self.wet[ty * xt + tx] || !keep(ty * xt + tx) {
                     continue;
                 }
                 let tl = (ty * cols + tx) as u32;
@@ -401,6 +401,7 @@ mod tests {
             flags: 0,
             class,
             sound_id: 1,
+            light_id: 0,
             vertex_format: Some(lvf),
             depth_ramp: (lvf != VertexFormat::HeightUv).then_some(ramp),
             sheet: None,
@@ -408,6 +409,7 @@ mod tests {
             sheet_scale: 1.0,
             sheet_rotation: 0.0,
             depth_v_scale: 1.0,
+            slide_rates: [0.0; 2],
         }
     }
 

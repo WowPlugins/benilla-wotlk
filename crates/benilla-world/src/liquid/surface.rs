@@ -1,8 +1,9 @@
-//! The animated liquid surfaces: one shared material per (frame sheet, [`LiquidPath`], scroll) over
-//! a `texture_2d_array` of the sheet's frames, the sheet the surface's `LiquidType` row names, the two spawn paths (an ADT chunk's MCLQ, a WMO
-//! group's MLIQ) and the flat mesh. The 24 fps frame flip and the lava scroll run in the shader
-//! off the wall clock, so no CPU mutates a material; a deterministic run bakes the clock off
-//! (frame 0, scroll 0). Day and night follow server time.
+//! The animated liquid surfaces: one shared material per (frame sheet, [`LiquidPath`], slide) over
+//! a `texture_2d_array` of the sheet's frames, the sheet and the slide the surface's `LiquidType` row
+//! names, the two spawn paths (an ADT chunk's MCLQ, a WMO group's MLIQ) and the flat mesh. The 24 fps
+//! frame flip and the slide of lava and slime run in the shader off the wall clock, so no CPU mutates
+//! a material; a deterministic run bakes the clock off (frame 0, no slide). Day and night follow
+//! server time.
 
 use std::collections::HashMap;
 
@@ -12,10 +13,7 @@ use bevy::pbr::ExtendedMaterial;
 use bevy::prelude::*;
 
 use super::query::{wet_footprint, FoamPatch, LiquidSource, WmoPool};
-use crate::collision::liquid_layers;
 use crate::lighting::WATER_SHININESS;
-use crate::terrain_stream::{build_collider_task, PendingCollider};
-use avian3d::prelude::{Collider, RigidBody};
 use benilla_assets::coords::wow_to_bevy;
 use benilla_assets::materials::{LiquidExt, LiquidMaterial};
 use benilla_assets::LockRecover;
@@ -28,13 +26,51 @@ use benilla_formats::{
 #[derive(Resource, Default)]
 pub(crate) struct LiquidAssets {
     materials: HashMap<LiquidKey, LiquidEntry>,
-    /// Each `LiquidType` id's own sheet, with the kind it was built for: the reference binds the
-    /// row's `Texture[0]` (`0x8a28f0`), so Outland's magma (15) is green, not the base lava.
-    type_sheets: HashMap<u32, (LiquidKind, usize)>,
-    /// Each kind's base sheet ([`FRAME_SETS`]), for a type with no row or no sheet of its own.
+    /// Each `LiquidType` id's own sheet and slide: the reference binds the row's `Texture[0]`
+    /// (`0x8a28f0`), so Outland's magma (15) is green, not the base lava. A row whose sheet did not
+    /// load has its kind's base sheet here.
+    type_sheets: HashMap<u32, TypeSheet>,
+    /// Each kind's base sheet ([`FRAME_SETS`]), which stands still, for a type with no row.
     kind_sheets: HashMap<LiquidKind, usize>,
     /// The `LiquidType` rows, which decide how a liquid draws ([`TypeSettings`]).
     types: LiquidTypes,
+}
+
+/// The sheet a `LiquidType` draws and how it slides.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TypeSheet {
+    /// The kind the sheet was built for.
+    kind: LiquidKind,
+    /// The frame sheet ([`LiquidKey::sheet`]).
+    sheet: usize,
+    slide: Slide,
+}
+
+/// The milliseconds a sheet takes to slide by one repeat across (u) and along (v), 0 to stand still.
+type Slide = [u32; 2];
+
+/// A type's [`Slide`]: `trunc(1000 / rate)`, and an axis with a rate of 0 is skipped (`0x8a34b0`).
+/// Only lava and slime have rates ([`LiquidTypeRow::slide_rates`]): 40 s across, or 10 s along for a
+/// building's and two instances'. The reference's phase is the machine's uptime (`0x86ae20`), so it
+/// can't be matched.
+fn slide(row: &LiquidTypeRow) -> Slide {
+    row.slide_rates.map(|rate| {
+        if rate > 0.0 {
+            (1000.0 / rate) as u32
+        } else {
+            0
+        }
+    })
+}
+
+/// The shader's animation lane (`LiquidExt::anim`); without a `clock` it stays on frame 0, unmoved.
+fn anim_lane([across, along]: Slide, frame_count: u32, clock: bool) -> Vec4 {
+    Vec4::new(
+        across as f32 / 1000.0,
+        frame_count as f32,
+        along as f32 / 1000.0,
+        if clock { 1.0 } else { 0.0 },
+    )
 }
 
 /// What a liquid's `LiquidType` row decides about how it draws: a WMO pool's environment
@@ -137,24 +173,16 @@ impl LiquidPath {
     }
 }
 
-/// Which shared material a surface takes. The scroll is per type and per path, which
-/// [`LiquidKind`] collapses (2 and 6 are both `Magma`), so it keys the material too.
+/// Which shared material a surface takes. The slide is the type's, which [`LiquidKind`] collapses
+/// (lava is 3 on terrain and 19 in a building), so it keys the material too.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct LiquidKey {
     /// The frame sheet, built for one kind ([`LiquidAssets::sheet`]).
     sheet: usize,
     path: LiquidPath,
-    /// This surface takes the animated stage-0 texture matrix ([`scrolls`]).
-    scroll: bool,
+    slide: Slide,
 }
 
-/// Does a WMO MLIQ surface of this type nibble take the reference's animated stage-0 texture
-/// matrix, the lava/slime scroll? Only 6 and 7: the WMO magma/slime kernel gates on
-/// `and esi,0xc; cmp esi,4` over the nibble and builds an identity but for element 13, the
-/// v-translate. Nibbles 2 and 3 reach the same kernel and stay still (the Great Forge is 2,
-/// Blackrock 6). ADT liquid never scrolls, though open-world lava is nibble 6: its kernel zeroes
-/// element 13, so the caller gates the path. The phase runs off the reference's uptime clock; only
-/// its rate and period are reproducible. Keyed by `LiquidType` id, the nibble + 1.
 /// The `LiquidType` a WMO pool draws as: an interior pool of a water type (1, 5, 9, 13, 17: ids
 /// below 21 with `(id − 1) & 3 == 0`) takes WMO Water - Interior's row, 17, for its material
 /// (`0x793d20`); every other pool, and every pool's sound and swim, keep the authored type.
@@ -169,41 +197,37 @@ fn drawn_type(path: LiquidPath, liquid_type: u32) -> u32 {
     }
 }
 
-fn scrolls(liquid_type: u32) -> bool {
-    matches!(liquid_type, 7 | 8)
-}
-
 struct LiquidEntry {
     material: Handle<LiquidMaterial>,
 }
 
 impl LiquidAssets {
-    /// The sheet a surface of `liquid_type` and `kind` draws: the type's own where it was built for
-    /// that kind, else the kind's base sheet.
-    fn sheet(&self, liquid_type: u32, kind: LiquidKind) -> Option<usize> {
+    /// The sheet a surface of `liquid_type` and `kind` draws and its slide: the type's own where it
+    /// was built for that kind, else the kind's base sheet, standing still.
+    fn sheet(&self, liquid_type: u32, kind: LiquidKind) -> Option<(usize, Slide)> {
         match self.type_sheets.get(&liquid_type) {
-            Some(&(built_for, sheet)) if built_for == kind => Some(sheet),
-            _ => self.kind_sheets.get(&kind).copied(),
+            Some(own) if own.kind == kind => Some((own.sheet, own.slide)),
+            _ => self.kind_sheets.get(&kind).map(|&sheet| (sheet, [0; 2])),
         }
     }
 
-    /// The shared material for a surface's type and kind, renderer and scroll, if one was built and
-    /// its frames loaded.
+    /// The shared material for a surface's type, kind and renderer, if one was built and its frames
+    /// loaded.
     pub(crate) fn material(
         &self,
         liquid_type: u32,
         kind: LiquidKind,
         path: LiquidPath,
-        scroll: bool,
     ) -> Option<Handle<LiquidMaterial>> {
-        let sheet = self.sheet(liquid_type, kind)?;
+        let (sheet, slide) = self.sheet(liquid_type, kind)?;
         self.materials
-            .get(&LiquidKey {
-                sheet,
-                path,
-                scroll,
-            })
+            .get(&LiquidKey { sheet, path, slide })
             .map(|e| e.material.clone())
+    }
+
+    /// The row's `LightID`, 0 for a type with no row.
+    fn light_id(&self, liquid_type: u32) -> u32 {
+        self.types.get(liquid_type).map_or(0, |row| row.light_id)
     }
 
     /// What a liquid of `liquid_type` takes from its row; the default for a type with no row.
@@ -211,6 +235,27 @@ impl LiquidAssets {
         self.types
             .get(liquid_type)
             .map_or_else(TypeSettings::default, TypeSettings::from_row)
+    }
+}
+
+#[cfg(test)]
+impl LiquidAssets {
+    /// A still sheet for a building's exterior pools.
+    pub(crate) fn drawing_still() -> Self {
+        Self {
+            materials: HashMap::from([(
+                LiquidKey {
+                    sheet: 0,
+                    path: LiquidPath::WmoExterior,
+                    slide: [0; 2],
+                },
+                LiquidEntry {
+                    material: Handle::default(),
+                },
+            )]),
+            kind_sheets: HashMap::from([(LiquidKind::Still, 0)]),
+            ..Default::default()
+        }
     }
 }
 
@@ -250,57 +295,9 @@ impl LiquidBounds {
 /// `0x7c5b20` (`0x7d6ce1`) buckets its layers from, by its near-corner vertex (`0xcd8f38` at
 /// `0x7c5b4d`), independently of the terrain gather `0x7c3e70` (`0x7d6cda`).
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LiquidOwnerChunk {
+pub struct LiquidOwnerChunk {
     pub chunk_x: u32,
     pub chunk_y: u32,
-}
-
-/// The sort-table cull of the ADT liquid layers (`0x7935a0`): a layer passes its box against the
-/// sort frustum (`0x7936f8`), the box buffer query with flags 0 (`0x793707`) and the volume query
-/// on its sphere (`0x79371b`), read at the heights of the bucket `0x7c5b20` linked the layer into
-/// (`0x792df0` at `0x7c5c28`, tail link `0x792e56`, from the near-corner vertex `0xcd8f38` and the
-/// layer's clamped height range); a layer `0x7c5b20` did not bucket (empty liquid bounds, the
-/// chunk's liquid-bounds frustum `0x7c5b3d`, or every layer box `0x7c5bdf`) is in no bucket, and
-/// a sealed sort table (`0x79aa67`) draws none.
-#[allow(clippy::type_complexity)] // one Bevy system's full input set
-pub(super) fn cull_liquid_surfaces(
-    camera: Query<(&GlobalTransform, &Projection), With<crate::view::WorldCamera>>,
-    distance: Res<crate::view::ViewDistance>,
-    sort_portal: Res<crate::wmo_portal::SortPortalView>,
-    occlusion: Res<crate::occlusion::OcclusionQueries>,
-    mut surfaces: Query<
-        (&LiquidBounds, &LiquidOwnerChunk, &mut Visibility),
-        (
-            With<LiquidSurface>,
-            Without<crate::billboard::BillboardCard>,
-            Without<crate::particles::ChildDraw>,
-        ),
-    >,
-) {
-    let Ok((cam, proj)) = camera.single() else {
-        return;
-    };
-    let cull = crate::scene_list::SceneCull::of_camera_with_sort(
-        cam,
-        proj,
-        distance.farclip,
-        &sort_portal,
-    );
-    for (bounds, chunk, mut vis) in &mut surfaces {
-        let admitted = cull.sort_cull_runs()
-            && cull.sort_keeps_box(bounds.lo, bounds.hi)
-            && occlusion
-                .liquid_chunk_bucket(chunk.chunk_x, chunk.chunk_y)
-                .is_some_and(|bucket| {
-                    !occlusion.buffer_box_occludes_in_bucket(bounds.lo, bounds.hi, 0, bucket)
-                        && !occlusion.volumes_occlude(bounds.center, bounds.radius)
-                });
-        vis.set_if_neq(if admitted {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        });
-    }
 }
 
 /// `WOW_NO_LIQUID`: hide every liquid surface and only the surface, since the swim grid, foam and
@@ -347,17 +344,25 @@ pub(crate) fn spawn_liquids<'a>(
     let Some(liquid) = liquid_assets else {
         return;
     };
+    // A chunk's layers arrive together, in its list's order.
+    let (mut last, mut layer) = (None, 0u8);
     for (lq, square, (chunk_x, chunk_y)) in liquids {
-        // The scene fog (the ADT passes submit none and draw under the scene submit), and never a
-        // scroll, though ADT magma is nibble 6: its kernel zeroes the v-translate.
-        let Some(material) = liquid.material(lq.liquid_type, lq.kind, LiquidPath::Adt, false)
-        else {
+        layer = if last == Some((chunk_x, chunk_y)) {
+            layer.saturating_add(1)
+        } else {
+            0
+        };
+        last = Some((chunk_x, chunk_y));
+        // The scene fog: the ADT passes submit none and draw under the scene submit.
+        let Some(material) = liquid.material(lq.liquid_type, lq.kind, LiquidPath::Adt) else {
             continue; // this kind's frames failed to load (warned at setup)
         };
         let Some(height_range) = lq.height_range else {
             continue; // every ADT layer carries its stored range (`0x7c5857`, `0x7c5a0f`)
         };
-        let info = wet_footprint(lq, &Transform::IDENTITY, LiquidSource::AdtChunk);
+        let mut info =
+            wet_footprint(lq, &Transform::IDENTITY, LiquidSource::AdtChunk).in_layer(layer);
+        info.light_id = liquid.light_id(lq.liquid_type);
         let foam = !lq.kind.is_fullbright(); // white surf is a water thing
         let water = foam.then(|| liquid.type_settings(lq.liquid_type));
         entities.push(
@@ -378,7 +383,7 @@ pub(crate) fn spawn_liquids<'a>(
                     LiquidOwnerChunk { chunk_x, chunk_y },
                     // Exterior scene: the ADT liquid producer is called only from the per-window
                     // populate, like ADT terrain and doodads, one entity per MCNK layer.
-                    crate::exterior_cull::ExteriorScene,
+                    crate::wmo_portal::ExteriorScene,
                     info,
                     LiquidSoundSource {
                         liquid_type: lq.liquid_type,
@@ -391,41 +396,22 @@ pub(crate) fn spawn_liquids<'a>(
                 .entity(*entities.last().expect("just pushed"))
                 .insert(FoamPatch);
         }
-        // The waterline for the camera sweep under `cameraWaterCollision`, and what the blob shadow
-        // lands on (`LiquidDecal`).
-        // Built off-thread like the terrain's own trimesh: a tile carries up to 256 layers.
-        if let Some((verts, tris)) = liquid_collider_data(lq) {
-            commands
-                .entity(*entities.last().expect("just pushed"))
-                .insert(PendingCollider::new(
-                    build_collider_task(verts, tris),
-                    Some(liquid_layers()),
-                    true,
-                ));
-        }
     }
 }
 
-/// The collision trimesh input for one [`LiquidMesh`]: the render mesh's own wet-cell triangles,
-/// `None` when every cell is dry.
-fn liquid_collider_data(lq: &LiquidMesh) -> Option<(Vec<Vec3>, Vec<[u32; 3]>)> {
-    let tris: Vec<[u32; 3]> = lq
-        .indices
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .map(|c| [c[0], c[1], c[2]])
-        .collect();
-    if tris.is_empty() {
+/// The colour a pool takes from its own MOMT `diffColor`, by its MLIQ `materialId`: any interior one,
+/// lava and slime as well as water (`0x793f15`). An exterior pool's vertices are white (`0x793f0c`).
+fn body_color(
+    path: LiquidPath,
+    lq: &LiquidMesh,
+    material_diff_color: &[[f32; 3]],
+) -> Option<[f32; 3]> {
+    if !path.takes_material_body_color() {
         return None;
     }
-    let verts: Vec<Vec3> = lq.positions.iter().map(|p| wow_to_bevy(*p)).collect();
-    Some((verts, tris))
-}
-
-/// [`liquid_collider_data`] built inline, for a WMO group's few pools.
-fn liquid_collider(lq: &LiquidMesh) -> Option<Collider> {
-    liquid_collider_data(lq).map(|(verts, tris)| Collider::trimesh(verts, tris))
+    material_diff_color
+        .get(usize::from(lq.material_id?))
+        .copied()
 }
 
 /// The render mesh for one [`LiquidMesh`] in its own space (absolute for MCLQ, model-local for WMO
@@ -490,25 +476,9 @@ pub(crate) fn spawn_wmo_liquids<'a>(
         // The type the pool draws as: an interior water pool takes 17's row (`0x793d20`).
         let draw_type = drawn_type(path, lq.liquid_type);
         let type_settings = liquid.type_settings(draw_type);
-        // The one path that can scroll, decided by the type, not the kind (`scrolls`).
-        let scroll = scrolls(draw_type);
-        // The interior arm's body colour via the pool's MLIQ `materialId`; none when fullbright.
-        let body_color = (path.takes_material_body_color() && !lq.kind.is_fullbright())
-            .then(|| {
-                lq.material_id
-                    .and_then(|id| material_diff_color.get(usize::from(id)))
-                    .copied()
-            })
-            .flatten();
-        let Some(material) = liquid.material(draw_type, lq.kind, path, scroll) else {
+        let Some(material) = liquid.material(draw_type, lq.kind, path) else {
             continue; // this kind's frames failed to load (warned at setup)
         };
-        if scroll {
-            debug!(
-                "liquid: {:?} LiquidType {} takes the scroll lane",
-                lq.kind, lq.liquid_type
-            );
-        }
         let surface = commands
             .spawn((
                 // The sheet matrix is the water material's; magma and slime keep their own UVs.
@@ -516,7 +486,7 @@ pub(crate) fn spawn_wmo_liquids<'a>(
                 // the depth as their alpha ramp, untransformed.
                 Mesh3d(meshes.add(liquid_bevy_mesh(
                     lq,
-                    body_color,
+                    body_color(path, lq, material_diff_color),
                     (!lq.kind.is_fullbright()).then_some(&type_settings),
                     if path == LiquidPath::Adt {
                         type_settings.depth_v
@@ -537,19 +507,11 @@ pub(crate) fn spawn_wmo_liquids<'a>(
             ))
             .id();
         // Every kind carries the swim grid, so lava and slime swim; their damage is not modelled.
-        commands.entity(surface).insert(wet_footprint(
-            lq,
-            &transform,
-            LiquidSource::WmoGroup(pool),
-        ));
+        let mut info = wet_footprint(lq, &transform, LiquidSource::WmoGroup(pool));
+        info.light_id = liquid.light_id(lq.liquid_type);
+        commands.entity(surface).insert(info);
         if !lq.kind.is_fullbright() {
             commands.entity(surface).insert(FoamPatch);
-        }
-        // The camera's waterline, model-local under the entity's placement `transform`.
-        if let Some(collider) = liquid_collider(lq) {
-            commands
-                .entity(surface)
-                .insert((collider, RigidBody::Static, liquid_layers()));
         }
         entities.push(surface);
     }
@@ -591,12 +553,14 @@ pub(super) fn setup_liquid(
         images: &mut images,
         materials: &mut materials,
         built: HashMap::new(),
+        sheets: Vec::new(),
         frames: HashMap::new(),
     };
     for &(kind, template) in FRAME_SETS {
-        match builder.sheet(&mut assets, template, kind) {
+        match builder.sheet(template, kind) {
             Some(sheet) => {
                 assets.kind_sheets.insert(kind, sheet);
+                builder.add_materials(&mut assets, sheet, kind, [0; 2]);
             }
             None => warn!("liquid: no frames for {template} — {kind:?} water will not render"),
         }
@@ -605,35 +569,44 @@ pub(super) fn setup_liquid(
     if let Some(tables) = tables {
         let types = &tables.0.types;
         for (id, row) in types.iter() {
-            let (Some(template), Some(kind)) = (row.sheet.as_deref(), types.kind(id)) else {
+            let Some(kind) = types.kind(id) else {
                 continue;
             };
-            match builder.sheet(&mut assets, template, kind) {
-                Some(sheet) => {
-                    assets.type_sheets.insert(id, (kind, sheet));
+            let own = row.sheet.as_deref().and_then(|template| {
+                let sheet = builder.sheet(template, kind);
+                if sheet.is_none() {
+                    warn!("liquid: no frames for {template} — LiquidType {id} takes {kind:?}'s");
                 }
-                None => {
-                    warn!("liquid: no frames for {template} — LiquidType {id} takes {kind:?}'s")
-                }
-            }
+                sheet
+            });
+            let Some(sheet) = own.or_else(|| assets.kind_sheets.get(&kind).copied()) else {
+                continue;
+            };
+            let slide = slide(row);
+            assets
+                .type_sheets
+                .insert(id, TypeSheet { kind, sheet, slide });
+            builder.add_materials(&mut assets, sheet, kind, slide);
         }
     }
     info!(
         "liquid: loaded {} frame sheet(s) for {} liquid type(s)",
-        builder.built.values().flatten().count(),
+        builder.sheets.len(),
         assets.type_sheets.len()
     );
     commands.insert_resource(assets);
 }
 
-/// Builds each distinct (sheet, kind) once: its frame array and its materials, one per renderer
-/// and scroll lane the kind can take.
+/// Builds each distinct (sheet, kind) once, and its materials: one per renderer for each slide its
+/// types ask for.
 struct SheetBuilder<'a> {
     world_assets: &'a mut WorldAssets,
     images: &'a mut Assets<Image>,
     materials: &'a mut Assets<LiquidMaterial>,
     /// By lowercased template and kind; `None` where the frames failed to load.
     built: HashMap<(String, LiquidKind), Option<usize>>,
+    /// The frame array of each built sheet, by [`LiquidKey::sheet`].
+    sheets: Vec<FrameArray>,
     /// The frame arrays by lowercased template and DC flattening, shared across kinds.
     frames: HashMap<(String, bool), Option<FrameArray>>,
 }
@@ -642,12 +615,7 @@ struct SheetBuilder<'a> {
 type FrameArray = (Handle<Image>, u32);
 
 impl SheetBuilder<'_> {
-    fn sheet(
-        &mut self,
-        assets: &mut LiquidAssets,
-        template: &str,
-        kind: LiquidKind,
-    ) -> Option<usize> {
+    fn sheet(&mut self, template: &str, kind: LiquidKind) -> Option<usize> {
         let name = template.to_ascii_lowercase();
         if let Some(&built) = self.built.get(&(name.clone(), kind)) {
             return built;
@@ -663,10 +631,9 @@ impl SheetBuilder<'_> {
                 load_frame_array(self.world_assets, self.images, template, normalize_dc)
             })
             .clone();
-        let sheet = frames.map(|(frames, frame_count)| {
-            let sheet = self.built.values().flatten().count();
-            self.add_materials(assets, sheet, kind, &frames, frame_count);
-            sheet
+        let sheet = frames.map(|frames| {
+            self.sheets.push(frames);
+            self.sheets.len() - 1
         });
         self.built.insert((name, kind), sheet);
         sheet
@@ -677,9 +644,9 @@ impl SheetBuilder<'_> {
         assets: &mut LiquidAssets,
         sheet: usize,
         kind: LiquidKind,
-        frames: &Handle<Image>,
-        frame_count: u32,
+        slide: Slide,
     ) {
+        let (frames, frame_count) = self.sheets[sheet].clone();
         // Blend per kind, over the device defaults every reference setter pushes and pops against.
         // Water and ocean: blend mode 2 (`SRC_ALPHA / INV_SRC_ALPHA`), depth write off (which is
         // not modelled). Magma and slime: blend stays 0 (disabled) with depth test and write on
@@ -691,21 +658,16 @@ impl SheetBuilder<'_> {
         } else {
             AlphaMode::Blend
         };
-        // One material per renderer and scroll the kind can take, all on one frame array; only
-        // magma and slime (nibbles 6 and 7) can scroll.
-        let scroll_lanes: &[bool] = if kind.is_fullbright() {
-            &[false, true]
-        } else {
-            &[false]
-        };
-        for (path, &scroll) in [
+        // One material per renderer, all on one frame array.
+        for path in [
             LiquidPath::Adt,
             LiquidPath::WmoExterior,
             LiquidPath::WmoInterior,
-        ]
-        .into_iter()
-        .flat_map(|p| scroll_lanes.iter().map(move |s| (p, s)))
-        {
+        ] {
+            let key = LiquidKey { sheet, path, slide };
+            if assets.materials.contains_key(&key) {
+                continue; // another type of the same sheet and slide
+            }
             let material = self.materials.add(ExtendedMaterial {
                 base: StandardMaterial {
                     // The shader does the WoW lighting.
@@ -724,8 +686,8 @@ impl SheetBuilder<'_> {
                 },
                 extension: LiquidExt {
                     frames: frames.clone(),
-                    // x = fullbright (the sheet as body, still fogged); y = the ocean swatch;
-                    // z = the interior fog block; w = water's sun-sheen exponent.
+                    // x = fullbright (the sheet times the vertex colour, still fogged); y = the ocean
+                    // swatch; z = the interior fog block; w = water's sun-sheen exponent.
                     kind: Vec4::new(
                         if kind.is_fullbright() { 1.0 } else { 0.0 },
                         if kind == LiquidKind::Ocean { 1.0 } else { 0.0 },
@@ -734,29 +696,11 @@ impl SheetBuilder<'_> {
                     ),
                     // Which of the reference's three liquid renderers `liquid.wgsl` runs.
                     path: Vec4::new(path.shader_id(), 0.0, 0.0, 0.0),
-                    // x reserved; y = frame count; z = scroll; w = clock enable (0 on a
-                    // deterministic run: frame 0, scroll 0).
-                    anim: Vec4::new(
-                        0.0,
-                        frame_count as f32,
-                        if scroll { 1.0 } else { 0.0 },
-                        if crate::dev_state::deterministic_run() {
-                            0.0
-                        } else {
-                            1.0
-                        },
-                    ),
+                    anim: anim_lane(slide, frame_count, !crate::dev_state::deterministic_run()),
                     light_buf: self.world_assets.shared_light.clone(),
                 },
             });
-            assets.materials.insert(
-                LiquidKey {
-                    sheet,
-                    path,
-                    scroll,
-                },
-                LiquidEntry { material },
-            );
+            assets.materials.insert(key, LiquidEntry { material });
         }
     }
 }
@@ -799,630 +743,65 @@ fn load_frame_array(
 mod tests {
     use super::*;
 
+    /// 12340's periods (`0x8a34b0`) over the shipped rates: most terrain's lava slides across once in
+    /// 40 s, a building's along once in 10 s; an axis without a rate stands still.
     #[test]
-    fn only_nibbles_six_and_seven_scroll() {
-        // The ids are the nibble + 1. Blackrock's lava and Stratholme's slime.
-        assert!(scrolls(7), "magma variant 6 takes the animated matrix");
-        assert!(scrolls(8), "slime variant 7 takes the animated matrix");
-
-        // Same kernel, same sheet, still static: the Great Forge (2) and Undercity's slime (3).
-        assert!(!scrolls(3), "the Great Forge's lava is static");
-        assert!(!scrolls(4), "nibble-3 slime is static");
-
-        // 4 passes a bare `nibble & 0xc == 4` test but is a river variant, never the kernel's.
-        assert!(!scrolls(5), "nibble 4 is lake_a, not a hazard liquid");
-
-        // Everything else in the table, including the hole nibble.
-        for n in [0u32, 1, 5, 8, 0xf] {
-            assert!(!scrolls(n + 1), "nibble {n} must not scroll");
-        }
-    }
-
-    /// Only the fullbright kinds have nibbles that scroll, so only they get a scroll lane.
-    #[test]
-    fn only_fullbright_kinds_can_take_a_scroll_lane() {
-        for &(kind, ..) in FRAME_SETS {
-            let wants_lane = kind.is_fullbright();
-            assert_eq!(
-                wants_lane,
-                [2u8, 3, 6, 7]
-                    .iter()
-                    .any(|&n| scrolls(u32::from(n) + 1) && LiquidKind::from_nibble(n) == Some(kind)),
-                "{kind:?}: scroll lane and the nibbles that can ask for one must agree"
-            );
-        }
-    }
-
-    /// An empty-hull model source: the chunk's own faces suffice for the gather and buffer.
-    struct NoModels;
-    impl crate::terrain_stream::FacetModels for NoModels {
-        fn m2(&self, _: &str) -> Option<std::sync::Arc<benilla_movement::doodad::Model>> {
-            None
-        }
-        fn wmo(&self, _: &str) -> Option<&benilla_assets::WmoModel> {
-            None
-        }
-    }
-
-    /// The smallest chunk geometry: 145 heights in `mcvt`, no positions.
-    fn chunk_mesh(index_x: u32, index_y: u32) -> benilla_formats::ChunkMesh {
-        benilla_formats::ChunkMesh {
-            mcsh: None,
-            shadow_shift: 0,
-            positions: Vec::new(),
-            normals: Vec::new(),
-            uvs: Vec::new(),
-            vertex_colors: Vec::new(),
-            indices: Vec::new(),
-            holes: 0,
-            base_texture: None,
-            layer_textures: Vec::new(),
-            layer_effect_ids: Vec::new(),
-            env_base: false,
-            alpha_map: None,
-            shadow: None,
-            pred_tex: [0; 64],
-            no_effect_doodad: [false; 64],
-            index_x,
-            index_y,
-            area_id: 0,
-            impassable: false,
-            liquids: Vec::new(),
-            liquid_grids: Vec::new(),
-            mcvt: vec![0.0; 145],
-            base_z: 0.0,
-            flags: 0,
-            doodad_refs: Vec::new(),
-            wmo_refs: Vec::new(),
-        }
-    }
-
-    /// One flat MCLQ-style layer at height `z` over its 8×8 tile grid.
-    fn liquid_grid(z: f32) -> benilla_formats::ChunkLiquidGrid {
-        benilla_formats::ChunkLiquidGrid {
-            kind: 1,
-            min_height: z,
-            max_height: z,
-            cells: Some([0; 64]),
-            x_offset: 0,
-            y_offset: 0,
-            width: 8,
-            height: 8,
-            exists: Vec::new(),
-            heights: vec![z; 81],
-        }
-    }
-
-    /// A chunk at tile (31, 31), index (15, 13) — grid (511, 509) — flat at terrain height
-    /// `terrain_z`, with a flat liquid layer at each height in `layers`.
-    fn chunk_with_liquids(terrain_z: f32, layers: &[f32]) -> benilla_formats::ChunkMesh {
-        let mut chunk = chunk_mesh(15, 13);
-        chunk.mcvt = vec![terrain_z; 145];
-        chunk.liquid_grids = layers.iter().map(|&z| liquid_grid(z)).collect();
-        chunk
-    }
-
-    /// A map whose one chunk is tile (31, 31), index (15, 13): grid (511, 509), spanning
-    /// x 66.7..100 and y 0..33.3, flat at height `z` (about the camera's 0), with one layer at
-    /// z 5, gathered in bucket 2 from an eye at x = -1 facing +x.
-    fn flat_map(z: f32) -> crate::terrain_stream::FacetMap {
-        let chunk = chunk_with_liquids(z, &[5.0]);
-        let mut map = crate::terrain_stream::FacetMap::new(false, |_, _| true);
-        map.insert_tile(31, 31, &[chunk], &[], &[], None, &NoModels);
-        map
-    }
-
-    /// The cull box of a flat layer at height `z` over map chunk `(chunk_x, chunk_y)`'s square.
-    fn layer_bounds(
-        map: &crate::terrain_stream::FacetMap,
-        chunk_x: u32,
-        chunk_y: u32,
-        z: f32,
-    ) -> LiquidBounds {
-        let tb = map
-            .chunk_terrain_box(chunk_x, chunk_y)
-            .expect("the chunk's terrain box");
-        let lo = Vec3::new(tb.min.x, tb.min.y, z);
-        let hi = Vec3::new(tb.max.x, tb.max.y, z);
-        let center = (lo + hi) * 0.5;
-        LiquidBounds {
-            lo,
-            hi,
-            center,
-            radius: (hi - center).length(),
-        }
-    }
-
-    /// The queries built for a camera at `gt` through `proj`, over `facets`.
-    fn opened_queries(
-        gt: &GlobalTransform,
-        proj: &Projection,
-        facets: Option<&crate::terrain_stream::FacetMap>,
-        volumes: Vec<crate::occlusion::VolumeDef>,
-        occluders: Vec<crate::occlusion::WorldOccluderDef>,
-        portal: &crate::wmo_portal::SortPortalView,
-    ) -> crate::occlusion::OcclusionQueries {
-        let mut frame = crate::occlusion::OcclusionFrame::new(gt, proj, 1000.0, 0)
-            .expect("a perspective frame");
-        frame.set_sort_portal(portal);
-        let mut queries = crate::occlusion::OcclusionQueries::default();
-        queries.set_tables(
-            Box::leak(volumes.into_boxed_slice()),
-            Box::leak(occluders.into_boxed_slice()),
-        );
-        queries.build(&frame, facets, None, true);
-        queries
-    }
-
-    /// The built queries and camera for `eye` and `look` in WoW axes, the query tables, the
-    /// portal view state and (when given) the facet map the gather walk reads.
-    #[allow(clippy::type_complexity)] // one test rig's whole input set
-    fn queries_at(
-        eye: [f32; 3],
-        look: [f32; 3],
-        volumes: Vec<crate::occlusion::VolumeDef>,
-        occluders: Vec<crate::occlusion::WorldOccluderDef>,
-        portal: &crate::wmo_portal::SortPortalView,
-        facets: Option<&crate::terrain_stream::FacetMap>,
-    ) -> (
-        crate::occlusion::OcclusionQueries,
-        GlobalTransform,
-        Projection,
-    ) {
-        use bevy::camera::PerspectiveProjection;
-        let t =
-            Transform::from_translation(wow_to_bevy(eye)).looking_to(wow_to_bevy(look), Vec3::Y);
-        let gt = GlobalTransform::from(t);
-        let proj = Projection::Perspective(PerspectiveProjection {
-            fov: std::f32::consts::FRAC_PI_2,
-            aspect_ratio: 1.0,
-            near: 0.1,
-            far: 1000.0,
-            ..default()
-        });
-        let queries = opened_queries(&gt, &proj, facets, volumes, occluders, portal);
-        (queries, gt, proj)
-    }
-
-    /// The sort-table cull (`0x7935a0`) on one surface through the real system.
-    fn cull_built(
-        queries: crate::occlusion::OcclusionQueries,
-        gt: GlobalTransform,
-        proj: Projection,
-        bounds: LiquidBounds,
-        owner: (u32, u32),
-        portal: crate::wmo_portal::SortPortalView,
-    ) -> Visibility {
-        use bevy::ecs::system::RunSystemOnce;
-        let mut app = App::new();
-        app.insert_resource(crate::view::ViewDistance {
-            farclip: 1000.0,
-            setting: 1000.0,
-            nearclip: 0.1,
-            horizon_scale: 3.0,
-        });
-        app.insert_resource(portal);
-        app.insert_resource(queries);
-        let surface = app
-            .world_mut()
-            .spawn((
-                LiquidSurface,
-                bounds,
-                LiquidOwnerChunk {
-                    chunk_x: owner.0,
-                    chunk_y: owner.1,
-                },
-                Visibility::Inherited,
-            ))
-            .id();
-        app.world_mut().spawn((crate::view::WorldCamera, gt, proj));
-        app.world_mut()
-            .run_system_once(cull_liquid_surfaces)
-            .expect("the liquid cull runs");
-        *app.world()
-            .entity(surface)
-            .get::<Visibility>()
-            .expect("visibility")
-    }
-
-    /// The sort-table cull's ADT liquid layers (`0x7935a0`) on one surface through the real
-    /// system: `eye` and `look` in WoW axes, the owner chunk, the facet map, the query tables and
-    /// the portal view state.
-    #[allow(clippy::too_many_arguments)] // one test rig's whole input set
-    fn cull_one(
-        eye: [f32; 3],
-        look: [f32; 3],
-        bounds: LiquidBounds,
-        owner: (u32, u32),
-        facets: Option<&crate::terrain_stream::FacetMap>,
-        volumes: Vec<crate::occlusion::VolumeDef>,
-        occluders: Vec<crate::occlusion::WorldOccluderDef>,
-        portal: crate::wmo_portal::SortPortalView,
-    ) -> Visibility {
-        let (queries, gt, proj) = queries_at(eye, look, volumes, occluders, &portal, facets);
-        cull_built(queries, gt, proj, bounds, owner, portal)
-    }
-
-    fn liquid_box(x: f32, z: f32) -> LiquidBounds {
-        let lo = Vec3::new(x, -10.0, z);
-        let hi = Vec3::new(x + 10.0, 10.0, z + 10.0);
-        let center = (lo + hi) * 0.5;
-        LiquidBounds {
-            lo,
-            hi,
-            center,
-            radius: (hi - center).length(),
-        }
-    }
-
-    fn big_box_wall(x: f32) -> crate::occlusion::VolumeDef {
-        let verts: &'static [[f32; 3]] = Box::leak(
-            [
-                [x, -200.0, -300.0],
-                [x, 432.0, -300.0],
-                [x, 432.0, 300.0],
-                [x, -200.0, 300.0],
-            ]
-            .to_vec()
-            .into_boxed_slice(),
-        );
-        crate::occlusion::VolumeDef {
-            map_id: 0,
-            flags: 0,
-            verts,
-        }
-    }
-
-    fn side_wall(x: f32, top_z: f32) -> crate::occlusion::WorldOccluderDef {
-        let verts: &'static [[f32; 3]] =
-            Box::leak(vec![[x, -100.0, top_z], [x, 100.0, top_z]].into_boxed_slice());
-        crate::occlusion::WorldOccluderDef {
-            map_id: 0,
-            depth: 0.0,
-            verts,
-        }
-    }
-
-    /// The sort-table cull of an ADT liquid layer (`0x7935a0`): its box against the frustum
-    /// (`0x7936f8`), the buffer box query (`0x793707`) and the volumes query on its sphere
-    /// (`0x79371b`); a sealed sort table (`0x79aa67`) draws none, an empty volume list occludes
-    /// nothing.
-    #[test]
-    fn the_liquid_cull_tests_the_frustum_the_buffer_box_and_the_volumes() {
-        let map = flat_map(-50.0);
-        let owner = (511, 509);
-        let eye = [-1.0, 0.0, 0.0];
-        let look = [1.0, 0.0, 0.0];
-        let default_portal = crate::wmo_portal::SortPortalView::default();
-        let open = cull_one(
-            eye,
-            look,
-            liquid_box(70.0, 0.0),
-            owner,
-            Some(&map),
-            Vec::new(),
-            Vec::new(),
-            default_portal,
-        );
-        assert_eq!(
-            open,
-            Visibility::Inherited,
-            "empty volumes and buffer: drawn"
-        );
-
-        let behind = cull_one(
-            eye,
-            look,
-            liquid_box(-80.0, 0.0),
-            owner,
-            Some(&map),
-            Vec::new(),
-            Vec::new(),
-            default_portal,
-        );
-        assert_eq!(
-            behind,
-            Visibility::Hidden,
-            "behind the camera: frustum rejects"
-        );
-
-        let buffered = cull_one(
-            eye,
-            look,
-            liquid_box(70.0, 0.0),
-            owner,
-            Some(&map),
-            Vec::new(),
-            vec![side_wall(60.0, 50.0)],
-            default_portal,
-        );
-        assert_eq!(
-            buffered,
-            Visibility::Hidden,
-            "a low layer behind a ridge: buffer rejects"
-        );
-
-        let high = cull_one(
-            eye,
-            look,
-            liquid_box(70.0, 60.0),
-            owner,
-            Some(&map),
-            Vec::new(),
-            vec![side_wall(60.0, 50.0)],
-            default_portal,
-        );
-        assert_eq!(
-            high,
-            Visibility::Inherited,
-            "a layer above the ridge clears it"
-        );
-
-        let occluded = cull_one(
-            eye,
-            look,
-            liquid_box(70.0, 0.0),
-            owner,
-            Some(&map),
-            vec![big_box_wall(60.0)],
-            Vec::new(),
-            default_portal,
-        );
-        assert_eq!(
-            occluded,
-            Visibility::Hidden,
-            "a layer behind a volume: volumes reject"
-        );
-
-        let sealed = crate::wmo_portal::SortPortalView {
-            inside: true,
-            view_depth: -1.0,
-            rect: [0.0; 4],
+    fn a_slides_period_is_a_thousand_over_its_rate() {
+        let of = |slide_rates| {
+            slide(&LiquidTypeRow {
+                flags: 0,
+                class: 2,
+                sound_id: 0,
+                light_id: 0,
+                vertex_format: None,
+                depth_ramp: None,
+                sheet: None,
+                depth_texture: None,
+                sheet_scale: 1.0,
+                sheet_rotation: 0.0,
+                depth_v_scale: 1.0,
+                slide_rates,
+            })
         };
-        let none = cull_one(
-            eye,
-            look,
-            liquid_box(70.0, 0.0),
-            owner,
-            Some(&map),
-            Vec::new(),
-            Vec::new(),
-            sealed,
-        );
-        assert_eq!(
-            none,
-            Visibility::Hidden,
-            "a cleared sort table draws no liquid"
-        );
+        assert_eq!(of([0.025, 0.0]), [40_000, 0]);
+        assert_eq!(of([0.0, 0.1]), [0, 10_000]);
+        assert_eq!(of([0.0, 0.0]), [0, 0]);
+    }
 
-        let doorway = crate::wmo_portal::SortPortalView {
-            inside: true,
-            view_depth: 0.0,
-            rect: [0.25, 0.25, 0.75, 0.75],
-        };
-        let outside = cull_one(
-            eye,
-            look,
-            liquid_box(70.0, 60.0),
-            owner,
-            Some(&map),
-            Vec::new(),
-            Vec::new(),
-            doorway,
+    /// The shader gets the periods in seconds, across in x and along in z.
+    #[test]
+    fn the_animation_lane_carries_the_slide_in_seconds() {
+        assert_eq!(
+            anim_lane([40_000, 0], 30, true),
+            Vec4::new(40.0, 30.0, 0.0, 1.0)
         );
         assert_eq!(
-            outside,
-            Visibility::Hidden,
-            "outside the portal view rect: the narrowed frustum rejects"
+            anim_lane([0, 10_000], 30, false),
+            Vec4::new(0.0, 30.0, 10.0, 0.0)
         );
     }
 
-    /// `0x7c5b20` runs on every chunk passing the frustum rect (`0x7d6ce1`), independent of
-    /// `0x7c3e70`'s terrain-box frustum (`0x7c3e7e`): a loaded chunk whose terrain box is far
-    /// below the frustum but whose liquid layer is in view has its layer bucketed and drawn.
+    /// An interior pool of any kind carries its MOMT colour on its vertices (`0x793f15`); an exterior
+    /// pool and terrain have none, which the shader reads as white (`0x793f0c`, `0x7ce448`).
     #[test]
-    fn a_liquid_layer_of_a_chunk_whose_terrain_box_is_outside_the_frustum_is_drawn() {
-        let chunk = chunk_with_liquids(-500.0, &[20.0]);
-        let mut map = crate::terrain_stream::FacetMap::new(false, |_, _| true);
-        map.insert_tile(31, 31, &[chunk], &[], &[], None, &NoModels);
-        let portal = crate::wmo_portal::SortPortalView::default();
-        let bounds = layer_bounds(&map, 511, 509, 20.0);
-        let (queries, gt, proj) = queries_at(
-            [-1.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0],
-            Vec::new(),
-            Vec::new(),
-            &portal,
-            Some(&map),
-        );
-        assert_eq!(
-            queries.gathered_chunk_bucket(511, 509),
-            None,
-            "the terrain box fails 0x7c3e7e and the chunk is not gathered"
-        );
-        assert_eq!(
-            queries.liquid_chunk_bucket(511, 509),
-            Some(2),
-            "0x7c5b20 buckets the layer on its own liquid bounds and layer-box tests"
-        );
-        let vis = cull_built(queries, gt, proj, bounds, (511, 509), portal);
-        assert_eq!(
-            vis,
-            Visibility::Inherited,
-            "the layer is in view: the liquid is drawn despite its chunk's terrain box being outside"
-        );
-    }
-
-    /// `0x7c5b20`'s layer box test and near-corner bucket (`0x7c5bdf`, `0x7c5b4d`, `0x7c5bec`-
-    /// `0x7c5c23`) from a camera pitched down onto the water: the chunk's terrain box far below
-    /// the view is not gathered, the layer box is in the pitched frustum and is drawn at the
-    /// bucket the horizontal facing plane gives.
-    #[test]
-    fn a_liquid_layer_is_drawn_when_the_camera_pitches_down_onto_it() {
-        let chunk = chunk_with_liquids(-500.0, &[5.0]);
-        let mut map = crate::terrain_stream::FacetMap::new(false, |_, _| true);
-        map.insert_tile(31, 31, &[chunk], &[], &[], None, &NoModels);
-        let portal = crate::wmo_portal::SortPortalView::default();
-        let bounds = layer_bounds(&map, 511, 509, 5.0);
-        let (queries, gt, proj) = queries_at(
-            [-1.0, 0.0, 30.0],
-            [67.0, 0.0, 5.0],
-            Vec::new(),
-            Vec::new(),
-            &portal,
-            Some(&map),
-        );
-        assert_eq!(
-            queries.gathered_chunk_bucket(511, 509),
-            None,
-            "the terrain box is far below the pitched frustum and is not gathered"
-        );
-        assert_eq!(
-            queries.liquid_chunk_bucket(511, 509),
-            Some(2),
-            "the layer box is inside the pitched view; the horizontal facing plane gives bucket 2"
-        );
-        let vis = cull_built(queries, gt, proj, bounds, (511, 509), portal);
-        assert_eq!(
-            vis,
-            Visibility::Inherited,
-            "pitched down onto the water: the layer is drawn"
-        );
-    }
-
-    /// `0x7c5b20`'s liquid-bounds and layer-box tests (`0x7c5b3d`, `0x7c5bdf`) hide a chunk's
-    /// liquid though `0x7c3e70` gathered its terrain box: the surface's own box is inside the sort
-    /// frustum, so only the walk's liquid gate can drop it.
-    #[test]
-    fn a_chunk_whose_liquid_box_is_outside_the_frustum_is_hidden() {
-        let chunk = chunk_with_liquids(0.0, &[-500.0]);
-        let mut map = crate::terrain_stream::FacetMap::new(false, |_, _| true);
-        map.insert_tile(31, 31, &[chunk], &[], &[], None, &NoModels);
-        let portal = crate::wmo_portal::SortPortalView::default();
-        let bounds = layer_bounds(&map, 511, 509, 20.0);
-        let (queries, gt, proj) = queries_at(
-            [-1.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0],
-            Vec::new(),
-            Vec::new(),
-            &portal,
-            Some(&map),
-        );
-        assert_eq!(
-            queries.gathered_chunk_bucket(511, 509),
-            Some(2),
-            "the terrain box is in view and was gathered"
-        );
-        assert_eq!(
-            queries.liquid_chunk_bucket(511, 509),
-            None,
-            "the layer box at z -500 fails 0x7c5b3d/0x7c5bdf: it is in no bucket"
-        );
-        let vis = cull_built(queries, gt, proj, bounds, (511, 509), portal);
-        assert_eq!(
-            vis,
-            Visibility::Hidden,
-            "an unbucketed layer is drawn by no sort-table bucket"
-        );
-    }
-
-    /// At a fixed camera the layer's bucket is the one `0x7c5b20` computes with the gather's own
-    /// arithmetic (`0x792df0`, the near-corner vertex `0xcd8f38` at `0x7c5b4d`): the chunk's
-    /// terrain box and layer both at x 66.7..100 from an eye at x = -1 facing +x give bucket 2,
-    /// and the layer reads bucket 2's heights: an occluder segment 31 yd off fills bucket 0, so
-    /// bucket 0's snapshot does not hold it and bucket 2's does, hiding the layer.
-    #[test]
-    fn a_liquid_layer_reads_the_bucket_it_is_linked_into_at_a_fixed_camera() {
-        let map = flat_map(-50.0);
-        let bounds = layer_bounds(&map, 511, 509, 5.0);
-        let portal = crate::wmo_portal::SortPortalView::default();
-        let verts: &'static [[f32; 3]] =
-            Box::leak(vec![[30.0, -20.0, 20.0], [30.0, 20.0, 20.0]].into_boxed_slice());
-        let (queries, gt, proj) = queries_at(
-            [-1.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0],
-            Vec::new(),
-            vec![crate::occlusion::WorldOccluderDef {
-                map_id: 0,
-                depth: 0.0,
-                verts,
-            }],
-            &portal,
-            Some(&map),
-        );
-        assert_eq!(
-            queries.gathered_chunk_bucket(511, 509),
-            Some(2),
-            "the gather buckets the chunk's near corner into bucket 2"
-        );
-        assert_eq!(
-            queries.liquid_chunk_bucket(511, 509),
-            Some(2),
-            "0x7c5b20 buckets the layer with the same near-corner arithmetic"
-        );
-        assert!(
-            !queries.buffer_box_occludes_in_bucket(bounds.lo, bounds.hi, 0, 0),
-            "bucket 0 is culled before its own fill"
-        );
-        assert!(
-            queries.buffer_box_occludes_in_bucket(bounds.lo, bounds.hi, 0, 2),
-            "bucket 2's snapshot holds the wall filled at bucket 0"
-        );
-        let vis = cull_built(queries, gt, proj, bounds, (511, 509), portal);
-        assert_eq!(
-            vis,
-            Visibility::Hidden,
-            "the layer reads bucket 2's heights and the wall hides it"
-        );
-    }
-
-    /// `0x7c5b20`'s liquid-bounds test (`0x7c5b3d`, built by `0x7c5530` from the layers' stored
-    /// `+0x28`/`+0x2c`) reads the stored height range, never the vertex heights: a layer whose
-    /// vertices sit at 0 but whose stored range is -500 is in no bucket, though its terrain box
-    /// was gathered, so its surface is hidden.
-    #[test]
-    fn a_liquid_layer_is_bucketed_by_its_stored_height_range() {
-        let mut chunk = chunk_mesh(15, 13);
-        chunk.liquid_grids = vec![benilla_formats::ChunkLiquidGrid {
-            kind: 1,
-            min_height: -500.0,
-            max_height: -500.0,
-            cells: Some([0; 64]),
-            x_offset: 0,
-            y_offset: 0,
-            width: 8,
-            height: 8,
-            exists: Vec::new(),
-            heights: vec![0.0; 81],
-        }];
-        let mut map = crate::terrain_stream::FacetMap::new(false, |_, _| true);
-        map.insert_tile(31, 31, &[chunk], &[], &[], None, &NoModels);
-        let portal = crate::wmo_portal::SortPortalView::default();
-        let bounds = layer_bounds(&map, 511, 509, 0.0);
-        let (queries, gt, proj) = queries_at(
-            [-1.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0],
-            Vec::new(),
-            Vec::new(),
-            &portal,
-            Some(&map),
-        );
-        assert_eq!(
-            queries.gathered_chunk_bucket(511, 509),
-            Some(2),
-            "the terrain box is in view and was gathered"
-        );
-        assert_eq!(
-            queries.liquid_chunk_bucket(511, 509),
-            None,
-            "0x7c5b3d/0x7c5bdf test the stored range at -500, not the vertex heights at 0"
-        );
-        let vis = cull_built(queries, gt, proj, bounds, (511, 509), portal);
-        assert_eq!(
-            vis,
-            Visibility::Hidden,
-            "an unbucketed layer is drawn by no sort-table bucket"
-        );
+    fn an_interior_pool_of_any_kind_takes_its_materials_colour() {
+        let table = [[0.0; 3], [0.5, 0.25, 0.125]];
+        for kind in [LiquidKind::Still, LiquidKind::Magma, LiquidKind::Slime] {
+            let mut lq = one_sheet([0.0; 3]);
+            lq.kind = kind;
+            lq.material_id = Some(1);
+            let color = body_color(LiquidPath::WmoInterior, &lq, &table);
+            assert_eq!(color, Some(table[1]), "{kind:?}");
+            assert_eq!(body_color(LiquidPath::WmoExterior, &lq, &table), None);
+            assert_eq!(body_color(LiquidPath::Adt, &lq, &table), None);
+            let mesh = liquid_bevy_mesh(&lq, color, None, 1.0);
+            let Some(bevy::mesh::VertexAttributeValues::Float32x4(colors)) =
+                mesh.attribute(Mesh::ATTRIBUTE_COLOR)
+            else {
+                panic!("{kind:?}: no vertex colour");
+            };
+            assert_eq!(colors[..], [[0.5, 0.25, 0.125, 1.0]; 4], "{kind:?}");
+        }
     }
 
     /// `0x7cde80` and `0x7ce520` take the box and sphere z from the layer's stored `+0x28`/`+0x2c`
@@ -1470,6 +849,40 @@ mod tests {
         assert!((bounds.radius - (hi - center).length()).abs() < 1e-5);
     }
 
+    /// A chunk's layers are filed in its list order, so the first one over a body answers though
+    /// it is the higher (`0x7a0820`).
+    #[test]
+    fn an_adt_chunks_first_layer_answers_over_a_later_lower_one() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut app = App::new();
+        app.add_plugins((
+            bevy::app::TaskPoolPlugin::default(),
+            bevy::asset::AssetPlugin::default(),
+        ))
+        .init_asset::<Mesh>()
+        .init_asset::<LiquidMaterial>();
+        let sheets = [one_sheet([0.0, 0.0, 40.0]), one_sheet([0.0, 0.0, 4.0])];
+        let assets = adt_assets();
+        app.world_mut()
+            .run_system_once(
+                move |mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>| {
+                    spawn_liquids(
+                        &mut commands,
+                        sheets.iter().map(|lq| (lq, [0.0; 4], (2, 3))),
+                        Some(&assets),
+                        &mut meshes,
+                        &mut Vec::new(),
+                    );
+                },
+            )
+            .expect("the spawn system ran");
+        let world = app.world_mut();
+        let mut spawned = world.query::<&crate::liquid::WaterChunkInfo>();
+        let claim = crate::liquid::LiquidClaim::Outdoors;
+        let hit = crate::liquid::liquid_at(spawned.iter(world), [4.0, 4.0, 0.0], claim);
+        assert_eq!(hit.map(|h| h.surface_z), Some(40.0));
+    }
+
     /// The smallest MCLQ sheet `spawn_liquids` builds: 2×2 vertices at `at`.
     fn one_sheet(at: [f32; 3]) -> LiquidMesh {
         let [x, y, z] = at;
@@ -1500,7 +913,7 @@ mod tests {
                 LiquidKey {
                     sheet: 0,
                     path: LiquidPath::Adt,
-                    scroll: false,
+                    slide: [0; 2],
                 },
                 LiquidEntry {
                     material: Handle::default(),
@@ -1563,6 +976,7 @@ mod tests {
             flags: 0,
             class: 1,
             sound_id: 0,
+            light_id: 0,
             vertex_format: None,
             depth_ramp: None,
             sheet: None,
@@ -1570,6 +984,7 @@ mod tests {
             sheet_scale: 0.5,
             sheet_rotation: std::f32::consts::FRAC_PI_2,
             depth_v_scale: 1.0,
+            slide_rates: [0.0; 2],
         };
         let pool = TypeSettings::from_row(&row);
         let close =
@@ -1588,16 +1003,27 @@ mod tests {
         const BASE_WATER: usize = 2;
         let assets = LiquidAssets {
             materials: HashMap::new(),
-            type_sheets: HashMap::from([(15, (LiquidKind::Magma, GREEN_LAVA))]),
+            type_sheets: HashMap::from([(
+                15,
+                TypeSheet {
+                    kind: LiquidKind::Magma,
+                    sheet: GREEN_LAVA,
+                    slide: [40_000, 0],
+                },
+            )]),
             kind_sheets: HashMap::from([
                 (LiquidKind::Magma, BASE_LAVA),
                 (LiquidKind::Still, BASE_WATER),
             ]),
             types: LiquidTypes::default(),
         };
-        assert_eq!(assets.sheet(15, LiquidKind::Magma), Some(GREEN_LAVA));
-        assert_eq!(assets.sheet(3, LiquidKind::Magma), Some(BASE_LAVA));
-        assert_eq!(assets.sheet(15, LiquidKind::Still), Some(BASE_WATER));
+        let still = |sheet| Some((sheet, [0; 2]));
+        assert_eq!(
+            assets.sheet(15, LiquidKind::Magma),
+            Some((GREEN_LAVA, [40_000, 0]))
+        );
+        assert_eq!(assets.sheet(3, LiquidKind::Magma), still(BASE_LAVA));
+        assert_eq!(assets.sheet(15, LiquidKind::Still), still(BASE_WATER));
         assert_eq!(
             assets.sheet(15, LiquidKind::Slime),
             None,
@@ -1638,7 +1064,7 @@ mod tests {
         assert_eq!(spawned.len(), 1, "one sheet in, one surface out");
         let e = app.world().entity(spawned[0]);
         assert!(
-            e.contains::<crate::exterior_cull::ExteriorScene>(),
+            e.contains::<crate::wmo_portal::ExteriorScene>(),
             "an open-world liquid surface is exterior scene"
         );
         assert!(
@@ -1653,12 +1079,11 @@ mod tests {
     }
 }
 
-/// The scroll and fog-block rules against the real client files.
+/// The slide, colour and fog-block rules against the real client files.
 #[cfg(test)]
 mod real_data {
-    use super::{LiquidKind, LiquidPath, TypeSettings};
+    use super::{body_color, slide, LiquidKind, LiquidPath, TypeSettings};
     use benilla_formats::{parse_wmo_root, wmo_group_liquid_mesh, WmoLiquidRule};
-    use std::collections::HashMap;
 
     /// Daggercap Bay's cave pool is the one interior-group pool of type 14 (WMO Ocean) in the
     /// install, so it draws exterior on the ocean swatch; Drak'Tharon's interior water (13) stays interior.
@@ -1699,87 +1124,91 @@ mod real_data {
         );
     }
 
-    /// The scroll gate over the shipped pools, where both behaviours share buildings: Ironforge has
-    /// 9 static nibble-2 and 2 scrolling nibble-6 magma groups, Blackrock is nibble 6 throughout,
-    /// Undercity's 38 slime canals are nibble 3 and still, and Stratholme's are nibble 7 and flow.
+    /// Every lava and slime pool of four shipped buildings: its type, how it slides, its colour and
+    /// the size of its pattern. All of them slide along once in 10 s and take a grey from their
+    /// material but for Undercity's one exterior pool (7), which is white.
     #[test]
-    #[ignore = "reads 1.12.1 data; port to the 3.3.5a install (#51)"]
-    fn only_the_nibble_six_and_seven_pools_scroll_in_the_shipped_data() {
+    fn a_buildings_lava_and_slime_slide_and_take_their_materials_colour() {
         let data = benilla_formats::wow_data_or_skip!();
         let mut chain = benilla_formats::open_chain(&data).expect("open chain");
-        // Every liquid-bearing group of a WMO, as `(LiquidType, kind)` → count.
-        let mut census = |root_path: &str| -> HashMap<(u32, LiquidKind), usize> {
-            let bytes = chain.read_file(root_path).expect("root readable");
+        let types = benilla_formats::load_liquid_types(&chain).expect("LiquidType loads");
+        for (stem, kind, liquid_type, pools, white) in [
+            (
+                "world\\wmo\\khazmodan\\cities\\ironforge\\ironforge",
+                LiquidKind::Magma,
+                19,
+                11,
+                None,
+            ),
+            (
+                "world\\wmo\\dungeon\\az_blackrock\\blackrock",
+                LiquidKind::Magma,
+                19,
+                2,
+                None,
+            ),
+            (
+                "world\\wmo\\lorderon\\undercity\\undercity",
+                LiquidKind::Slime,
+                20,
+                38,
+                Some(7),
+            ),
+            (
+                "world\\wmo\\dungeon\\ld_stratholme\\stratholme_raid",
+                LiquidKind::Slime,
+                20,
+                51,
+                None,
+            ),
+        ] {
+            let bytes = chain.read_file(&format!("{stem}.wmo")).expect("the root");
             let root = parse_wmo_root(&bytes).expect("parse root");
-            let rule = WmoLiquidRule::for_root(&root);
-            let stem = root_path
-                .strip_suffix(".wmo")
-                .unwrap_or(root_path)
-                .to_string();
-            let mut tally = HashMap::new();
-            for gi in 0..root.group_count() as usize {
+            let (rule, table) = (WmoLiquidRule::for_root(&root), root.material_diff_colors());
+            let mut found = 0;
+            for (gi, group) in root.group_infos().iter().enumerate() {
                 let Ok(gb) = chain.read_file(&format!("{stem}_{gi:03}.wmo")) else {
                     continue;
                 };
-                if let Some(m) = wmo_group_liquid_mesh(&gb, rule) {
-                    *tally.entry((m.liquid_type, m.kind)).or_default() += 1;
+                let Some(lq) = wmo_group_liquid_mesh(&gb, rule) else {
+                    continue;
+                };
+                if !lq.kind.is_fullbright() {
+                    continue; // Ironforge's water
                 }
+                found += 1;
+                assert_eq!(
+                    (lq.kind, lq.liquid_type),
+                    (kind, liquid_type),
+                    "{stem} {gi}"
+                );
+                let row = types.get(lq.liquid_type).expect("a LiquidType row");
+                assert_eq!(slide(row), [0, 10_000], "{stem} {gi}");
+                let path = LiquidPath::wmo(group.interior, TypeSettings::from_row(row));
+                let color = body_color(path, &lq, &table);
+                if white == Some(gi) {
+                    assert_eq!(color, None, "{stem} {gi}");
+                } else {
+                    let [r, g, b] = color.expect("a material colour").map(|c| c * 255.0);
+                    assert!((126.5..150.5).contains(&r), "{stem} {gi}: {r}");
+                    assert_eq!([r, r], [g, b], "{stem} {gi}: grey");
+                }
+                // The repeats one cell of the Great Forge and of Undercity's largest pool span.
+                let cell = match (liquid_type, gi) {
+                    (19, 65) if pools == 11 => [0.265_625, 0.296_875],
+                    (20, 0) if pools == 38 => [0.441_406_25; 2],
+                    _ => continue,
+                };
+                // The first drawn cell's corners: `[tl, bl, br, tl, br, tr]`.
+                let uv = |n: usize| lq.uvs[lq.indices[n] as usize];
+                let size = |n: usize| {
+                    let (a, b) = (uv(0), uv(n));
+                    (a[0] - b[0]).hypot(a[1] - b[1])
+                };
+                assert_eq!([size(1), size(5)], cell, "{stem} {gi}");
             }
-            tally
-        };
-
-        let ironforge = census("world\\wmo\\khazmodan\\cities\\ironforge\\ironforge.wmo");
-        assert_eq!(
-            ironforge,
-            HashMap::from([
-                ((2, LiquidKind::Magma), 9),
-                ((4, LiquidKind::Still), 2),
-                ((6, LiquidKind::Magma), 2),
-            ]),
-            "Ironforge's liquid census moved",
-        );
-
-        let blackrock = census("world\\wmo\\dungeon\\az_blackrock\\blackrock.wmo");
-        assert_eq!(
-            blackrock,
-            HashMap::from([((6, LiquidKind::Magma), 2)]),
-            "Blackrock Mountain's lava — the `.go xyz -7531.21 -1123.64 172.58` pin — is all nibble 6",
-        );
-
-        let undercity = census("world\\wmo\\lorderon\\undercity\\undercity.wmo");
-        assert_eq!(
-            undercity,
-            HashMap::from([((3, LiquidKind::Slime), 38)]),
-            "Undercity's slime is nibble 3 throughout",
-        );
-
-        let stratholme = census("world\\wmo\\dungeon\\ld_stratholme\\stratholme.wmo");
-        assert_eq!(
-            stratholme,
-            HashMap::from([((7, LiquidKind::Slime), 3)]),
-            "Stratholme's slime is nibble 7 throughout",
-        );
-
-        // The gate's verdict over all of it.
-        assert_eq!(
-            ironforge
-                .iter()
-                .filter(|((n, _), _)| super::scrolls(*n))
-                .map(|(_, c)| c)
-                .sum::<usize>(),
-            2,
-            "exactly 2 of Ironforge's 11 magma pools scroll",
-        );
-        for (label, tally) in [("blackrock", &blackrock), ("stratholme", &stratholme)] {
-            assert!(
-                tally.keys().all(|(n, _)| super::scrolls(*n)),
-                "{label}: every pool scrolls",
-            );
+            assert_eq!(found, pools, "{stem}");
         }
-        assert!(
-            undercity.keys().all(|(n, _)| !super::scrolls(*n)),
-            "Undercity's slime stands still",
-        );
     }
 
     /// A WMO pool's fog block follows its group's `MOGI & 0x48 == 0` class: Undercity's 38 liquid

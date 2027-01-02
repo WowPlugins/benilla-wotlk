@@ -150,7 +150,7 @@ pub fn admit_stored_cards(
     mut holders: Query<(
         &mut CardHolder,
         Option<&crate::wmo_portal::WmoGroupVis>,
-        Has<crate::exterior_cull::ExteriorScene>,
+        Has<crate::wmo_portal::ExteriorScene>,
         Option<&crate::interact::WorldObject>,
     )>,
 ) {
@@ -178,7 +178,7 @@ pub fn admit_stored_cards(
                         e.insert(room.clone());
                     }
                     if exterior {
-                        e.insert(crate::exterior_cull::ExteriorScene);
+                        e.insert(crate::wmo_portal::ExteriorScene);
                     }
                     if let Some(object) = object {
                         e.insert(object.clone());
@@ -203,7 +203,7 @@ pub(crate) fn plugin(app: &mut App) {
         app.add_systems(
             Update,
             admit_stored_cards
-                .after(crate::view::publish_camera_pose)
+                .after(crate::view::CameraPoseSet)
                 // The world at the camera (`0x7831a0` at `0x4faadf`).
                 .in_set(crate::schedule::WorldWork::Update),
         );
@@ -277,22 +277,6 @@ mod tests {
             .count()
     }
 
-    /// A card whose def flag `0x800` (`0x791d65`/`0x791d6a`) skips the feather still goes past its
-    /// fade level's far edge (`0x7999bc`): it is stored and admitted like any other card.
-    #[test]
-    fn a_no_fade_card_keeps_its_far_edge() {
-        let mut card = stored(Vec3::ZERO);
-        card.fade.no_fade = true;
-        assert_eq!(card.far(), Some(30.0), "level 0 far edge: 30 yd");
-        let (mut world, pass) = world_at(Vec3::new(100.0, 0.0, 0.0));
-        world.spawn(CardHolder::new(vec![card]));
-        world.run_system(pass).unwrap();
-        assert_eq!(live_cards(&mut world), 0, "100 yd out: not spawned");
-        move_camera(&mut world, Vec3::new(31.0, 0.0, 0.0));
-        world.run_system(pass).unwrap();
-        assert_eq!(live_cards(&mut world), 1, "inside 30 + the spawn margin");
-    }
-
     /// A stored card exists only inside its fade range (with the spawn margin), carries its
     /// holder's tags, survives the hysteresis band, and goes when the camera leaves it.
     #[test]
@@ -301,7 +285,7 @@ mod tests {
         let holder = world
             .spawn((
                 CardHolder::new(vec![stored(Vec3::ZERO)]),
-                crate::exterior_cull::ExteriorScene,
+                crate::wmo_portal::ExteriorScene,
             ))
             .id();
         world.run_system(pass).unwrap();
@@ -311,10 +295,7 @@ mod tests {
         world.run_system(pass).unwrap();
         assert_eq!(live_cards(&mut world), 1, "31 yd: inside 30 + margin");
         let tagged = world
-            .query_filtered::<(), (
-                With<BillboardCard>,
-                With<crate::exterior_cull::ExteriorScene>,
-            )>()
+            .query_filtered::<(), (With<BillboardCard>, With<crate::wmo_portal::ExteriorScene>)>()
             .iter(&world)
             .count();
         assert_eq!(tagged, 1, "the holder's tags ride the live card");

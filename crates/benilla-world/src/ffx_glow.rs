@@ -27,8 +27,10 @@ use bevy::render::texture::{CachedTexture, TextureCache};
 use bevy::render::view::{ExtractedView, ViewDepthTexture, ViewTarget};
 use bevy::render::{Render, RenderApp, RenderStartup, RenderSystems};
 
-use crate::final_pass::FinalPassTarget;
+use crate::final_pass::{FinalPassTarget, SourceBinds};
 use crate::view::WorldCamera;
+
+mod surround;
 
 /// A camera running the FFXGlow pass: the frame's one gamma→linear decode, plus the glow add.
 #[derive(Component, Clone, Copy, ExtractComponent)]
@@ -40,8 +42,9 @@ pub struct FfxGlow {
     pub(crate) state: FfxState,
 }
 
-/// Which of the reference's two FFX pass pairs a view runs. The reference keeps the painting
-/// screen's pair in one active-pass slot; our views coexist, so it is per view.
+/// Which of the reference's two FFX pass pairs a view runs: the glow's (`0x8bfe80`) and the
+/// death's (`0x7ea260`). The reference keeps the painting screen's pair in one active-pass slot;
+/// our views coexist, so it is per view.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FfxState {
     /// The WorldFrame pair: the ghost death combine ([`FfxDeathFade`]) and the drunk/underwater
@@ -102,8 +105,8 @@ pub struct FfxBackdrop {
 #[derive(Resource, Clone, ExtractResource)]
 pub struct FfxGlowGain(pub f32);
 
-/// The FFXDeath gate, the combine's `y`: `1.0` while the player is a released ghost (off
-/// `PLAYER_FLAGS_GHOST`), else `0.0`, with no ramp on either edge.
+/// The FFXDeath gate, the combine's `y`: `1.0` while the screen effect's row installs the death pass
+/// (`0x4f7078`), else `0.0`, with no ramp on either edge (`0x8c02e0`).
 #[derive(Resource, Clone, Default, ExtractResource)]
 pub struct FfxDeathFade(pub f32);
 
@@ -118,7 +121,7 @@ pub struct FfxSwitches {
     pub master: bool,
     /// `ffxGlow`: the glow pass, the drunk and underwater haze and the underwater warp with it.
     pub glow: bool,
-    /// `ffxDeath`: the ghost's death pass.
+    /// `ffxDeath`: the death pass.
     pub death: bool,
 }
 
@@ -134,7 +137,7 @@ impl Default for FfxSwitches {
 }
 
 impl FfxSwitches {
-    /// Whether the pass the slot holds runs: the death pass while a ghost, else the glow pass.
+    /// Whether the pass the slot holds runs: the death pass, else the glow pass.
     fn runs(self, death_pass: bool) -> bool {
         self.master && if death_pass { self.death } else { self.glow }
     }
@@ -181,7 +184,8 @@ impl GlueFfx {
     }
 }
 
-/// The haze mix `z`, the combine's cross-fade toward the blur, packed per frame from the player:
+/// The haze mix `z`, the combine's cross-fade toward the blur (its colour bytes, `0x8bfde0`),
+/// packed per frame from the player:
 /// `max(min(drunkByte, 100)/100, submerged ? 84/255 : 0)`, submerged being the camera eye in any
 /// liquid (its liquid byte not `0xf`).
 #[derive(Resource, Clone, Default, ExtractResource)]
@@ -210,9 +214,9 @@ fn sync_haze(
 }
 
 /// The underwater screen warp's inputs. With the camera eye in liquid, the glow pass's render walks
-/// a second pass list ending in FFXGlowWave, which displaces the combine's two samples through a
-/// sine bump map. The guard compares the eye-liquid byte with `0xf` (dry) alone: lava and slime
-/// warp too.
+/// a second pass list (`0x8bfd90`) ending in FFXGlowWave, which displaces the combine's two samples
+/// through a sine bump map. The guard compares the eye-liquid byte with `0xf` (dry) alone: lava
+/// and slime warp too.
 #[derive(Resource, Clone, Copy, Default, ExtractResource)]
 pub struct FfxWave {
     /// `(t mod 3174)/3174`, the u-axis phase.
@@ -255,14 +259,22 @@ fn sync_wave(
     mut wave: ResMut<FfxWave>,
     mut last_dump: Local<Option<u32>>,
 ) {
-    let ms = (time.elapsed_secs_f64() * 1000.0) as u64;
-    wave.phase1 = (ms % WAVE_PERIOD_MS[0]) as f32 / WAVE_PERIOD_MS[0] as f32;
-    wave.phase2 = (ms % WAVE_PERIOD_MS[1]) as f32 / WAVE_PERIOD_MS[1] as f32;
     let verdict = underwater.map(|u| u.0);
-    wave.active = live.0 && verdict.is_some_and(|v| v.any());
+    let active = live.0 && verdict.is_some_and(|v| v.any());
+    let ms = (time.elapsed_secs_f64() * 1000.0) as u64;
+    let phase1 = (ms % WAVE_PERIOD_MS[0]) as f32 / WAVE_PERIOD_MS[0] as f32;
+    let phase2 = (ms % WAVE_PERIOD_MS[1]) as f32 / WAVE_PERIOD_MS[1] as f32;
+    if active {
+        wave.phase1 = phase1;
+        wave.phase2 = phase2;
+        wave.active = true;
+    } else if wave.active {
+        wave.active = false;
+    }
 
     // `WOW_WAVE_DUMP`: a 1 Hz line, warping or not, naming why not.
-    if std::env::var_os("WOW_WAVE_DUMP").is_some() {
+    static WAVE_DUMP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *WAVE_DUMP.get_or_init(|| std::env::var_os("WOW_WAVE_DUMP").is_some()) {
         let sec = time.elapsed_secs() as u32;
         if last_dump.replace(sec) != Some(sec) {
             let why = match (live.0, verdict) {
@@ -273,7 +285,7 @@ fn sync_wave(
             };
             info!(
                 "glow-wave: {why} — verdict {verdict:?} phase {:.3}/{:.3} (periods {} / {} ms)",
-                wave.phase1, wave.phase2, WAVE_PERIOD_MS[0], WAVE_PERIOD_MS[1]
+                phase1, phase2, WAVE_PERIOD_MS[0], WAVE_PERIOD_MS[1]
             );
         }
     }
@@ -350,6 +362,8 @@ struct FfxGlowPipelines {
     downsample: CachedRenderPipelineId,
     gauss_h: CachedRenderPipelineId,
     gauss_v: CachedRenderPipelineId,
+    /// The black about a world in part of its target ([`surround`]).
+    surround: CachedRenderPipelineId,
     combine: FfxCombinePipeline,
 }
 
@@ -492,12 +506,12 @@ fn init_pipelines(
         )
         .create_view(&TextureViewDescriptor::default());
     let pipeline = |label: &'static str,
-                    layout: &BindGroupLayoutDescriptor,
+                    layout: Option<&BindGroupLayoutDescriptor>,
                     entry: &'static str|
      -> RenderPipelineDescriptor {
         RenderPipelineDescriptor {
             label: Some(label.into()),
-            layout: vec![layout.clone()],
+            layout: layout.cloned().into_iter().collect(),
             vertex: fullscreen_shader.to_vertex_state(),
             fragment: Some(FragmentState {
                 shader: shader.clone(),
@@ -514,13 +528,21 @@ fn init_pipelines(
     };
     let downsample = pipeline_cache.queue_render_pipeline(pipeline(
         "ffx_glow_downsample",
-        &layout_filter,
+        Some(&layout_filter),
         "fs_downsample",
     ));
-    let gauss_h =
-        pipeline_cache.queue_render_pipeline(pipeline("ffx_glow_h", &layout_filter, "fs_gauss_h"));
-    let gauss_v =
-        pipeline_cache.queue_render_pipeline(pipeline("ffx_glow_v", &layout_filter, "fs_gauss_v"));
+    let gauss_h = pipeline_cache.queue_render_pipeline(pipeline(
+        "ffx_glow_h",
+        Some(&layout_filter),
+        "fs_gauss_h",
+    ));
+    let gauss_v = pipeline_cache.queue_render_pipeline(pipeline(
+        "ffx_glow_v",
+        Some(&layout_filter),
+        "fs_gauss_v",
+    ));
+    let surround =
+        pipeline_cache.queue_render_pipeline(pipeline("world_surround", None, "fs_surround"));
     let combine = FfxCombinePipeline {
         layout: layout_combine.clone(),
         shader,
@@ -535,6 +557,7 @@ fn init_pipelines(
         downsample,
         gauss_h,
         gauss_v,
+        surround,
         combine,
     });
 }
@@ -548,10 +571,12 @@ struct FfxGlowTextures {
     /// The combine's 32-byte uniform, `(gain, death, haze, dither)` then the wave phases,
     /// rewritten each frame by a queue write, which lands before the graph's submit.
     gain_buf: Buffer,
-    /// Cached: the Gauss passes bind only the ¼-res pair. The downsample and combine bind the main
-    /// texture, which `post_process_write` flips per call on a `Write` view, so bind per frame.
+    /// The Gauss passes bind only the ¼-res pair. The downsample and combine bind the main
+    /// texture, which `post_process_write` flips per call on a `Write` view.
     gauss_h_bind: BindGroup,
     gauss_v_bind: BindGroup,
+    down_binds: SourceBinds,
+    combine_binds: SourceBinds,
     /// This view's combine pair, keyed on its camera's output (`FinalPassTarget::format`), or
     /// `None` while an [`FfxBackdrop`] claims the view.
     combine: Option<FfxCombinePair>,
@@ -624,6 +649,14 @@ impl CombineSpecializer<'_> {
     }
 }
 
+/// The effect's quarter-size targets: a fourth of the whole `target` (`0x8c1720`, `0x8c1736`), each
+/// side of which counts as at least 8 (`0x8c169b`-`0x8c16ae`). The effect covers the window, not the
+/// world's viewport, which the render puts back ahead of it (`0x4f9279`, `0x4f9281`), so its targets
+/// are built again only as the window's size changes (`0x8c17dd`-`0x8c17ee`).
+fn quarter(target: UVec2) -> UVec2 {
+    target.max(UVec2::splat(8)) / 4
+}
+
 fn prepare_textures(
     mut commands: Commands,
     mut texture_cache: ResMut<TextureCache>,
@@ -641,7 +674,7 @@ fn prepare_textures(
     >,
 ) {
     for (entity, camera, target, existing) in &views {
-        let Some(vp) = camera.physical_viewport_size else {
+        let Some(size) = camera.physical_target_size.map(quarter) else {
             continue;
         };
         // Specialised even while claimed: a claim is per frame and drops whenever the UI camera
@@ -649,15 +682,14 @@ fn prepare_textures(
         // compile synchronously on the render thread. Keeping it warm is a cached lookup.
         let own = specializer.pair(FinalPassTarget::format(&camera.output_mode, target));
         let combine = (!claims.0.contains(&entity)).then_some(own);
-        // ¼ of the viewport, each side at least 8, as the reference sizes its targets.
-        let mut tex = |label: &'static str, w: u32, h: u32| {
+        let mut tex = |label: &'static str| {
             texture_cache.get(
                 &render_device,
                 TextureDescriptor {
                     label: Some(label),
                     size: Extent3d {
-                        width: w.max(8),
-                        height: h.max(8),
+                        width: size.x,
+                        height: size.y,
                         depth_or_array_layers: 1,
                     },
                     mip_level_count: 1,
@@ -669,9 +701,9 @@ fn prepare_textures(
                 },
             )
         };
-        let quarter_a = tex("ffx_glow_quarter_a", vp.x / 4, vp.y / 4);
-        let quarter_b = tex("ffx_glow_quarter_b", vp.x / 4, vp.y / 4);
-        // The cache returns the same textures while the viewport holds: rebuild only on a change.
+        let quarter_a = tex("ffx_glow_quarter_a");
+        let quarter_b = tex("ffx_glow_quarter_b");
+        // The cache returns the same textures while the target holds: rebuild only on a change.
         if existing.is_some_and(|t| {
             t.quarter_a.texture.id() == quarter_a.texture.id()
                 && t.quarter_b.texture.id() == quarter_b.texture.id()
@@ -705,6 +737,8 @@ fn prepare_textures(
             gain_buf,
             gauss_h_bind,
             gauss_v_bind,
+            down_binds: SourceBinds::default(),
+            combine_binds: SourceBinds::default(),
             combine,
         });
     }
@@ -712,7 +746,8 @@ fn prepare_textures(
 
 /// `WOW_DITHER=1` arms the combine's deband dither (`ffx.lane.w`). Deviation, opt-in, off by
 /// default: the reference's 8-bit framebuffer is undithered, but a smooth gradient under slow
-/// motion steps visibly at 1/255. Bevy's own dither never runs under `Tonemapping::None`.
+/// motion steps visibly at 1/255. The scene target is 8-bit too, so it smooths only what the
+/// combine adds. Bevy's own dither never runs under `Tonemapping::None`.
 fn dither_armed() -> f32 {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     match *ON.get_or_init(|| std::env::var_os("WOW_DITHER").is_some()) {
@@ -818,6 +853,14 @@ impl ViewNode for FfxGlowNode {
     ) -> Result<(), NodeRunError> {
         let pipelines = world.resource::<FfxGlowPipelines>();
         let pipeline_cache = world.resource::<PipelineCache>();
+        let strips = surround::strips(camera);
+        if let (false, Some(black)) = (
+            strips.is_empty(),
+            pipeline_cache.get_render_pipeline(pipelines.surround),
+        ) {
+            let view = view_target.main_texture_view();
+            surround::draw(render_context, black, view, &strips);
+        }
         let (uniform, wave) = live_combine(world, glow);
         let (Some(downsample), Some(gauss_h), Some(gauss_v)) = (
             pipeline_cache.get_render_pipeline(pipelines.downsample),
@@ -847,13 +890,14 @@ impl ViewNode for FfxGlowNode {
         // With both zero the filter passes are skipped, and the stale, finite ¼-res target is
         // multiplied by zero.
         if blur_read(&uniform) {
-            let layout_filter = pipeline_cache.get_bind_group_layout(&pipelines.layout_filter);
-            // Per frame: a `Write` view flips its main texture per call ([`FfxGlowTextures`]).
-            let down_bind = render_device.create_bind_group(
-                "ffx_glow_down_quarter",
-                &layout_filter,
-                &BindGroupEntries::sequential((source, &pipelines.sampler)),
-            );
+            let down_bind = textures.down_binds.get_or_insert(source.id(), || {
+                let layout_filter = pipeline_cache.get_bind_group_layout(&pipelines.layout_filter);
+                render_device.create_bind_group(
+                    "ffx_glow_down_quarter",
+                    &layout_filter,
+                    &BindGroupEntries::sequential((source, &pipelines.sampler)),
+                )
+            });
 
             // source → ¼a (one Box4), ¼a → ¼b (Gauss H), ¼b → ¼a (Gauss V), each in its own
             // diagnostic span; the journal's `gpu_glow` column is their sum.
@@ -910,20 +954,21 @@ impl ViewNode for FfxGlowNode {
             0,
             bytemuck::cast_slice(&uniform),
         );
-        // The combine into the view's output, bound per frame as the downsample is.
-        let layout_combine = pipeline_cache.get_bind_group_layout(&pipelines.layout_combine);
-        let bind = render_device.create_bind_group(
-            "ffx_glow_combine",
-            &layout_combine,
-            &BindGroupEntries::sequential((
-                out.source,
-                &pipelines.sampler,
-                &textures.quarter_a.default_view,
-                textures.gain_buf.as_entire_binding(),
-                &pipelines.wave_view,
-                &pipelines.wave_sampler,
-            )),
-        );
+        let bind = textures.combine_binds.get_or_insert(out.source.id(), || {
+            let layout_combine = pipeline_cache.get_bind_group_layout(&pipelines.layout_combine);
+            render_device.create_bind_group(
+                "ffx_glow_combine",
+                &layout_combine,
+                &BindGroupEntries::sequential((
+                    out.source,
+                    &pipelines.sampler,
+                    &textures.quarter_a.default_view,
+                    textures.gain_buf.as_entire_binding(),
+                    &pipelines.wave_view,
+                    &pipelines.wave_sampler,
+                )),
+            )
+        });
         let scissor = out.scissor_rect();
         let mut pass = render_context
             .command_encoder()
@@ -1082,20 +1127,22 @@ impl ViewNode for FfxTransparent2dNode {
                     0,
                     bytemuck::cast_slice(&uniform),
                 );
-                let layout = pipeline_cache.get_bind_group_layout(&pipelines.layout_combine);
-                // The world view's finished main texture and this frame's ¼-res blur, per frame.
-                let bind = render_context.render_device().create_bind_group(
-                    "ffx_glow_combine",
-                    &layout,
-                    &BindGroupEntries::sequential((
-                        world_target.main_texture_view(),
-                        &pipelines.sampler,
-                        &textures.quarter_a.default_view,
-                        textures.gain_buf.as_entire_binding(),
-                        &pipelines.wave_view,
-                        &pipelines.wave_sampler,
-                    )),
-                );
+                let main_view = world_target.main_texture_view();
+                let bind = textures.combine_binds.get_or_insert(main_view.id(), || {
+                    let layout = pipeline_cache.get_bind_group_layout(&pipelines.layout_combine);
+                    render_context.render_device().create_bind_group(
+                        "ffx_glow_combine",
+                        &layout,
+                        &BindGroupEntries::sequential((
+                            main_view,
+                            &pipelines.sampler,
+                            &textures.quarter_a.default_view,
+                            textures.gain_buf.as_entire_binding(),
+                            &pipelines.wave_view,
+                            &pipelines.wave_sampler,
+                        )),
+                    )
+                });
                 Some((combine, bind))
             });
 
@@ -1230,11 +1277,12 @@ impl Plugin for FfxGlowPlugin {
                 (
                     Node3d::StartMainPassPostProcessing,
                     FfxGlowLabel,
-                    Node3d::Bloom,
+                    Node3d::Tonemapping,
                 ),
             )
             // Bevy's transparent 2D node, replaced under its own label so the edges survive; the
-            // opaque node (`benilla_app::opaque2d`) skips when empty, leaving this pass the clear.
+            // opaque node (`benilla_app::ui_host::opaque2d`) skips when empty, leaving this pass
+            // the clear.
             .add_render_graph_node::<ViewNodeRunner<FfxTransparent2dNode>>(
                 Core2d,
                 Node2d::MainTransparentPass,
@@ -1304,6 +1352,13 @@ mod tests {
     /// The world pair, live: alive, sober and dry.
     fn alive() -> FfxPassState {
         FfxPassState::world(0.0, 0.0)
+    }
+
+    /// The blur is a fourth of the whole target, never under a fourth of 8 pixels.
+    #[test]
+    fn the_blur_is_a_quarter_of_the_target() {
+        assert_eq!(quarter(UVec2::new(1601, 901)), UVec2::new(400, 225));
+        assert_eq!(quarter(UVec2::new(5, 40)), UVec2::new(2, 10));
     }
 
     /// Checked as one table, so a new preset cannot quietly join the wrong side.

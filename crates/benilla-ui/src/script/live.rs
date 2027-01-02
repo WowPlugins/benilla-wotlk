@@ -42,6 +42,29 @@ pub enum GuildCheckLive {
     RosterName(Option<String>),
 }
 
+/// [`LiveState::inventory_item_cooldown`]'s and [`LiveState::container_item_cooldown`]'s answer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum InventoryItemCooldown {
+    /// `0, 0, 0`: for a worn slot no item, no use spell, or a charged item with none left
+    /// (`0x5e7f63`); for a bag slot no item object, or a charged item with none left (`0x5d7ea0`).
+    Off,
+    /// The history read: `(start ms, duration ms, enabled)` of what runs, `None` with nothing
+    /// running, which reads `0, 0, 1`.
+    History(Option<(i64, u32, bool)>),
+}
+
+/// A held unit with a world model, as a model pane's copy reads it (`0x5975e0`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UnitModel {
+    /// Its display row's `CreatureModelAlpha / 255`, 1.0 with no row (`0x715b50`, the display at
+    /// `[unit+0x968]`).
+    pub alpha: f32,
+    /// Whether its native display (`UNIT_FIELD_NATIVEDISPLAYID`, `[unit+0xd0]+0xf8`) has a
+    /// `CreatureDisplayInfo` row whose `CreatureModelData` row names a file: the `DressUpModel`
+    /// getter's model (`0x597e10`), null without (`0x597e18`-`0x597e75`).
+    pub native_model: bool,
+}
+
 /// What the verbs read live, implemented by the app over its state; the `&mut self` methods, reached through [`write_live`], write what a verb changes in its call, as `ClosePetStables` clears the master inside its call.
 pub trait LiveState {
     /// A held unit's flags word (`UNIT_FIELD_FLAGS`); `None` for a guid that is no held unit.
@@ -74,6 +97,12 @@ pub trait LiveState {
         None
     }
 
+    /// `UnitCanAttack` (`0x60d730`) or, with `assist`, `UnitCanAssist` (`0x60d690`) of the units
+    /// `actor` and `target` name, 0 for none; `None` where the view holds no units.
+    fn unit_pair_can(&self, _actor: u64, _target: u64, _assist: bool) -> Option<bool> {
+        None
+    }
+
     /// The unit `guid` names as the `Unit*` getters read its object at the call (`0x60c1f0`), else
     /// its group record: `Some(None)` for nobody, `None` where the view holds no units.
     fn unit_state(&self, _guid: u64) -> Option<Option<super::UnitState>> {
@@ -83,6 +112,12 @@ pub trait LiveState {
     /// A held unit's name as its object gives it at the call (`0x60a360`): `Some(None)` with no
     /// such unit or no name yet, `None` where the view holds no units.
     fn unit_name(&self, _guid: u64) -> Option<Option<String>> {
+        None
+    }
+
+    /// The realm of a player from another realm, from its name record (`0x72a12d`); `None` for
+    /// our own realm, a unit that is no player, or no answer yet.
+    fn player_realm(&self, _guid: u64) -> Option<String> {
         None
     }
 
@@ -105,6 +140,12 @@ pub trait LiveState {
     /// `UNITNAME_SUMMON_TITLE<n>` number and the owner's name, `None` inside for `UNKNOWNOBJECT`;
     /// `None` for no line or where the view holds no units.
     fn tooltip_owner_line(&self, _guid: u64) -> Option<(i32, Option<String>)> {
+        None
+    }
+
+    /// What the unit tooltip's `0x620950` lines read of the held unit `guid`; `None` with no such
+    /// unit or where the view holds no units.
+    fn tooltip_beast_lore(&self, _guid: u64) -> Option<super::BeastLore> {
         None
     }
 
@@ -364,9 +405,10 @@ pub trait LiveState {
     fn console_print(&mut self, _text: String) {}
 
     /// A cursor verb's write of the mode cell, inside its call (`0x616800`, `0x616920`), with
-    /// the device cursor rebuilt in the same call (`0x6162c0`); `false` where no cell is lent.
-    fn cursor_write(&mut self, _write: super::CursorWrite) -> bool {
-        false
+    /// the device cursor rebuilt in the same call (`0x6162c0`): whether the mode moved, `None`
+    /// where no cell is lent.
+    fn cursor_write(&mut self, _write: super::CursorWrite) -> Option<bool> {
+        None
     }
 
     /// The held payload changed inside its call: 12340 rebuilds the device cursor from the mode
@@ -445,7 +487,8 @@ pub trait LiveState {
     }
 
     /// Re-dress our model's helm (or cloak) shown or hidden, as `ShowHelm` and `ShowCloak` do at
-    /// the call ahead of the server's answer (`0x6e0e49`, `0x6dd10e`).
+    /// the call ahead of the server's answer (`0x6e0e49`, `0x6dd10e`); showing first asks for the
+    /// item's record on a miss (`0x6e0e1a`, `0x6e0f10`).
     fn dress_worn(&mut self, _cloak: bool, _show: bool) {}
 
     /// Store `SetUIVisibility`'s flag (`0x517c3b`).
@@ -543,13 +586,14 @@ pub trait LiveState {
 
     /// `UnitAura`'s walk over `guid`'s auras at the call (`0x6147c0`): a held unit's listed auras
     /// in display order behind its unit gate, else its roster record's block; `pick` sees each in
-    /// order, the first it takes is built with its times on `ui_now`'s clock, and `raid` decides
-    /// each one's second-list membership. `Some(None)` for no aura taken.
+    /// order, the first it takes is built with its times on `ui_now`'s clock. `raid` walks the
+    /// second list and `player` decides whether each aura is ours. `Some(None)` for no aura taken.
     fn find_unit_aura(
         &self,
         _guid: u64,
         _ui_now: f64,
         _raid: bool,
+        _player: bool,
         _pick: &mut dyn FnMut(&super::AuraFacts<'_>) -> bool,
     ) -> Option<Option<super::AuraState>> {
         None
@@ -897,6 +941,16 @@ pub trait LiveState {
         1.0
     }
 
+    /// The battlefield vehicle list's length (`0x54a140`).
+    fn battlefield_vehicle_count(&self) -> usize {
+        0
+    }
+
+    /// The `index`th listed vehicle (`0x54c4d0`), `None` past the end or not held.
+    fn battlefield_vehicle(&self, _index: usize) -> Option<super::BattlefieldVehicleLive> {
+        None
+    }
+
     /// `RequestBattlefieldPositions` (`0x54cf60`): cleared without an active slot, else sent at most every 5000 ms.
     fn request_battlefield_positions(&self) {}
 
@@ -992,6 +1046,12 @@ pub trait LiveState {
     /// Whether creature `entry`'s record is cached, a miss asking nothing: the cache read with no callback (`0x5979d5`).
     fn creature_record_cached(&self, _entry: u32) -> bool {
         false
+    }
+
+    /// What a model pane's copy of a held unit reads (`0x5975e0`): `None` for a guid that is no
+    /// held unit, or one whose world model isn't there to copy (`0x617a60` → `0x5975f8`).
+    fn unit_model(&self, _guid: u64) -> Option<UnitModel> {
+        None
     }
 
     /// The possess spell `[0xc234e0]`'s record when called, `None` while none is held.
@@ -1598,6 +1658,28 @@ pub trait LiveState {
         None
     }
 
+    /// The charges of the held item object `guid` (`0x62c2ed`-`0x62c319`); `None` for no such
+    /// object.
+    fn item_object_charges(&self, _guid: u64) -> Option<super::ItemObjectCharges> {
+        None
+    }
+
+    /// The charges left on all carried copies of `item_id` together (`0x754d50`); `None` without a
+    /// view.
+    fn item_type_charges(&self, _item_id: u32) -> Option<u32> {
+        None
+    }
+
+    /// `spell_id`'s text and cooldown as an item's use enchant prints them (`0x62c68e`-`0x62c733`);
+    /// `None` for no row or no description.
+    fn item_use_line(
+        &self,
+        _spell_id: u32,
+        _strings: GlobalStrings<'_>,
+    ) -> Option<super::ItemUseLine> {
+        None
+    }
+
     /// `GetItemCount`'s answer (`0x51c2e0`) through our player's own inventory fields and item
     /// objects at the call (`0x754d00`); `None` without a view.
     fn item_count(&self, _item_id: u32, _bank: bool, _charges: bool) -> Option<u32> {
@@ -1613,6 +1695,21 @@ pub trait LiveState {
         _anchor: std::time::Instant,
         _ui_now: f64,
     ) -> Option<Option<(i64, u32, bool)>> {
+        None
+    }
+
+    /// `GetInventoryItemCooldown`'s read past its unit check (`0x5e7eb4`-`0x5e7f08`) on unit `guid`'s
+    /// player slot `slot0` (0-based, `0..=0x75`): the item object in the slot (`0x754390`, whose bank
+    /// bands resolve on our own player only while a banker is set), its use spell (`0x707c60`) and
+    /// its charges (`0x706f40`, `0x707dc0`), then the history read keyed with the item's entry
+    /// (`0x8090c0`). `None` without a view.
+    fn inventory_item_cooldown(
+        &self,
+        _guid: u64,
+        _slot0: u8,
+        _anchor: std::time::Instant,
+        _ui_now: f64,
+    ) -> Option<InventoryItemCooldown> {
         None
     }
 
@@ -1640,12 +1737,14 @@ pub trait LiveState {
         None
     }
 
-    /// The spell tooltip builder's view of `spell_id` at the call, against the player or with
-    /// `alt_caster` its pet, its keyed cells filled through `get`; `None` without a row.
+    /// The spell tooltip builder's view of `spell_id` at the call, against the player, with
+    /// `alt_caster` its pet or with `inspect` the inspect target (which wins, `0x623951`), its
+    /// keyed cells filled through `get`; `None` without a row.
     fn spell_tooltip(
         &self,
         _spell_id: u32,
         _alt_caster: bool,
+        _inspect: bool,
         _get: &dyn Fn(&str) -> Option<String>,
     ) -> Option<super::SpellTooltipView> {
         None
@@ -1788,6 +1887,24 @@ pub trait LiveState {
         None
     }
 
+    /// Whether a known spell whose first effect is 155 allows item `class`/`subclass` in 0-based
+    /// `slot` (`0x7083f7`-`0x708485`); `None` with no active player.
+    fn player_equip_bypass(&self, _class: u32, _subclass: u32, _slot: u32) -> Option<bool> {
+        None
+    }
+
+    /// Whether `0x5e9250`'s `ChrRaces.dbc` mask walk admits `race` under `mask`, `single` the joint
+    /// race/class one-bit choice; `None` where no view lends the table.
+    fn equip_race_admits(&self, _mask: u32, _race: u32, _single: bool) -> Option<bool> {
+        None
+    }
+
+    /// Whether `0x5e9250`'s `ChrClasses.dbc` mask walk admits `class` under `mask`, `single` the joint
+    /// race/class one-bit choice; `None` where no view lends the table.
+    fn equip_class_admits(&self, _mask: u32, _class: u32, _single: bool) -> Option<bool> {
+        None
+    }
+
     /// `CurrencyTypes.dbc` and `CurrencyCategory.dbc`, `None` before they load.
     fn currency_catalog(&self) -> Option<&super::CurrencyCatalogView> {
         None
@@ -1812,6 +1929,16 @@ pub trait LiveState {
         _id: u32,
         _tooltip: Option<GlobalStrings<'_>>,
     ) -> Option<Option<super::ItemTemplateView>> {
+        None
+    }
+
+    /// Item record `entry`'s class, subclass, `InventoryType` and flags read at the call (`0x67ca30`); `Some(None)` for a record the cache misses, `None` where no view lends the cache.
+    fn item_equip_facts(&self, _entry: u32) -> Option<Option<super::EquipFacts>> {
+        None
+    }
+
+    /// Whether item object `guid` is a container holding at least one item, read at the call (`0x6d4a5b`-`0x6d4a66`); `Some(None)` for an object not held, `None` where no view lends the objects.
+    fn item_object_container_items(&self, _guid: u64) -> Option<Option<bool>> {
         None
     }
 
@@ -1862,6 +1989,25 @@ pub trait LiveState {
     ) -> Option<Option<super::ContainerSlot>> {
         self.indexed_container(bag, anchor, ui_now)
             .map(|c| c.and_then(|mut c| c.slots.remove(&slot)))
+    }
+
+    /// `GetContainerItemCooldown`'s read past its arguments (`0x5d7dc0`-`0x5d7e45`) on one slot of
+    /// container `bag` as [`Self::indexed_container_slot`] names it: no item object in the slot
+    /// (`0x5d7ded`) or a charged item with none left (`0x5d7df5`-`0x5d7e21`) is
+    /// [`InventoryItemCooldown::Off`], else the slot's history read (`0x8090c0`), the slot view's
+    /// cooldown. `None` without a view.
+    fn container_item_cooldown(
+        &self,
+        bag: i64,
+        slot: u32,
+        anchor: std::time::Instant,
+        ui_now: f64,
+    ) -> Option<InventoryItemCooldown> {
+        self.indexed_container_slot(bag, slot, anchor, ui_now)
+            .map(|s| match s {
+                Some(s) => InventoryItemCooldown::History(s.cooldown),
+                None => InventoryItemCooldown::Off,
+            })
     }
 
     /// Whether the keyring holds a key (`0x51ae80`); `None` with no active player.
@@ -2471,8 +2617,14 @@ pub trait LiveState {
     /// The seed's and a cycle's colours onto our body (`0x5993b0`).
     fn apply_guild_color(&mut self, _design: [i32; 5]) {}
 
-    /// A `DressUpModel` pane's own model edited inside its verb's call: undress (`0x597ba0`), re-dress from its unit (`0x5977e0`) or a try-on (`0x597fc0`), whose record miss asks inside the call and leaves the pane's callback (`0x5980fa`).
-    fn dress_up(&mut self, _pane: crate::widget::FrameHandle, _intent: super::DressUpIntent) {}
+    /// A `DressUpModel` pane's own model edited inside its verb's call: undress (`0x597ba0`), re-dress from its unit (`0x5977e0`) or a try-on (`0x597fc0`), whose record miss asks inside the call and leaves the pane's callback (`0x5980fa`); `unit` is the pane's stored unit guid (`+0x368`).
+    fn dress_up(
+        &mut self,
+        _pane: crate::widget::FrameHandle,
+        _intent: super::DressUpIntent,
+        _unit: Option<u64>,
+    ) {
+    }
 
     /// The gossip globals at the call (`0xc00ef0`, `0xc00bf0`, `0xbfc968`, `0xc00be8`); `None` with no view.
     fn gossip(&self) -> Option<super::GossipRead<'_>> {
@@ -2961,6 +3113,8 @@ pub(crate) struct TestView {
     pub carry_asks: std::cell::RefCell<Vec<(u32, u32)>>,
     /// Each held unit's `(flags, health)`.
     pub units: std::collections::HashMap<u64, (u32, u32)>,
+    /// Each player from another realm's realm.
+    pub player_realms: std::collections::HashMap<u64, String>,
     /// The control flag cleared; the default view has control, as a game start sets it (`0x52b8a0`).
     pub control_lost: bool,
     /// The sound engine's cached output devices; `None` with no engine.
@@ -2969,10 +3123,15 @@ pub(crate) struct TestView {
     pub far_sight: bool,
     /// Each held unit's `UNIT_DYNAMIC_FLAGS`, 0 when absent.
     pub dynamic_flags: std::collections::HashMap<u64, u32>,
+    /// What the Beast Lore lines read of each unit.
+    pub beast_lore: std::collections::HashMap<u64, super::BeastLore>,
     /// Each held player's `PLAYER_FLAGS`; a held unit absent here is no player.
     pub player_flags: std::collections::HashMap<u64, u32>,
     /// Each logged quest's special item.
     pub special_items: std::collections::HashMap<u32, super::QuestSpecialItemView>,
+    /// The bag slots by `(bag, slot)` once set, and those whose charged item has none left.
+    pub bag_slots: Option<std::collections::HashMap<(i64, u32), super::ContainerSlot>>,
+    pub spent: std::collections::HashSet<(i64, u32)>,
     /// The server's unix seconds now.
     pub server_unix: Option<f64>,
     /// The daily quest reset in server unix seconds.
@@ -3096,6 +3255,8 @@ pub(crate) struct TestView {
     pub hair_tokens: Option<(String, String)>,
     /// The dressing-room edits the verbs made, in call order.
     pub dressup: Vec<(crate::widget::FrameHandle, super::DressUpIntent)>,
+    /// Each dressing-room edit's pane unit guid (`+0x368`), in call order.
+    pub dressup_units: Vec<Option<u64>>,
     /// The charter, taxi and trainer acts the verbs made inside their calls, which this view
     /// records and leaves to the test's seeded windows.
     pub petition_acts: Vec<super::PetitionRequest>,
@@ -3107,6 +3268,10 @@ pub(crate) struct TestView {
     pub trainer_zeroes: u32,
     /// `OpenTrainer()` calls recorded.
     pub trainer_self_opens: u32,
+    /// Held units' model alphas, by guid: the units held with a world model.
+    pub unit_model_alphas: std::collections::HashMap<u64, f32>,
+    /// Those of them whose native display has no model ([`UnitModel::native_model`] false).
+    pub unit_native_unmodelled: std::collections::HashSet<u64>,
     /// Held units' movement speeds and pitches, by guid.
     pub unit_speeds: std::collections::HashMap<u64, f32>,
     pub unit_pitches: std::collections::HashMap<u64, f32>,
@@ -3310,6 +3475,10 @@ pub(crate) struct InstanceTestView {
 
 #[cfg(test)]
 impl LiveState for TestView {
+    fn player_realm(&self, guid: u64) -> Option<String> {
+        self.player_realms.get(&guid).cloned()
+    }
+
     fn sound_output_drivers(&self) -> Option<Vec<String>> {
         self.sound_drivers.clone()
     }
@@ -3737,8 +3906,14 @@ impl LiveState for TestView {
         self.item_tables.as_ref()
     }
 
-    fn dress_up(&mut self, pane: crate::widget::FrameHandle, intent: super::DressUpIntent) {
+    fn dress_up(
+        &mut self,
+        pane: crate::widget::FrameHandle,
+        intent: super::DressUpIntent,
+        unit: Option<u64>,
+    ) {
         self.dressup.push((pane, intent));
+        self.dressup_units.push(unit);
     }
 
     fn petition_act(&mut self, act: super::PetitionRequest) -> Option<super::PetitionOutcome> {
@@ -3813,6 +3988,13 @@ impl LiveState for TestView {
 
     fn unit_speed(&self, guid: u64) -> Option<f32> {
         self.unit_speeds.get(&guid).copied()
+    }
+
+    fn unit_model(&self, guid: u64) -> Option<UnitModel> {
+        self.unit_model_alphas.get(&guid).map(|&alpha| UnitModel {
+            alpha,
+            native_model: !self.unit_native_unmodelled.contains(&guid),
+        })
     }
 
     fn unit_pitch(&self, guid: u64) -> Option<f32> {
@@ -4045,6 +4227,10 @@ impl LiveState for TestView {
             .then(|| self.dynamic_flags.get(&guid).copied().unwrap_or(0))
     }
 
+    fn tooltip_beast_lore(&self, guid: u64) -> Option<super::BeastLore> {
+        self.beast_lore.get(&guid).cloned()
+    }
+
     fn player_flags(&self, guid: u64) -> Option<u32> {
         self.units
             .contains_key(&guid)
@@ -4184,6 +4370,32 @@ impl LiveState for TestView {
 
     fn quest_special_item(&self, quest_id: u32) -> Option<super::QuestSpecialItemView> {
         self.special_items.get(&quest_id).cloned()
+    }
+
+    fn indexed_container_slot(
+        &self,
+        bag: i64,
+        slot: u32,
+        _anchor: std::time::Instant,
+        _ui_now: f64,
+    ) -> Option<Option<super::ContainerSlot>> {
+        Some(self.bag_slots.as_ref()?.get(&(bag, slot)).cloned())
+    }
+
+    fn container_item_cooldown(
+        &self,
+        bag: i64,
+        slot: u32,
+        _anchor: std::time::Instant,
+        _ui_now: f64,
+    ) -> Option<InventoryItemCooldown> {
+        let held = self.bag_slots.as_ref()?.get(&(bag, slot));
+        Some(match held {
+            Some(s) if !self.spent.contains(&(bag, slot)) => {
+                InventoryItemCooldown::History(s.cooldown)
+            }
+            _ => InventoryItemCooldown::Off,
+        })
     }
 
     fn server_unix_time(&self) -> Option<f64> {
@@ -4381,6 +4593,16 @@ impl LiveState for TestView {
             .or_else(|| super::spellbook::stand_in_slot(spell_id).and_then(|s| s.cooldown))
     }
 
+    fn item_spell_cooldown(
+        &self,
+        spell_id: u32,
+        _item_id: u32,
+        _anchor: std::time::Instant,
+        _ui_now: f64,
+    ) -> Option<Option<(i64, u32, bool)>> {
+        Some(self.cooldowns.get(&spell_id).copied())
+    }
+
     fn spell_selected(&self, spell_id: u32) -> bool {
         super::spellbook::stand_in_slot(spell_id).is_some_and(|s| s.current)
     }
@@ -4515,6 +4737,16 @@ pub(crate) trait TestTargeting {
     fn set_item_pick_armed(&mut self, armed: bool);
     /// The guids `SpellCanTargetUnit` passes while the cursor is up.
     fn set_spell_targetable_units(&mut self, guids: impl IntoIterator<Item = u64>);
+}
+
+/// Clear the fixture's targeting cursor, as a host's `SpellStopTargeting` does.
+#[cfg(test)]
+pub(crate) fn stop_test_targeting() {
+    TEST_TARGETING.with(|t| {
+        let t = &mut t.borrow_mut().0;
+        t.active = false;
+        t.wants_item = false;
+    });
 }
 
 /// Answer `known` as the player's known spells on this thread, as [`set_test_book`] does.

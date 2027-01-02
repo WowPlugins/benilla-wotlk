@@ -2,7 +2,7 @@
 //!
 //! # Why this module exists
 //!
-//! Touch used to be bolted onto the mouse path inside [`crate::ui_script::input::feed_ui_input`]:
+//! Touch used to be bolted onto the mouse path inside [`crate::ui_host::script::input::feed_ui_input`]:
 //! it picked "the" touch out of the [`Touches`] resource and fed its position in as if it were a
 //! cursor. That shape produced the three symptoms reported on-device, and all three are the same
 //! bug wearing different clothes:
@@ -334,7 +334,7 @@ impl Plugin for TouchPlugin {
             // `PreUpdate` system has already finished. That avoids naming an engine set whose
             // name has moved between releases, and costs nothing: the consumers are all in
             // `Update` too, ordered behind `TouchInputSet`.
-            // Ahead of the frame's input pass ([`crate::bindings::run_input_pass`]), which reads
+            // Ahead of the frame's input pass ([`crate::host::bindings::run_input_pass`]), which reads
             // `TouchPointer` for the finger's press and release, injects a tap as a left click and
             // a swipe as a look move, and syncs the stick into the bindings' held word; the mover
             // and camera read those later in the frame. A VM holder (the UI hit test), like the
@@ -342,7 +342,7 @@ impl Plugin for TouchPlugin {
             .add_systems(
                 Update,
                 // Ordered against `run_input_pass` from its own declaration in
-                // [`crate::bindings`] (`.after(TouchInputSet)`): this side's anchor is a plain
+                // [`crate::host::bindings`] (`.after(TouchInputSet)`): this side's anchor is a plain
                 // system before the pass, an exclusive system, and that direction of the edge
                 // sent the flat dependency sort into an empty-cycle error (`Cycle([])`) on the
                 // schedule build. The reverse declaration holds the same order. A `UiPress`
@@ -350,7 +350,7 @@ impl Plugin for TouchPlugin {
                 // the net drain and the tick, as `game_plugins::schedule_tests` checks.
                 classify_touches
                     .in_set(TouchInputSet)
-                    .in_set(crate::ui_script::UiPress),
+                    .in_set(crate::ui_host::script::UiPress),
             )
             .add_plugins(joystick::JoystickVisualsPlugin)
             .add_plugins(overlay::OverlayButtonPlugin);
@@ -797,7 +797,7 @@ fn ui_hit_share(
     pos: Vec2,
 ) -> Option<f32> {
     let script = script?;
-    let s = crate::ui_script::seam_scale(win_h);
+    let s = crate::ui_host::script::seam_scale(win_h);
     let (x, y) = (pos.x / s, (win_h - pos.y) / s);
     let (id, rect) = script.hit_test_rect(x, y)?;
     if script.is_world_frame(id) {
@@ -815,7 +815,7 @@ fn wheel_hit_at(script: Option<&benilla_ui::script::UiScript>, win_h: f32, pos: 
     let Some(script) = script else {
         return false;
     };
-    let s = crate::ui_script::seam_scale(win_h);
+    let s = crate::ui_host::script::seam_scale(win_h);
     script.wheel_hit(pos.x / s, (win_h - pos.y) / s)
 }
 

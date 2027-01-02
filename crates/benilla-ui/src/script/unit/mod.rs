@@ -68,6 +68,14 @@ pub struct ComboBanks {
     pub pet_guid: u64,
 }
 
+/// What the unit tooltip reads off an unheld group member's record (`0x513c30`) beside the
+/// [`UnitState`] legs the getters share.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UnheldMember {
+    /// The `AreaTable.dbc` name of the record's zone; `None` where the id names no row.
+    pub zone: Option<String>,
+}
+
 /// One unit as the `Unit*` bindings read it at the call, built by the lent view from the live
 /// object (or pushed by a fixture); plain data, with no mlua handles or ECS types.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -80,6 +88,8 @@ pub struct UnitState {
     /// is the server's, which drops out-of-range objects. Not [`Self::exists`]: an out-of-range
     /// party member exists without an object.
     pub has_object: bool,
+    /// Set for a party or raid member the client holds no object for, off their group record.
+    pub unheld_member: Option<UnheldMember>,
     /// `UnitIsTapped`: `UNIT_DYNAMIC_FLAGS` (field 143) bit `0x4`, someone holds the kill credit.
     /// Set only from a live descriptor, which supplies the reference's object-presence check.
     pub tapped: bool,
@@ -92,8 +102,11 @@ pub struct UnitState {
     pub tapped_by_player: bool,
     /// `UnitName`'s name; `None` until the name query answers, which reads as [`unknownobject`].
     pub name: Option<String>,
-    /// Current health (`UnitHealth`).
+    /// Current health (`UnitHealth`), the predicted copy's.
     pub health: u32,
+    /// The field's, which `UnitHealth` reads while `predictedHealth` is 0 (`0x71c2d2`); none where
+    /// no predicted copy exists to differ from [`Self::health`].
+    pub field_health: Option<u32>,
     /// Maximum health (`UnitHealthMax`).
     pub max_health: u32,
     /// Level (`UnitLevel`).
@@ -108,6 +121,9 @@ pub struct UnitState {
     /// Current power of each type 0..=6 (mana, rage, focus, energy, happiness, runes, runic
     /// power), shown scale, which `UnitPower(unit, type)` reads for the local player.
     pub shown_powers: [u32; 7],
+    /// The fields' on [`Self::shown_powers`]' scale, which `UnitPower` reads while `predictedPower`
+    /// is 0 (`0x71c2fc`); none as for [`Self::field_health`].
+    pub field_powers: Option<[u32; 7]>,
     /// Maximum power of each type 0..=6, shown scale, which `UnitPowerMax(unit, type)` reads for
     /// any held unit.
     pub shown_max_powers: [u32; 7],
@@ -120,8 +136,8 @@ pub struct UnitState {
     pub controlling: bool,
     /// `UnitIsGhost`: `PLAYER_FLAGS` bit `0x10`, so players only.
     pub ghost: bool,
-    /// The reaction toward the player on `UnitReaction`'s scale, 1 hated to 7 revered, which
-    /// Exalted reads too, 0 unknown (nil). Fed for the tokens naming another unit; `"player"` and
+    /// The reaction toward the player on `UnitReaction`'s scale, 1 hated to 8 exalted, 0 unknown
+    /// (nil). Fed for the tokens naming another unit; `"player"` and
     /// `"pet"` stay 0.
     pub reaction: u8,
     /// The player's reaction toward the unit, `UnitReaction("player", unit)` on the same scale:
@@ -275,17 +291,12 @@ pub struct UnitState {
     pub pitch: f32,
 }
 
-/// The name of a unit whose name is not yet known, as the reference's `UnitName` and unit tooltip
-/// title both answer it: the `UNKNOWNOBJECT` GlobalString (enUS "Unknown"), else the literal
-/// "Unknown Being" when the global is missing or empty.
+/// The name of a unit whose name is not yet known, as the unit name (`0x72a000`) answers it for
+/// `UnitName`, the unit tooltip's title and the minimap's blips: the string lookup of
+/// `UNKNOWNOBJECT` (enUS "Unknown"; `0x72a256` -> `0x819d40`, so `UNKNOWNOBJECT_P1` first and a
+/// number read as its text), else the literal "Unknown Being" when that is empty (`0x72a267`).
 pub fn unknownobject(lua: &Lua) -> mlua::Result<mlua::String> {
-    // One expression: `benilla-app`'s `reference_strings` check matches
-    // `globals().get::<String>`, and a line break inside it would hide this lookup.
-    let global = lua.globals().get::<String>("UNKNOWNOBJECT").ok();
-    lua.create_string(match global.as_deref() {
-        Some(s) if !s.is_empty() => s,
-        _ => "Unknown Being",
-    })
+    lua.create_string(super::get_text::unknown_being(lua))
 }
 
 /// The reference's grey-level band, indexed by player level / 5: `GetQuestGreenRange`'s table
@@ -309,8 +320,7 @@ pub fn unit_is_grey(player_level: u32, unit_level: u32) -> bool {
 }
 
 /// The civilian gate, a dishonorable kill: PvP-flagged, a civilian creature, hostile
-/// (`UnitReaction` <= 2) and grey. The tooltip's CIVILIAN line and `UnitPVPName`'s civilian prefix
-/// both read it. The terms are the tooltip line's; the reference gate's body is not traced.
+/// (`UnitReaction` <= 2) and grey. `UnitIsCivilian`'s predicate, a 1.12 verb 3.3.5a does not have.
 pub fn is_civilian_kill(u: &UnitState, player_level: u32) -> bool {
     u.civilian && u.pvp && u.reaction != 0 && u.reaction <= 2 && unit_is_grey(player_level, u.level)
 }
@@ -399,18 +409,9 @@ impl super::UiScript {
         }
     }
 
-    /// Whether `token`'s snapshot is `state` now (`None`: none held): what a feed diffs a push
-    /// against, whoever wrote the snapshot last.
-    pub fn holds_unit(&self, token: &str, state: Option<&UnitState>) -> bool {
-        self.model_ref()
-            .units_by_lower
-            .get(&token.to_ascii_lowercase())
-            == state
-    }
-
     /// Push, or clear with `None`, a fixture's unit by guid, read where no view holds units: a
     /// token with a hop that no push names (`"party1target"`) resolves through [`UnitGuids`] to a
-    /// guid and reads that guid's entry; the guids to cover are [`Self::chain_end_guids`].
+    /// guid and reads that guid's entry.
     #[cfg(any(test, feature = "fixtures"))]
     pub fn set_unit_by_guid(&mut self, guid: u64, state: Option<UnitState>) {
         let mut model = self.model_mut();
@@ -422,13 +423,6 @@ impl super::UiScript {
                 model.units_by_guid.remove(&guid);
             }
         }
-    }
-
-    /// The guids a fixture's chains end on, each once ([`Self::set_unit_guids`]); the game's are
-    /// walked by the app.
-    #[cfg(any(test, feature = "fixtures"))]
-    pub fn chain_end_guids(&self) -> Vec<u64> {
-        self.model_ref().tokens().fixture_chain_ends()
     }
 
     /// Push the player's copper (`PLAYER_FIELD_COINAGE`), read by `GetMoney`.
@@ -456,15 +450,6 @@ impl super::UiScript {
         model.resting = resting;
     }
 
-    /// Push `PLAYER_FLAGS` bits 12 (`PartialPlayTime`) and 13 (`NoPlayTime`) together, as
-    /// `PlayerFrame.lua:244` tests them in one if/elseif.
-    #[cfg(any(test, feature = "fixtures"))]
-    pub fn set_play_time(&mut self, partial: bool, none: bool) {
-        let mut model = self.model_mut();
-        model.partial_play_time = partial;
-        model.no_play_time = none;
-    }
-
     /// Push `PLAYER_FLAGS` bit 25 (`0x2000000`), the no-XP flag `IsXPUserDisabled()` reads.
     #[cfg(any(test, feature = "fixtures"))]
     pub fn set_xp_user_disabled(&mut self, disabled: bool) {
@@ -476,14 +461,14 @@ impl super::UiScript {
         set_field!(self, account_expansion, expansion);
     }
 
-    /// Enter the UI-load sound-suppression scope: a depth every name-keyed `PlaySound` reads, so
-    /// scopes nest and only the outermost exit re-enables sound.
+    /// Enter the UI-load sound-suppression scope (`0x4cfb80`): a depth every interface kit reads,
+    /// so scopes nest and only the outermost exit re-enables sound.
     pub fn push_sound_suppression(&self) {
         let mut model = self.model_mut();
         model.sound_suppression = model.sound_suppression.saturating_add(1);
     }
 
-    /// Leave it, saturating so an unbalanced pop cannot wrap to a muted UI.
+    /// Leave it (`0x4cfb90`), saturating so an unbalanced pop cannot wrap to a muted UI.
     pub fn pop_sound_suppression(&self) {
         let mut model = self.model_mut();
         model.sound_suppression = model.sound_suppression.saturating_sub(1);
@@ -540,6 +525,28 @@ fn pick_unit_token(a: &Option<String>, b: &Option<String>) -> Option<String> {
         (Some(x), _) if !x.eq_ignore_ascii_case("player") => Some(x.clone()),
         (_, Some(y)) => Some(y.clone()),
         (x, _) => x.clone(),
+    }
+}
+
+/// `UnitCanAttack` and `UnitCanAssist`: `a` asked about `b` at the call. Where no view serves
+/// units, the held flag of the token that is not `"player"` stands in, whichever way round.
+fn pair_can(
+    lua: &Lua,
+    a: &Option<String>,
+    b: &Option<String>,
+    assist: bool,
+) -> mlua::Result<mlua::Value> {
+    let guid = |t: &Option<String>| with_unit(lua, t, 0, |u| u.guid);
+    let (actor, target) = (guid(a)?, guid(b)?);
+    match super::read_live(|l| l.unit_pair_can(actor, target, assist)).flatten() {
+        Some(can) => Ok(super::binding_abi::flag(can)),
+        None => unit_predicate(lua, &pick_unit_token(a, b), |u| {
+            if assist {
+                u.can_assist
+            } else {
+                u.can_attack
+            }
+        }),
     }
 }
 

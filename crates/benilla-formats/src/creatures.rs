@@ -114,6 +114,9 @@ struct ModelRow {
     missile_collision: [f32; 3],
     /// `GeoBoxMin` and `GeoBoxMax` (fields 17-22, `+0x44`-`+0x58`), raw model units, WoW axes.
     geo_box: [[f32; 3]; 2],
+    /// `WorldEffectScale` (field 23, `+0x5c`): the size of an effect planted on the unit
+    /// (`0x6f79a4`).
+    world_effect_scale: f32,
 }
 
 /// A model's missile hit sphere inputs (`0x6fbff0`), before the unit's scale.
@@ -199,6 +202,95 @@ impl CreatureCatalog {
             catalog.display.insert(id, display);
         }
         catalog
+    }
+
+    /// One display per `(display id, CreatureModelData.ModelScale, CreatureDisplayInfo
+    /// CreatureModelScale, CreatureModelAlpha)`.
+    pub fn from_scales_and_alphas(rows: impl IntoIterator<Item = (u32, f32, f32, u32)>) -> Self {
+        let mut catalog = Self::default();
+        for (id, model_scale, scale, model_alpha) in rows {
+            let model = ModelRow {
+                scale: model_scale,
+                ..Default::default()
+            };
+            let display = DisplayRow {
+                model_id: id,
+                scale,
+                model_alpha,
+                ..Default::default()
+            };
+            catalog.models.insert(id, model);
+            catalog.display.insert(id, display);
+        }
+        catalog
+    }
+
+    /// One display per `(display id, WorldEffectScale, creatureModelScale)`.
+    pub fn from_effect_scales(rows: impl IntoIterator<Item = (u32, f32, f32)>) -> Self {
+        let mut catalog = Self::default();
+        for (id, world_effect_scale, scale) in rows {
+            let model = ModelRow {
+                scale: 1.0,
+                world_effect_scale,
+                ..Default::default()
+            };
+            let display = DisplayRow {
+                model_id: id,
+                scale,
+                ..Default::default()
+            };
+            catalog.models.insert(id, model);
+            catalog.display.insert(id, display);
+        }
+        catalog
+    }
+
+    /// One display per `(display id, CreatureModelData.Flags, extra row's Flags)`, the extra row
+    /// (keyed by the display id) only where its flags are given.
+    pub fn from_worn_flags(rows: impl IntoIterator<Item = (u32, u32, Option<u32>)>) -> Self {
+        let mut catalog = Self::default();
+        for (id, flags, extra_flags) in rows {
+            let model = ModelRow {
+                scale: 1.0,
+                flags,
+                ..Default::default()
+            };
+            let display = DisplayRow {
+                model_id: id,
+                extended_id: extra_flags.map_or(0, |_| id),
+                scale: 1.0,
+                ..Default::default()
+            };
+            if let Some(flags) = extra_flags {
+                catalog.extra.insert(
+                    id,
+                    NpcAppearance {
+                        race: 0,
+                        sex: 0,
+                        skin: 0,
+                        face: 0,
+                        hair_style: 0,
+                        hair_color: 0,
+                        facial_hair: 0,
+                        equipment: [0; 10],
+                        cape: 0,
+                        bake_name: None,
+                        flags,
+                    },
+                );
+            }
+            catalog.models.insert(id, model);
+            catalog.display.insert(id, display);
+        }
+        catalog
+    }
+
+    /// The size a display's model row gives an effect planted on its unit; 1 with no row.
+    pub fn world_effect_scale(&self, display_id: u32) -> f32 {
+        self.display
+            .get(&display_id)
+            .and_then(|row| self.models.get(&row.model_id))
+            .map_or(1.0, |m| m.world_effect_scale)
     }
 
     /// One display per `(display id, Flags, FootprintTextureID, shake id)`: a yard square of print,
@@ -423,6 +515,15 @@ impl CreatureCatalog {
             .is_some_and(|m| m.flags & 0x400 != 0)
     }
 
+    /// Whether the model plays every anim on the whole body: `CreatureModelData.Flags & 0x8`
+    /// (`0x72db73`, `0x73e6dc`).
+    pub fn plays_whole_body(&self, display_id: u32) -> bool {
+        self.display
+            .get(&display_id)
+            .and_then(|row| self.models.get(&row.model_id))
+            .is_some_and(|m| m.flags & 0x8 != 0)
+    }
+
     /// Whether the model drops hand-attached effects: `CreatureModelData.Flags & 0x10` (`0x6f8d6e`).
     pub fn hides_hand_effects(&self, display_id: u32) -> bool {
         self.display
@@ -438,6 +539,15 @@ impl CreatureCatalog {
             .get(&display_id)
             .and_then(|row| self.models.get(&row.model_id))
             .is_none_or(|m| m.flags & 0x20 == 0)
+    }
+
+    /// Whether a unit of this display's steps spray and splash: `CreatureModelData.Flags & 1`
+    /// forbids it, on a mount too (`0x723bcd`).
+    pub fn may_spray(&self, display_id: u32) -> bool {
+        self.display
+            .get(&display_id)
+            .and_then(|row| self.models.get(&row.model_id))
+            .is_none_or(|m| m.flags & 1 == 0)
     }
 
     /// A display's footprint decal, fields 6..=8; `None` for a `−1` texture or a 0×0 print.
@@ -654,6 +764,7 @@ pub fn load_creature_catalog(chain: &mut Chain) -> Result<CreatureCatalog> {
                                 f32::from_bits(u32_at(r, corner + i).unwrap_or(0))
                             })
                         }),
+                        world_effect_scale: u32_at(r, 23).map_or(1.0, f32::from_bits),
                     },
                 );
             }
@@ -710,7 +821,8 @@ pub fn load_creature_catalog(chain: &mut Chain) -> Result<CreatureCatalog> {
     })
 }
 
-/// `ChrRaces.dbc` → each race's (male, female) body display, columns 4 and 5 (`+0x10`/`+0x14`).
+/// `ChrRaces.dbc` → each race's (male, female) body display, columns 4 and 5 (`+0x10`/`+0x14`,
+/// read by sex, `0x6d5c30`, `0x6dc810`).
 fn load_race_displays(chain: &mut Chain) -> Result<HashMap<u32, (u32, u32)>> {
     let bytes = chain
         .read_file(CHR_RACES)
@@ -765,6 +877,25 @@ fn load_creature_display_info_extra(chain: &mut Chain) -> Result<HashMap<u32, Np
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The form gate's first leg (`0x7202ce`-`0x7202ec`): the model's `Flags & 0x4` and an extra
+    /// row with `Flags & 0x1`, both; a missing row or model refuses.
+    #[test]
+    fn a_display_wears_items_only_with_both_flags() {
+        let cat = CreatureCatalog::from_worn_flags([
+            (1, 0x4, Some(0x1)),
+            (2, 0x4, Some(0x0)),
+            (3, 0x4, None),
+            (4, 0x10, Some(0x1)),
+            (5, 0x805, Some(0x3)),
+        ]);
+        assert!(cat.wears_items(1));
+        assert!(!cat.wears_items(2), "the extra row's bit 0x1 is needed");
+        assert!(!cat.wears_items(3), "a character model with no extra row");
+        assert!(!cat.wears_items(4), "the model's bit 0x4 is needed");
+        assert!(cat.wears_items(5), "other bits beside them don't matter");
+        assert!(!cat.wears_items(6), "no display row");
+    }
 
     /// `BloodID = −1` is a tier-2 miss, so 595 displays reach tier 3 and bleed red.
     #[test]
@@ -940,6 +1071,7 @@ mod tests {
             death_thud_shake: 0,
             missile_collision: [0.0; 3],
             geo_box: [[0.0; 3]; 2],
+            world_effect_scale: 1.0,
         }
     }
 
@@ -1108,6 +1240,22 @@ mod tests {
             "lich king {lich_king}, flower {flower}, wolf pet {pet}, wild {}",
             cat.unit_model_scale(903, Some(wolf), false)
         );
+    }
+
+    /// `WorldEffectScale` on 12340 data: above 0 on every row a display wears, and 1 on most.
+    #[test]
+    fn world_effect_scales_read_as_scales_on_real_data() {
+        let data = crate::wow_data_or_skip!();
+        let mut chain = crate::open_chain(&data).expect("open chain");
+        let cat = load_creature_catalog(&mut chain).expect("load creature catalog");
+        let scales: Vec<f32> = cat.models.values().map(|m| m.world_effect_scale).collect();
+        assert!(
+            scales.iter().all(|s| (0.01..100.0).contains(s)),
+            "{scales:?}"
+        );
+        let plain = scales.iter().filter(|s| **s == 1.0).count();
+        assert!(plain * 2 > scales.len(), "{plain} of {}", scales.len());
+        assert!(plain < scales.len(), "some model scales its effects");
     }
 
     /// HumanMale's Base boot print (id 1) has a length of 12 inches and a width of 10, which is
@@ -1291,6 +1439,36 @@ mod tests {
             [14964, 7541, 7223, 0, 7224, 7225, 7255, 0, 7698, 6255],
             "SW Guard worn-equipment ids in bodyslot order"
         );
+    }
+
+    /// The whole-body flag is bit `0x8` of the model row's second word (`0x72db73`), whatever the
+    /// row's other bits, for every display.
+    #[test]
+    fn a_display_plays_on_the_whole_body_by_bit_0x8_of_its_model_row() {
+        let data = crate::wow_data_or_skip!();
+        let mut chain = crate::open_chain(&data).expect("open chain");
+        // The table's first two words by row, read off the file itself: a 20-byte header, then rows.
+        let mut words = |path: &str| -> Vec<[u32; 2]> {
+            let bytes = chain.read_file(path).expect("read table");
+            let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+            let (rows, size) = (u32_at(4) as usize, u32_at(12) as usize);
+            (0..rows)
+                .map(|r| [u32_at(20 + r * size), u32_at(24 + r * size)])
+                .collect()
+        };
+        let flags: HashMap<u32, u32> = words(CREATURE_MODEL_DATA)
+            .into_iter()
+            .map(|[id, flags]| (id, flags))
+            .collect();
+        let displays = words(CREATURE_DISPLAY_INFO);
+        let cat = load_creature_catalog(&mut chain).expect("load creature catalog");
+        for [display, model] in displays {
+            assert_eq!(
+                cat.plays_whole_body(display),
+                flags.get(&model).is_some_and(|f| f & 0x8 != 0),
+                "display {display}"
+            );
+        }
     }
 
     #[test]

@@ -3,7 +3,8 @@
 //     the animated sheet on stage 1; the only arm with a depth ramp.
 //   WMO MLIQ water, split on `MOGP.flags & 0x48`: exterior
 //     binds `MapObjExtWater0.bls`, interior is fixed-function and unlit.
-//   Magma/slime: the sheet is the opaque body.
+//   Magma/slime, `vsLiquidMagma.bls` and `psLiquidMagma.bls`: the sheet times the vertex colour is
+//     the opaque body.
 //
 // The ADT combine, `Shaders\Pixel\ocean0_s.bls` (0.25 is the program's own `PARAM`):
 //   rgb   = primary·colorTex.rgb + detail.rgb + (secondary + 0.25)·detail.a
@@ -37,8 +38,8 @@ struct LiquidParams {
     kind: vec4<f32>,
     // x = renderer (`LiquidPath`): 0 = ADT MCLQ, 1 = WMO exterior, 2 = WMO interior; yzw reserved.
     path: vec4<f32>,
-    // y = frame count; z = scroll flag (WMO magma/slime only, liquid nibbles 6/7); w = clock
-    // enable (0 on a deterministic run).
+    // x, z = seconds the sheet takes to slide by one repeat in u, in v (magma/slime only, 0 =
+    // still); y = frame count; w = clock enable (0 on a deterministic run).
     anim: vec4<f32>,
 };
 @group(#{MATERIAL_BIND_GROUP}) @binding(102) var<uniform> w: LiquidParams;
@@ -70,10 +71,13 @@ struct LiquidVsOut {
     @location(3) depth: f32,
     // The sun sheen, per vertex and interpolated, as the reference's fixed-function stage does.
     @location(4) secondary_vtx: vec3<f32>,
-    // A WMO interior pool's `MOMT.diffColor`, as its reference vertex carries; white elsewhere.
+    // An interior pool's `MOMT.diffColor`, as its reference vertex carries; white elsewhere.
     @location(5) vcolor: vec4<f32>,
     // `MeshTag` bit 30: the room's per-frame interior-fog gate, as in the reference.
     @location(6) @interpolate(flat) room_fog: u32,
+    // The fog factor ([`vertex_fog`]), per vertex as the liquid programs write `result.fogcoord`
+    // and the fixed-function arm's vertex fog computes it, then interpolated.
+    @location(7) fog: f32,
 }
 
 // Sun sheen (`secondary`): the Blinn highlight `light_spec.rgb · (N·H)^shininess`.
@@ -101,17 +105,25 @@ fn frame_layer() -> i32 {
     return i32(floor(anim_time() * 24.0) % max(w.anim.y, 1.0));
 }
 
-fn apply_scroll(uv: vec2<f32>) -> vec2<f32> {
-    // Magma/slime scroll (liquid nibbles 6/7): the reference's stage-0 texture matrix (
-    // pushed) translates v by `fmod(t, 10) · 0.1` (rate, period
-    //), continuously; its phase is machine uptime, so only rate and period match.
-    // REPEAT wrapping hides the reset.
-    return vec2<f32>(uv.x, uv.y + w.anim.z * fract(anim_time() / 10.0));
+// How far a sheet that slides by one repeat in `seconds` has slid (`0x8a34b0`).
+fn slide(seconds: f32) -> f32 {
+    if (seconds <= 0.0) {
+        return 0.0;
+    }
+    return fract(anim_time() / seconds);
 }
 
-// The reference's fog curve (every world vertex program, `0x7ecd80`): the linear factor
-// `(end - z) / (end - start)` clamped to [0, 1], raised to the rate (row 20; 0 reads as 1). The
-// reference raises per vertex and interpolates; per pixel here, which agrees exactly only at rate 1.
+fn apply_scroll(uv: vec2<f32>) -> vec2<f32> {
+    // Added after the vertex's own coordinates, as `vsLiquidMagma.bls` adds the matrix's
+    // translation. The reference's phase is the machine's uptime, so only the direction and the
+    // period match. REPEAT wrapping hides the reset.
+    return uv + vec2<f32>(slide(w.anim.x), slide(w.anim.z));
+}
+
+// The reference's fog curve, as every world vertex program computes it from its fog constants
+// (`vsLiquidWater.bls` and `vsLiquidMagma.bls` c4; the models' c30, which the fog setter builds
+// from start, end and rate at `0x873210` and uploads at `0x8733cb`): the linear factor
+// `(end - z) / (end - start)` clamped to [0, 1], raised to the rate (row 20; 0 reads as 1).
 fn fog_curve(span: vec2<f32>, rate: f32, eye_z: f32) -> f32 {
     let linear = clamp((span.y - eye_z) / max(span.y - span.x, 0.001), 0.0, 1.0);
     let r = select(1.0, rate, rate > 0.0);
@@ -123,26 +135,29 @@ fn fog_curve(span: vec2<f32>, rate: f32, eye_z: f32) -> f32 {
 // (`+0x80/84/88`) is the interior haze, eased toward the MFOG or zone target over about 4 s
 //. Only the WMO geometry pass and the WMO liquid pass
 //Submit block 2, under the room gate: `w.kind.z` is its
-// static half (`MOGI & 0x48`), `room_fog` the per-frame half.
-fn apply_fog(rgb: vec3<f32>, world_pos: vec3<f32>, room_fog: u32) -> vec3<f32> {
-    var fog_color = wow_light.fog_color;
-    var fog_span = wow_light.fog_params.xy;
-    var fog_rate = wow_light.point_count.z;
-    if (w.kind.z > 0.5 && room_fog != 0u) {
-        fog_color = wow_light.wmo_fog_color;
-        fog_span = wow_light.wmo_fog_params.xy;
-        fog_rate = wow_light.point_count.w;
-    }
-    // The interior WMO arm is fixed-function there, with no vertex program: its fog stays linear.
-    if (w.kind.z > 0.5) {
-        fog_rate = 1.0;
-    }
+// static half (`MOGI & 0x48`), `room_fog` the per-frame half. The factor is the vertex stage's,
+// interpolated (`in.fog`, [`vertex_fog`]); the colour is the same gate's block.
+fn apply_fog(rgb: vec3<f32>, factor: f32, room_fog: u32) -> vec3<f32> {
+    let room = w.kind.z > 0.5 && room_fog != 0u;
+    let fog_color = select(wow_light.fog_color, wow_light.wmo_fog_color, room);
     if (fog_color.w <= 0.5) {
         return rgb;
     }
-    let eye_z = -(view.view_from_world * vec4<f32>(world_pos, 1.0)).z;
-    let factor = fog_curve(fog_span, fog_rate, eye_z);
     return mix(fog_color.xyz, rgb, factor);
+}
+
+// One vertex's fog factor at planar eye depth `eye_z`: block 2 under the room gate (`room`), else
+// block 1, each by its rate. The interior WMO water arm (`fixed_function`) has no vertex program
+// there: the device's linear vertex fog (`D3DRS_FOGVERTEXMODE` = linear, range fog off, set at
+// `0x6a3ab5`) takes it, so it stays linear, per vertex too. Magma's program raises it by the rate
+// in a building too. Every liquid writes its factor per vertex and fogs by its interpolation, so
+// a quad crossing the fog's start or end, or under a rate other than 1, fogs by its corners'
+// factors, not by the curve of the interpolated depth.
+fn vertex_fog(room: bool, fixed_function: bool, eye_z: f32) -> f32 {
+    let span = select(wow_light.fog_params.xy, wow_light.wmo_fog_params.xy, room);
+    let own_rate = select(wow_light.point_count.z, wow_light.point_count.w, room);
+    let rate = select(own_rate, 1.0, fixed_function);
+    return fog_curve(span, rate, eye_z);
 }
 
 @vertex
@@ -164,6 +179,11 @@ fn vertex(in: Vertex) -> LiquidVsOut {
     out.secondary_vtx = sun_sheen(out.world_normal, out.world_position.xyz);
     // ADT surfaces carry no `MeshTag`, so they take the scene fog.
     out.room_fog = mesh_functions::get_tag(in.instance_index) & 0x40000000u;
+    out.fog = vertex_fog(
+        w.kind.z > 0.5 && out.room_fog != 0u,
+        w.kind.z > 0.5 && w.kind.x < 0.5,
+        -(view.view_from_world * vec4<f32>(out.world_position.xyz, 1.0)).z,
+    );
     return out;
 }
 
@@ -219,10 +239,12 @@ fn fragment(in: LiquidVsOut) -> @location(0) vec4<f32> {
         view.mip_bias,
     );
 
-    // Magma/slime: the sheet is the opaque body, unmodulated (the ADT vertex has no colour, the WMO
-    // one is `0xffffffff`) and unlit (lighting off on both paths), but fogged.
+    // Magma/slime: the sheet times the vertex colour is the opaque body, unlit but fogged. The colour
+    // is an interior pool's `MOMT.diffColor` (`0x793f15`), white in an exterior group and on terrain
+    // (`0x7ce448`).
     if (w.kind.x > 0.5) {
-        return vec4<f32>(apply_fog(detail.rgb, in.world_position.xyz, in.room_fog), 1.0);
+        let body = in.vcolor.rgb * detail.rgb;
+        return vec4<f32>(apply_fog(body, in.fog, in.room_fog), 1.0);
     }
 
     // V, from the authored depth byte CPU-side: clamp(byte/42) on river/lake (LUT,
@@ -247,7 +269,7 @@ fn fragment(in: LiquidVsOut) -> @location(0) vec4<f32> {
         //), so the ripple adds to the pool's opacity rather than multiplying it.
         let body = clamp(in.vcolor.rgb + detail.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
         return vec4<f32>(
-            apply_fog(body, in.world_position.xyz, in.room_fog),
+            apply_fog(body, in.fog, in.room_fog),
             clamp(vtx_alpha + detail.a, 0.0, 1.0),
         );
     }
@@ -271,7 +293,7 @@ fn fragment(in: LiquidVsOut) -> @location(0) vec4<f32> {
         let rgb_ext = primary_ext + detail.rgb + in.secondary_vtx * detail.a;
         // Alpha is `fragment.color.primary` alone: the bound program bypasses the texture
         // environment, so the interior arm's `+ At` does not apply.
-        return vec4<f32>(apply_fog(rgb_ext, in.world_position.xyz, in.room_fog), vtx_alpha);
+        return vec4<f32>(apply_fog(rgb_ext, in.fog, in.room_fog), vtx_alpha);
     }
 
     // The ADT arm. `primary`: the lit white vertex.
@@ -295,7 +317,7 @@ fn fragment(in: LiquidVsOut) -> @location(0) vec4<f32> {
     // `colorTex.a`, over the same V as the colour: deeper water is more opaque.
     let alpha = swatch.w;
 
-    rgb = apply_fog(rgb, in.world_position.xyz, in.room_fog);
+    rgb = apply_fog(rgb, in.fog, in.room_fog);
 
     // Raw gamma out; alpha blends in gamma space like the reference's bytes.
     return vec4<f32>(rgb, alpha);

@@ -5,6 +5,7 @@
 //! enchant slot; an empty or out-of-range slot answers nil. The partner rides the `"npc"` unit,
 //! which the app points at them.
 
+use crate::script::binding_abi::opt_string;
 use mlua::{Lua, MultiValue, Value};
 
 use super::binding_abi::flag;
@@ -172,7 +173,7 @@ fn own_gold(model: &Model) -> u32 {
 
 /// The 0-based slot a trade verb's index names: a non-number raises `usage`, and `trunc(index) - 1` past the seven names none (`0x587c9e`, `0x587eed`).
 fn verb_slot(lua: &Lua, index: Value, usage: &'static str) -> mlua::Result<Option<usize>> {
-    let n = super::binding_abi::number_arg(lua, index, usage)?;
+    let n = super::binding_abi::ftol_arg(lua, index, usage)?;
     Ok(usize::try_from(n.wrapping_sub(1))
         .ok()
         .filter(|&i| i < TRADE_SLOTS))
@@ -210,13 +211,6 @@ fn miss_tuple(n: usize) -> mlua::Result<MultiValue> {
     Ok(MultiValue::from_vec(out))
 }
 
-fn opt_string(lua: &Lua, s: Option<&str>) -> mlua::Result<Value> {
-    Ok(match s {
-        Some(s) => Value::String(lua.create_string(s)?),
-        None => Value::Nil,
-    })
-}
-
 /// Slot 7's enchant text: the window spell's record name, nil with none (`0x587e05`, `0x588019`).
 fn enchant_name(lua: &Lua, spell: Option<u32>) -> mlua::Result<Value> {
     let name = spell
@@ -230,6 +224,10 @@ fn enchant_name(lua: &Lua, spell: Option<u32>) -> mlua::Result<Value> {
 /// What a trade tooltip shows of a slot, read at the call.
 pub(crate) struct TradeShown {
     pub(crate) item_id: u32,
+    /// Our item object's guid; 0 for the partner's.
+    pub(crate) guid: u64,
+    /// The partner's spell charges off the wire; 0 for ours.
+    pub(crate) charges: i32,
     pub(crate) name: Option<String>,
     pub(crate) link: Option<String>,
     pub(crate) count: u32,
@@ -245,6 +243,8 @@ pub(crate) fn shown_slot(lua: &Lua, player_side: bool, slot: usize) -> Option<Tr
         let held = own_held(&model, i)?;
         return Some(TradeShown {
             item_id: held.item_id,
+            guid: held.guid,
+            charges: 0,
             name: Some(cursor::item_link_name(held.link.as_deref())).filter(|n| !n.is_empty()),
             link: held.link,
             count: held.count,
@@ -274,6 +274,8 @@ pub(crate) fn shown_slot(lua: &Lua, player_side: bool, slot: usize) -> Option<Tr
     };
     Some(TradeShown {
         item_id: slot.item_id,
+        guid: 0,
+        charges: slot.charges,
         name,
         link,
         count: slot.count,
@@ -616,12 +618,13 @@ pub(super) fn use_container_item(
         CursorItem {
             bag,
             slot,
+            guid: s.guid,
             item_id: s.item_id,
             texture: s.texture,
             link: s.link,
             count: None,
             quality: s.quality,
-            equip_slots: s.equip_slots,
+            equip: s.equip,
             bar_placeable: s.bar_placeable,
         },
     );
@@ -1094,11 +1097,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "SetTradeMoney",
         lua.create_function(|lua, copper: Value| {
             // `0x586870` -> `0x7043c0`: a non-number raises; the low dword is the whole offer, sent and kept (`0x70445d`) only when the purse covers it (`0x70441e`), with or without a window; a refusal is silent.
-            let n = crate::script::binding_abi::number_arg(
-                lua,
-                copper,
-                "Usage: SetTradeMoney(amount)",
-            )? as u32;
+            let n =
+                crate::script::binding_abi::chop_arg(lua, copper, "Usage: SetTradeMoney(amount)")?
+                    as u32;
             let mut model = crate::script::model_mut_of(lua);
             if u64::from(n) > crate::script::live::money(&model) {
                 return Ok(());
@@ -1113,11 +1114,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "ClickTradeButton",
         lua.create_function(|lua, (index, remove): (Value, Value)| {
-            let slot = crate::script::binding_abi::number_arg(
-                lua,
-                index,
-                "Usage: ClickTradeButton(index)",
-            )? as i32;
+            let slot =
+                crate::script::binding_abi::ftol_arg(lua, index, "Usage: ClickTradeButton(index)")?
+                    as i32;
             let remove = !matches!(remove, Value::Nil | Value::Boolean(false));
             let mut model = crate::script::model_mut_of(lua);
             let line = click_trade_button(&mut model, i64::from(slot) - 1, remove);
@@ -1134,7 +1133,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "ClickTargetTradeButton",
         lua.create_function(|lua, index: Value| {
             // `0x586c80`: a non-number raises; coins on the cursor go into our offer, and with none slot 7 takes the targeting spell.
-            let id = crate::script::binding_abi::number_arg(
+            let id = crate::script::binding_abi::ftol_arg(
                 lua,
                 index,
                 "Usage: ClickTargetTradeButton(index)",
@@ -1921,12 +1920,13 @@ mod tests {
         s.model_mut().cursor = Some(CursorPayload::Item(CursorItem {
             bag: cursor::EQUIPMENT_BAG,
             slot: 20,
+            guid: 0,
             item_id: 4500,
             texture: None,
             link: None,
             count: None,
             quality: None,
-            equip_slots: vec![20, 21, 22, 23],
+            equip: crate::script::EquipFacts::inventory(18),
             bar_placeable: true,
         }));
         s.run("ClickTradeButton(1)").unwrap();

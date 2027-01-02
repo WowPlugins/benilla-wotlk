@@ -9,7 +9,7 @@ use benilla_assets::coords::wow_to_bevy;
 
 use benilla_assets::{RenderConfig, WorldAssets};
 use benilla_world::terrain_stream::SPAWN_XY;
-use benilla_world::view::{WorldCamera, CAM_FAR, CAM_FOVY, NEARCLIP_DEFAULT};
+use benilla_world::view::{WorldCamera, CAM_FAR, CAM_FOVY, NEAR_CLIP};
 
 use super::{CameraControl, CollisionArm, FlyCam, MoveSpeed, Player, CAM_DIST_DEFAULT};
 
@@ -18,7 +18,7 @@ const DEFAULT_MOVE_SPEED: f32 = 7.0;
 
 /// The world camera's `Camera`, output mode `Skip` ([`benilla_world::final_pass`]): no upscaling
 /// blit, as the player-UI camera's first draw, the FFXGlow combine, reads this view's main texture.
-/// The target only carries the size ([`crate::world_backdrop`]).
+/// The target only carries the size ([`crate::ui_host::world_backdrop`]).
 fn world_camera_output() -> Camera {
     Camera {
         output_mode: CameraOutputMode::Skip,
@@ -51,7 +51,8 @@ pub(super) fn setup_player(
     mut commands: Commands,
     config: Option<Res<RenderConfig>>,
     world_assets: Option<Res<WorldAssets>>,
-    // `gxMultisample` with `Config.wtf` folded in: this runs after [`crate::cvars::CvarLoad`].
+    // `gxMultisample` with `Config.wtf` folded in: this runs after
+    // [`crate::host::cvars::CvarLoad`].
     msaa: Res<benilla_world::view::MsaaSetting>,
 ) {
     let env_speed = std::env::var("WOW_MOVE_SPEED")
@@ -90,14 +91,13 @@ pub(super) fn setup_player(
         msaa.level(),
         Projection::from(PerspectiveProjection {
             far: cam_far,
-            // Frame zero only: `view::stamp_near_clip` re-stamps the live `nearclip` every frame,
-            // as the reference's per-frame update overwrites its camera's `[cam+0x38]`.
-            near: NEARCLIP_DEFAULT,
+            // As `camera_step::set_world_camera` stamps it every frame.
+            near: NEAR_CLIP,
             fov: CAM_FOVY,
             ..default()
         }),
-        // A linear `Rgba16Float` target without tonemapping: the shaders light in clamped gamma
-        // space, so the output matches an 8-bit target.
+        // A linear `Rgba8Unorm` target (`ViewTarget::TEXTURE_FORMAT_HDR`) without tonemapping: the
+        // shaders light in clamped gamma space, matching 12340's 8-bit backbuffer.
         Hdr,
         Tonemapping::None,
         // FFXGlow, `scene + glow·blur²`: the blur here, the combine in the UI camera's ground pass.
@@ -127,15 +127,19 @@ pub(super) fn setup_player(
 /// Runs the world camera in world or under the opaque loading screen, never behind the glue
 /// screens; the covered render compiles the world's pipelines before the first visible frame. It
 /// is wider than `world_is_live`, as the world streams in under the cover, but waits until the
-/// cover is presented, so the cover's first frame is not spent on a cold world render.
+/// cover is presented, so the cover's first frame is not spent on a cold world render. An empty
+/// world rect or window draws no world (`0x4f8edc`, `0x4f8eef`, `0x4f8f0d`, `0x4f8f1e`).
 pub(super) fn gate_world_camera(
-    state: Res<State<crate::char_select::ClientState>>,
-    loading: Res<crate::loading_screen::LoadingScreen>,
-    cover: Res<crate::loading_screen::EntryCover>,
+    state: Res<State<benilla_session::char_select::ClientState>>,
+    loading: Res<crate::glue::loading_screen::LoadingScreen>,
+    cover: Res<crate::glue::loading_screen::EntryCover>,
+    rect: Res<benilla_world::camera_step::WorldViewRect>,
     mut cams: Query<&mut Camera, With<WorldCamera>>,
 ) {
-    let active = (*state.get() == crate::char_select::ClientState::InWorld || loading.covering())
-        && !cover.owes_a_present();
+    let active = (*state.get() == benilla_session::char_select::ClientState::InWorld
+        || loading.covering())
+        && !cover.owes_a_present()
+        && !rect.0.is_some_and(|r| r.is_empty());
     for mut camera in &mut cams {
         if camera.is_active != active {
             camera.is_active = active;

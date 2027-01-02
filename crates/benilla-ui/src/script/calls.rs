@@ -118,6 +118,9 @@ pub enum HostAsk {
     /// or the closest object match (`0x520190`, typemask 0x1, mode 0) and runs the world
     /// right-click (`0x5277b0`), answering `Done` on success else `Declined`.
     InteractUnit { unit: String, exact: bool },
+    /// A verb's copy of a text through the profanity masker (`0x509a50`), which tests
+    /// `profanityFilter` itself: `Masked`, the text as it leaves it.
+    MaskProfanity(String),
 }
 
 /// Where the walk's cursor fell for the Minimap's track update.
@@ -134,7 +137,7 @@ pub enum MinimapTrackAsk {
 }
 
 /// What the host answered a [`HostAsk`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostAnswer {
     GuildBank(GuildBankVerdict),
     /// The pending equip's index, the bind question's argument.
@@ -145,6 +148,8 @@ pub enum HostAnswer {
     Declined,
     /// The verb raises this Lua error (`luaL_error`).
     LuaError(&'static str),
+    /// [`HostAsk::MaskProfanity`]'s text.
+    Masked(String),
 }
 
 /// What a guild bank swap's gates left for the verb to do.
@@ -187,6 +192,15 @@ pub(crate) fn ask_host(lua: &mlua::Lua, ask: &HostAsk) -> Option<HostAnswer> {
     }
     let answer = lua.app_data_ref::<HostAnswerer>().map(|a| a.0)?;
     answer(lua, ask)
+}
+
+/// `text` as the profanity masker leaves it ([`HostAsk::MaskProfanity`]); as given with no host to
+/// ask. The caller holds no model borrow.
+pub(crate) fn masked(lua: &mlua::Lua, text: &str) -> String {
+    match ask_host(lua, &HostAsk::MaskProfanity(text.to_owned())) {
+        Some(HostAnswer::Masked(masked)) => masked,
+        _ => text.to_owned(),
+    }
 }
 
 impl UiScript {
@@ -280,9 +294,14 @@ pub enum ScriptCall {
         at: CastAt,
         via_book: bool,
     },
-    /// `CastSpell(id, "pet", onSelf)`, the reference's `CMSG_PET_ACTION` fork, with the same guid
-    /// swap.
-    CastPetSpell { spell_id: u32, on_self: bool },
+    /// `CastSpell(id, "pet", onSelf)`, `CastSpellByName` and the `SPELL ` command on a pet spell,
+    /// aimed at `at`. `via_book`: the book's dispatcher `0x53bc40` and the pet-action send; a
+    /// `!name` takes `CastSpellByName`'s own send (`0x5403bc`).
+    CastPetSpell {
+        spell_id: u32,
+        at: CastAt,
+        via_book: bool,
+    },
     /// `CastShapeshiftForm(index)`, as the form's spell.
     CastShapeshiftForm(u32),
     /// `Stuck()` (`0x510410`): casts the spell book's stuck spell (`[0xbe7d8c]`) through `0x80da40`
@@ -345,10 +364,12 @@ pub enum ScriptCall {
     },
     /// `UseInventoryItem(id)` outside repair mode.
     UseInventoryItem(u32),
-    /// `CastPetAction(slot)`, a 1-based pet bar slot.
-    PetAction(u32),
+    /// `CastPetAction(slot [, unit])`, a 1-based pet bar slot and a unit token or a group member's name (`0x5d68c1`).
+    PetAction { slot: u32, unit: Option<String> },
     /// `PetAttack` and the other one-shot orders, as their bar slot's packed word.
     PetOrder(u32),
+    /// `PetAttack(unit [, exact])` with a unit or a name (`0x5d55b0`).
+    PetAttack { unit: String, exact: bool },
     /// A verb whose press the host runs inside the call, off the intents it queued.
     Press(VerbPress),
     /// `RepopMe`, `RetrieveCorpse`, `AcceptResurrect`, `DeclineResurrect`, `AcceptXPLoss` and `UseSoulstone`, each sending or using its item inside the call (`0x51aab3`, `0x51b873`, `0x6d1d30`, `0x51ae6d`).
@@ -488,6 +509,8 @@ pub enum BagRequest {
     /// The held item's auto-equip (`0x6dfc40`): the lock (`0x6dfe81`), then `CMSG_AUTOEQUIP_ITEM`
     /// (`0x6dfe89`); `ask` false for `EquipCursorItem`'s, which skips the bind question (`0x51a51a`).
     AutoEquip { bag: i64, slot: u32, ask: bool },
+    /// The cursor verbs' `CMSG_SET_AMMO` (`0x268`), `entry` 0 to empty the slot (`0x5e87be`).
+    SetAmmo { entry: u32 },
     /// `PutItemInBag`'s and `PutItemInBackpack`'s store (`0x5e8d30`): `CMSG_AUTOSTORE_BAG_ITEM`
     /// (`0x6dbae0`, at `0x6dbb59`), or a split's `CMSG_SPLIT_ITEM`.
     AutoStore(super::BagAutoStore),
@@ -827,7 +850,29 @@ pub(crate) mod in_call {
 
     fn answer(_lua: &mlua::Lua, ask: &HostAsk) -> Option<HostAnswer> {
         ASKED.with_borrow_mut(|a| a.push(ask.clone()));
-        ANSWER.with_borrow(|a| *a)
+        ANSWER.with_borrow(Clone::clone)
+    }
+
+    /// A host whose masker lists the one made-up word `zork`, while its `profanityFilter` is on.
+    pub(crate) fn run_masking(s: &mut UiScript, on: bool, src: &str) {
+        fn on_answer(_: &mlua::Lua, ask: &HostAsk) -> Option<HostAnswer> {
+            match ask {
+                HostAsk::MaskProfanity(text) => {
+                    Some(HostAnswer::Masked(text.replace("zork", "!@#$")))
+                }
+                _ => None,
+            }
+        }
+        fn off_answer(_: &mlua::Lua, ask: &HostAsk) -> Option<HostAnswer> {
+            match ask {
+                HostAsk::MaskProfanity(text) => Some(HostAnswer::Masked(text.clone())),
+                _ => None,
+            }
+        }
+        let lua = s.lua().clone();
+        set_answer(&lua, if on { on_answer } else { off_answer });
+        let mut view = crate::script::live::TestView::default();
+        crate::script::world_loan::lend_live(&lua, &mut view, || s.run(src).unwrap());
     }
 
     /// Run `src` with a host lent that answers every ask with `with`, inside the caller's loan or a bare view's; what the verbs asked, in order.

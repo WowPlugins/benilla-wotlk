@@ -33,7 +33,10 @@ pub(crate) fn sky_pipeline_state(descriptor: &mut RenderPipelineDescriptor) {
     }
 }
 
-/// Stars, the sky pass's first draw: the ladder's lowest rung.
+/// The portal lists (`benilla-scene`'s `portal_paint`), drawn ahead of the sky they cover (`0x79ac78`
+/// before `0x79acbc`): the ladder's lowest rung.
+pub const PORTAL_PAINT_BIAS: f32 = -1.2e6;
+/// Stars, the sky pass's first draw.
 pub(crate) const STARS_BIAS: f32 = -1.0e6;
 /// The WMO skybox ([`crate::skybox`]), which replaces this ladder while it draws: an ordinary
 /// blended M2, so its camera-anchored batches need a rung under every world transparent (the
@@ -106,7 +109,7 @@ impl Rung {
     pub const FOOTPRINT: f32 = -5.0e4;
     /// The pre-water band, rung 4: the ground-target reticle's solid-receiver pass (flags
     /// `0x200122`), the last decal before the water. Its liquid pass (flags `0xf0000`) is not
-    /// built: liquid is not a `GroundDecalSurface`, and it would need a rung above [`WATER_BIAS`].
+    /// built: the reticle's projector asks for no liquid, and it would need a rung above [`WATER_BIAS`].
     pub const RETICLE: f32 = -4.8e4;
     /// The wade-foam decal's rasterizer constant. The reference's foam draw takes `D3DRS_DEPTHBIAS`
     /// = `−f32(footstepBias(0.125) × )`, −2048 ULPs of its 24-bit depth; its OpenGL arm's `−4.0`
@@ -137,6 +140,7 @@ impl Rung {
 /// view-z spread, except in the narrow windows (the decal band, the foam, the drift cloud), which
 /// are checked against their neighbours.
 const _: () = {
+    assert!(STARS_BIAS - PORTAL_PAINT_BIAS > 1.0e4);
     assert!(SUN_DISC_BIAS - STARS_BIAS > 1.0e4);
     assert!(WHITE_MOON_BIAS > SUN_DISC_BIAS && MOON02_BIAS > WHITE_MOON_BIAS);
     assert!(CLOUDS_BIAS - MOON02_BIAS > 1.0e4);

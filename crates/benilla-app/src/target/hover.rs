@@ -10,49 +10,54 @@ use bevy::camera::primitives::Aabb;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
-use crate::creature_anim::AnimDriver;
-use crate::entities::HeldAttached;
-use crate::net::{Guid, NetEntity, ObjectStore, SelfPlayer};
 use crate::player::CameraControl;
-use crate::ui_script::PointerOverUi;
+use crate::ui_host::script::PointerOverUi;
+use crate::units::creature_anim::AnimDriver;
+use crate::units::entities::HeldAttached;
+use benilla_session::net::{Guid, NetEntity, ObjectStore, SelfPlayer};
 use benilla_world::billboard::BillboardCard;
-use benilla_world::collision::PickOccluder;
+use benilla_world::camera_step::{pick_camera, WorldViewRect};
+use benilla_world::collision::{WorldCollision, WorldTrace};
 use benilla_world::interact::{
     ray_mesh_bounds, ray_posed_mesh, CreaturePickPart, DoodadOccluders, GoPickPart, PickMesh,
     PickParts,
 };
-use benilla_world::view::WorldCamera;
+use benilla_world::view::{ViewDistance, WorldCamera};
 
 use super::{Hovered, HoveredObject, PickOcclusion};
 
-/// Trace this frame's world hit, the world leg of the world frame's hit test (flags `0x1000124`):
-/// the [`PickOccluder`] colliders (terrain, WMO faces), then the drawn doodads nearer than that
-/// ([`DoodadOccluders`]). Net entities are the object trace, not occluders, so a chest never
-/// occludes itself. The object pick ends its segment there. Aimed as the pick is:
-/// the OS pointer, else the hover probe's aim. While a location is wanted, the ground leg also
-/// traces GameObject hulls ([`super::ObjectGround`]).
+/// Trace this frame's world hit, the world leg of the world frame's hit test ([`WORLD_LEG`]): the
+/// terrain and the buildings, then the drawn doodads nearer than that ([`DoodadOccluders`]). Net
+/// entities drawn from an M2 are the object trace, not occluders, so a chest never occludes itself.
+/// The object pick ends its segment there. Aimed as the pick is: the OS pointer, else the hover
+/// probe's aim. While a location is wanted, the ground leg follows ([`super::ObjectGround`]).
 #[allow(clippy::too_many_arguments)] // one Bevy system's full input set
 pub(super) fn update_pick_occlusion(
-    camera: Query<(&Camera, &GlobalTransform), With<WorldCamera>>,
+    camera: Query<(&Camera, &Projection, &GlobalTransform), With<WorldCamera>>,
     window: Query<&Window, With<PrimaryWindow>>,
-    spatial: avian3d::prelude::SpatialQuery,
-    occluders: Query<(), With<PickOccluder>>,
+    view: Res<WorldViewRect>,
+    distances: Res<ViewDistance>,
+    collision: WorldCollision,
     doodads: DoodadOccluders,
     targeting: Option<Res<crate::spell::SpellTargeting>>,
-    parents: Query<&ChildOf>,
-    objects: PickObjects,
+    index: Res<benilla_session::net::GuidIndex>,
     transforms: Query<&GlobalTransform>,
     mut occlusion: ResMut<PickOcclusion>,
 ) {
     *occlusion = PickOcclusion::default();
-    let (Ok((camera, cam_tf)), Ok(window)) = (camera.single(), window.single()) else {
+    let (Ok((camera, lens, cam_tf)), Ok(window)) = (camera.single(), window.single()) else {
         return;
     };
+    let Some(rect) = view.on(camera) else {
+        return;
+    };
+    // The lens set again for the pick (`0x5fe880` at `0x4f9e76`), to the world frame's rect.
+    let camera = &pick_camera(camera, lens, &rect);
     // The probe's aim for a cursorless window, stepped and published here, where the frame first
     // aims: the object pick reads the same point, so both cast one ray.
     let probe_aim = super::hover_probe::armed()
         .then(|| {
-            super::hover_probe::aim_frame(camera, cam_tf, window, |e| {
+            super::hover_probe::aim_frame((camera, cam_tf, &rect), window, |e| {
                 transforms.get(e).ok().copied()
             })
         })
@@ -60,62 +65,51 @@ pub(super) fn update_pick_occlusion(
     let Some(cursor) = window.cursor_position().or(probe_aim) else {
         return;
     };
-    let Ok(ray) = camera.viewport_to_world(cam_tf, cursor) else {
-        return;
+    let Some(ray) = rect.ray(camera, cam_tf, cursor) else {
+        return; // off the world's rect (`0x4f9ec8`)
     };
     let wants_location = targeting.is_some_and(|t| {
         t.spell_for(crate::spell::targeting::TargetingWants::Location)
             .is_some()
     });
+    // The segment ends on the far plane.
+    let ahead = ray.direction.dot(*cam_tf.forward()).max(f32::EPSILON);
     *occlusion = trace_occlusion(
         ray,
-        &spatial,
-        &occluders,
+        distances.farclip / ahead,
+        collision.trace(),
         &doodads,
         wants_location,
-        &parents,
-        &objects,
+        |guid| transforms.get(*index.0.get(&guid)?).ok().copied(),
     );
 }
 
-/// The GameObjects a hull's collider resolves to, for the ground leg.
-type PickObjects<'w, 's> = Query<
-    'w,
-    's,
-    (
-        &'static Guid,
-        &'static NetEntity,
-        &'static GlobalTransform,
-        Has<crate::transport::Transport>,
-    ),
->;
+/// The kinds the world leg stops at (`0x4f9964`): the terrain and the faces a building draws, but
+/// blended ones; its drawn doodads are [`DoodadOccluders`]'.
+const WORLD_LEG: u32 = 0x100_0124;
 
-/// The world hit along `ray`, and while a location is wanted the GameObject hull nearer than it.
+/// The kinds the ground leg stops at (`0x4f9b5c`): the terrain, the buildings' camera faces less
+/// their details, and the hulls of doodads and game objects.
+const GROUND_LEG: u32 = 0x10_0151;
+
+/// The world hit within `reach` along `ray`, and while a location is wanted what the ground leg
+/// meets on the way there. `placed` gives a transport's pose by its guid.
 fn trace_occlusion(
     ray: Ray3d,
-    spatial: &avian3d::prelude::SpatialQuery,
-    occluders: &Query<(), With<PickOccluder>>,
+    reach: f32,
+    world: WorldTrace,
     doodads: &DoodadOccluders,
     wants_location: bool,
-    parents: &Query<&ChildOf>,
-    objects: &PickObjects,
+    placed: impl Fn(u64) -> Option<GlobalTransform>,
 ) -> PickOcclusion {
     let mut occlusion = PickOcclusion {
         ray: Some(ray.direction),
         ..default()
     };
-    let world = spatial
-        .cast_ray_predicate(
-            ray.origin,
-            ray.direction,
-            f32::MAX,
-            true,
-            // The mask that reaches every `PickOccluder` collider; the marker picks the set within.
-            &benilla_world::collision::WorldCollision::pick_filter(),
-            &|e| occluders.contains(e),
-        )
-        .map_or(f32::INFINITY, |hit| hit.distance);
-    let distance = doodads.cast(ray, world).unwrap_or(world);
+    let mut met = world.ray(ray.origin, ray.direction, reach, WORLD_LEG);
+    let nearest = met.map_or(f32::INFINITY, |hit| hit.distance);
+    let drawn = doodads.cast(ray, nearest.min(reach));
+    let distance = drawn.unwrap_or(nearest);
     if distance.is_finite() {
         occlusion.distance = distance;
         occlusion.point = Some(ray.origin + *ray.direction * distance);
@@ -123,35 +117,24 @@ fn trace_occlusion(
     if !wants_location {
         return occlusion;
     }
-    // A hull's owning GameObject: the collider's own entity or a parent of it (a deck prop).
-    let owner = |mut e: Entity| {
-        for _ in 0..4 {
-            if let Ok((guid, net, tf, transport)) = objects.get(e) {
-                return matches!(net.kind, EntityKind::GameObject)
-                    .then_some((guid.0, tf, transport));
-            }
-            e = parents.get(e).ok()?.parent();
-        }
-        None
-    };
-    let Some(hit) = spatial.cast_ray_predicate(
-        ray.origin,
-        ray.direction,
-        distance.min(f32::MAX),
-        true,
-        &benilla_world::collision::WorldCollision::body_filter(),
-        &|e| !occluders.contains(e) && owner(e).is_some(),
-    ) else {
+    if drawn.is_some() {
+        met = None;
+    }
+    let ground = world.ray(ray.origin, ray.direction, distance.min(reach), GROUND_LEG);
+    // Without a hit of its own the ground leg leaves the world leg's guid (`0x4f9a5c`).
+    let Some(hit) = ground.or(met.filter(|hit| super::is_ship_guid(hit.id))) else {
         return occlusion;
     };
-    let Some((guid, deck, transport)) = owner(hit.entity) else {
-        return occlusion;
-    };
-    let point = ray.origin + *ray.direction * hit.distance;
     occlusion.object_ground = Some(super::ObjectGround {
-        point,
-        deck: (transport && super::is_ship_guid(guid))
-            .then(|| (guid, crate::entities::deck_local(point, deck))),
+        point: hit.point,
+        deck: Some(hit.id)
+            .filter(|&id| super::is_ship_guid(id))
+            .and_then(|id| {
+                Some((
+                    id,
+                    crate::units::entities::deck_local(hit.point, &placed(id)?),
+                ))
+            }),
     });
     occlusion
 }
@@ -209,9 +192,9 @@ impl PickPose<'_, '_> {
 pub(super) struct TargetHoverState<'w, 's> {
     /// For the highlight test's `UNIT_FIELD_CREATEDBY` clause (`0x71a390`) and the pick filter's
     /// possession clause (`0x4f7350`).
-    self_guid: Res<'w, crate::net::SelfGuid>,
+    self_guid: Res<'w, benilla_session::net::SelfGuid>,
     /// The pet list, for the highlight test's pet clause (`0x71a390`).
-    pets: Option<Res<'w, crate::ui_pet::PetList>>,
+    pets: Option<Res<'w, crate::windows::pet::PetList>>,
     /// The reference's pick flag `0x20`, as the frame began.
     picks_self: Res<'w, crate::spell::PicksSelf>,
     /// The corpse leg's word, as the frame began.
@@ -224,13 +207,13 @@ pub(super) struct TargetHoverState<'w, 's> {
     /// The unit, player and GameObject filter while a word stands (`0x4f7530`, `0x801b10`).
     units: crate::spell::targeting::PickChecks<'w, 's>,
     /// Spell catalog and shapeshift form flags (`0x7fff20`, `0x6d5a60`).
-    spells: Option<Res<'w, crate::ui_action::Spells>>,
+    spells: Option<Res<'w, crate::windows::action::Spells>>,
     /// Learned skinning spells, for the low-priority check's skinnable leg (`0x7207e0` -> `0x53bce0`).
-    learned: Option<Res<'w, crate::ui_action::LearnedAbilities>>,
+    learned: Option<Res<'w, crate::windows::action::LearnedAbilities>>,
     /// Creature template cache, for the creature skinning type (`0x715e50`).
-    names: Option<Res<'w, crate::names::NameCache>>,
+    names: Option<Res<'w, crate::units::names::NameCache>>,
     /// Active loot window latch (`0x6d5a60`).
-    loot_latch: Option<Res<'w, crate::ui_loot::LootLatch>>,
+    loot_latch: Option<Res<'w, crate::windows::loot::LootLatch>>,
     /// Player movement and control state (`0x6d5a60`).
     player: Option<Res<'w, crate::player::Player>>,
     /// Auto-interact config (`0x6d5a60`).
@@ -250,7 +233,9 @@ impl TargetHoverState<'_, '_> {
     fn selector(&self) -> (Option<u64>, Option<u64>) {
         (
             self.self_guid.0,
-            self.pets.as_deref().and_then(crate::ui_pet::PetList::head),
+            self.pets
+                .as_deref()
+                .and_then(crate::windows::pet::PetList::head),
         )
     }
 
@@ -264,7 +249,8 @@ impl TargetHoverState<'_, '_> {
     /// Whether a unit, player or corpse is admitted to the hit list (`0x4f96c4`-`0x4f96e0`): it
     /// must pass the type filter (`0x4f7530`) and its highlight test (vtable `+0xa4`: `0x71a390`
     /// for units/players, `0x706590` for corpses), unless the targeting spell bypasses highlight
-    /// tests (`0x801b10`).
+    /// tests (`0x801b10`). A corpse is legal to a targeting spell that takes it, and always with
+    /// none (`0x4f58e0`).
     fn is_candidate(
         &self,
         entity: Entity,
@@ -328,7 +314,7 @@ impl TargetHoverState<'_, '_> {
         let dead_or_ghost = me.0.is_dead_or_ghost();
         let falling = self.player.as_deref().is_some_and(|p| {
             p.move_flags()
-                .intersects(crate::creature_anim::move_flags::FALLING)
+                .intersects(crate::units::creature_anim::move_flags::FALLING)
         });
         let stunned = me.0.unit_flags() & crate::player::UNIT_FLAG_STUNNED != 0;
         let not_in_control = self.player.as_deref().is_some_and(|p| p.control_lost);
@@ -370,7 +356,7 @@ impl TargetHoverState<'_, '_> {
                 .learned
                 .as_deref()
                 .and_then(|l| {
-                    l.skinning_spell(crate::ui_action::SkinSubject::of(
+                    l.skinning_spell(crate::windows::action::SkinSubject::of(
                         store,
                         self.names.as_deref(),
                     ))
@@ -419,7 +405,7 @@ type UnitRoots<'w, 's> = Query<
         &'static NetEntity,
         Option<&'static ObjectStore>,
         Option<&'static Children>,
-        Option<&'static crate::entities::mount::MountChild>,
+        Option<&'static crate::units::entities::mount::MountChild>,
         Option<&'static HeldAttached>,
         Option<&'static benilla_world::model_render::UnitModelHidden>,
     ),
@@ -434,8 +420,8 @@ type ModelBoundsQuery<'w, 's> = Query<
     (
         Option<&'static ModelAnimations>,
         Option<&'static AnimDriver>,
-        Option<&'static AnimationTransitions>,
-        Option<&'static crate::entities::IdleSeqBounds>,
+        Option<&'static benilla_world::rig_anim::AnimPlayer>,
+        Option<&'static crate::units::entities::IdleSeqBounds>,
     ),
 >;
 
@@ -519,7 +505,7 @@ pub(super) struct HitUnits<'w, 's> {
     kinds: Query<'w, 's, (&'static Guid, &'static NetEntity)>,
     /// The mouse focus's unit and the objects by guid; `Option`, as a pick harness holds neither.
     focus: Option<Res<'w, super::FocusFrameUnit>>,
-    index: Option<Res<'w, crate::net::GuidIndex>>,
+    index: Option<Res<'w, benilla_session::net::GuidIndex>>,
 }
 
 /// The layer update's focus test and frame leg. Whether the world frame holds the mouse focus is
@@ -532,11 +518,11 @@ pub(super) struct HitUnits<'w, 's> {
 /// With the world frame the focus, the plate leg runs first: a spell targeting terrain and no
 /// unit clears the plate focus (`0x4fa0c8`-`0x4fa0e3` -> `0x715c40`), else the focus pick runs at
 /// the cursor (`0x4fa0ee` -> `0x7271d0`); a focused plate's unit is the pass's kind-2 hit
-/// (`0x4fa0ff`-`0x4fa11a`), published as [`crate::vplates::PlateHover`]. With another frame the
-/// focus no pick runs and the plate focus stands (`0x4fa147`).
+/// (`0x4fa0ff`-`0x4fa11a`), published as [`crate::units::vplates::PlateHover`]. With another frame
+/// the focus no pick runs and the plate focus stands (`0x4fa147`).
 pub(crate) fn pick_focus_frame_unit(world: &mut World) {
     let (target, held, terrain_only) = plate_pick_inputs(world);
-    let (on_world, hit, plate) = crate::ui_script::safe_world::lend(world, |s| {
+    let (on_world, hit, plate) = crate::ui_host::script::safe_world::lend(world, |s| {
         let on_world = s.world_holds_mouse_focus();
         let plate = if !on_world {
             None
@@ -551,10 +537,10 @@ pub(crate) fn pick_focus_frame_unit(world: &mut World) {
     .unwrap_or((true, None, None));
     let plate = plate.and_then(|guid| {
         world
-            .get_resource::<crate::net::GuidIndex>()
+            .get_resource::<benilla_session::net::GuidIndex>()
             .and_then(|index| index.0.get(&guid).copied())
     });
-    if let Some(mut hover) = world.get_resource_mut::<crate::vplates::PlateHover>() {
+    if let Some(mut hover) = world.get_resource_mut::<crate::units::vplates::PlateHover>() {
         if hover.0 != plate {
             hover.0 = plate;
         }
@@ -720,7 +706,7 @@ impl HitUnits<'_, '_> {
                     continue;
                 };
                 let sk = posed_parts(kids, &self.parts, &self.shown, is_self);
-                // The skinning matrices of one skeleton's parts, as of last frame's propagated pose.
+                // The skinning matrices of one skeleton's parts, as of last frame's pose.
                 // A model whose every skinned batch is at alpha 0 stays in the list with none: its
                 // billboard batches may still be drawn (a dead ghost's hood, `Ghost.m2`).
                 let palette = match sk.first() {
@@ -943,14 +929,14 @@ fn sphere_on_segment(centre: Vec3, radius: f32, origin: Vec3, dir: Vec3, len: f3
     (centre - origin - dir * along).length_squared() <= radius * radius
 }
 
-/// The sequence a model's clock is playing: a state GameObject's main transition, else the
-/// loader-idle seed, which is all a stateless one ever plays.
+/// The sequence a model's clock is playing: bone 0's current clip, else the loader-idle seed,
+/// which is all a stateless one ever plays.
 fn playing_clip<'a>(
     anims: &'a ModelAnimations,
-    transitions: Option<&AnimationTransitions>,
+    player: Option<&benilla_world::rig_anim::AnimPlayer>,
 ) -> Option<&'a benilla_assets::AnimClip> {
-    match transitions.and_then(AnimationTransitions::get_main_animation) {
-        Some(node) => anims.clips.iter().find(|c| c.node == node),
+    match player.and_then(|p| p.root()).and_then(|s| s.current.clip) {
+        Some(clip) => anims.clip(clip),
         None => anims.idle_clip(),
     }
 }
@@ -984,16 +970,31 @@ fn net_entity_of(
 /// eligibility is its `data[1]`), the faction catalog and the trap arm's inputs.
 #[derive(bevy::ecs::system::SystemParam)]
 pub(crate) struct GoGateInputs<'w, 's> {
-    pub(crate) templates: Res<'w, crate::go_templates::GameObjectTemplates>,
-    pub(crate) factions: Option<Res<'w, super::ring::Factions>>,
-    pub(crate) destructibles: Option<Res<'w, crate::entities::destructible::Destructibles>>,
-    locks: Option<Res<'w, crate::go_templates::Locks>>,
+    pub(crate) templates: Res<'w, crate::game_world::go_templates::GameObjectTemplates>,
+    factions: Option<Res<'w, super::ring::Factions>>,
+    reputations: Option<Res<'w, benilla_session::net::Reputations>>,
+    pub(crate) destructibles: Option<Res<'w, crate::units::entities::destructible::Destructibles>>,
+    locks: Option<Res<'w, crate::game_world::go_templates::Locks>>,
     objects: crate::net::Objects<'w, 's>,
-    self_guid: Option<Res<'w, crate::net::SelfGuid>>,
-    group: Option<Res<'w, crate::ui_party::GroupState>>,
+    self_guid: Option<Res<'w, benilla_session::net::SelfGuid>>,
+    group: Option<Res<'w, crate::windows::party::GroupState>>,
 }
 
 impl GoGateInputs<'_, '_> {
+    /// The reaction of the GameObject whose fields are `store` (`0x70edd0`).
+    fn reaction(&self, store: &ObjectStore, self_store: Option<&ObjectStore>) -> u8 {
+        let empty = benilla_session::net::Reputations::default();
+        let creator = store.0.gameobject_created_by();
+        super::ring::gameobject_reaction(
+            self.factions.as_deref(),
+            self.reputations.as_deref().unwrap_or(&empty),
+            super::party_of(self.group.as_deref()),
+            creator.and_then(|g| self.objects.store(g)),
+            store.0.gameobject_faction(),
+            self_store,
+        )
+    }
+
     /// The use check's inputs beyond the descriptor of the GameObject `guid`, whose fields are
     /// `store`.
     fn overrides(
@@ -1027,8 +1028,8 @@ type GoClocks<'w, 's> = Query<
     's,
     (
         Option<&'static ModelAnimations>,
-        Option<&'static AnimationTransitions>,
-        Option<&'static crate::entities::IdleSeqBounds>,
+        Option<&'static benilla_world::rig_anim::AnimPlayer>,
+        Option<&'static crate::units::entities::IdleSeqBounds>,
         &'static GlobalTransform,
     ),
 >;
@@ -1044,7 +1045,7 @@ pub(super) struct HitObjects<'w, 's> {
     /// Sequence bounds and world transform of a GameObject net entity, animated or static.
     clocks: GoClocks<'w, 's>,
     /// Client-stored `GAMEOBJECT_STATE` (`+0x204`), for the lock action gate (`0x70ef90`).
-    go_anims: Query<'w, 's, &'static crate::go_anim::GoAnim>,
+    go_anims: Query<'w, 's, &'static crate::game_world::go_anim::GoAnim>,
     /// Animated batch alpha (`0x81daf0`), checked per GameObject part.
     mat_anims: Query<'w, 's, &'static benilla_world::doodad_anim::MatAnim>,
 }
@@ -1074,14 +1075,15 @@ enum Pick {
 /// Inert while mouse-looking or over the UI.
 #[allow(clippy::too_many_arguments)] // one Bevy system's full input set
 pub(super) fn update_hover(
-    camera: Query<(&Camera, &GlobalTransform), With<WorldCamera>>,
+    camera: Query<(&Camera, &Projection, &GlobalTransform), With<WorldCamera>>,
     window: Query<&Window, With<PrimaryWindow>>,
+    world_rect: Res<WorldViewRect>,
     // The world frame's relative-mode bit the track tests first (`0x4f8196`).
     relative: Res<super::WorldFrameRelative>,
     pointer_over_ui: Res<PointerOverUi>,
     occlusion: Res<PickOcclusion>,
     // The focused plate's unit, as this pass's focus pick left it.
-    plate_hover: Res<crate::vplates::PlateHover>,
+    plate_hover: Res<crate::units::vplates::PlateHover>,
     mut hovered: ResMut<Hovered>,
     mut hovered_object: ResMut<HoveredObject>,
     mesh_assets: Res<Assets<Mesh>>,
@@ -1159,12 +1161,18 @@ pub(super) fn update_hover(
         *last_pick = None;
         return;
     }
-    let ((camera, cam_tf), window) = view;
-    // Cursorless (and unprobed) is no pick at all: the last one dies with the aim.
+    let ((camera, lens, cam_tf), window) = view;
+    let Some(rect) = world_rect.on(camera) else {
+        return;
+    };
+    // The lens set again for the pick (`0x5fe880` at `0x4f9e76`), to the world frame's rect.
+    let camera = &pick_camera(camera, lens, &rect);
     let Some(cursor) = window.cursor_position().or(probe_aim) else {
         return;
     };
-    let Ok(ray) = camera.viewport_to_world(cam_tf, cursor) else {
+    let Some(ray) = rect.ray(camera, cam_tf, cursor) else {
+        // Off the world's rect (`0x4f9ec8`): no hit, and none held.
+        *last_pick = None;
         return;
     };
     let (origin, dir) = (ray.origin, *ray.direction);
@@ -1194,11 +1202,7 @@ pub(super) fn update_hover(
             store.0.gameobject_flags(),
             store.0.gameobject_dynamic_flags(),
             tmpl.map(|t| t.mouseover_column(objects.gate.destructibles.as_deref())),
-            crate::target::cursor_mode::go_reaction(
-                objects.gate.factions.as_deref(),
-                store.0.gameobject_faction(),
-                self_store,
-            ),
+            Some(objects.gate.reaction(store, self_store)),
             objects.gate.overrides(store, guid, self_store),
         ) {
             return false;
@@ -1223,7 +1227,7 @@ pub(super) fn update_hover(
                     .go_anims
                     .get(*net)
                     .ok()
-                    .and_then(crate::go_anim::GoAnim::state)
+                    .and_then(crate::game_world::go_anim::GoAnim::state)
                     .or_else(|| store.and_then(|s| s.0.gameobject_state()))
                     .unwrap_or(1);
                 let flag_locked =
@@ -1287,7 +1291,7 @@ pub(super) fn update_hover(
                 let part = *parts.first()?;
                 let (_, gt, vis, ..) = objects.parts.get(part).ok()?;
                 let world = gt.translation();
-                let screen = camera.world_to_viewport(cam_tf, world).ok();
+                let screen = rect.project(camera, cam_tf, world);
                 Some(format!(
                     "{net:?}{} → {}",
                     if vis.get() { "" } else { " (unseen)" },
@@ -1395,11 +1399,7 @@ pub(super) fn update_hover(
                 let net = resolve_net(part);
                 // Usable (`0x70ba00`) 1, else 0. A store not yet streamed reads usable.
                 let group = objects.stores.get(net).map_or(1, |s| {
-                    let reaction = crate::target::cursor_mode::go_reaction(
-                        objects.gate.factions.as_deref(),
-                        s.0.gameobject_faction(),
-                        self_store,
-                    );
+                    let reaction = Some(objects.gate.reaction(s, self_store));
                     let go_guid = objects.guids.get(net).ok().map(|g| g.0);
                     let overrides = objects.gate.overrides(s, go_guid, self_store);
                     u32::from(crate::target::cursor_mode::go_highlightable(
@@ -1504,86 +1504,55 @@ mod tests {
     use crate::spell::targeting::corpse_fixture as fx;
     use bevy::ecs::system::RunSystemOnce;
 
-    /// The ground leg stops on a GameObject hull above the terrain, and a zeppelin's hull gives its
-    /// guid and the point in its frame (`0x4f9b5c`, `0x4f9d19`); a plain hull names no guid, and
-    /// with no location wanted the trace is the world's alone.
+    /// The ground leg stops on a hull above the ground, and a zeppelin's gives its guid and the point
+    /// in its frame (`0x4f9b5c`, `0x4f9d19`), whichever leg met it; another names no guid. A face that
+    /// only collides stops the ground leg alone, and with no location wanted there is none.
     #[test]
     fn the_ground_leg_stops_on_a_hull_above_the_terrain() {
-        use avian3d::prelude::{Collider, RigidBody};
-        #[derive(Resource)]
-        struct Aim(bool);
-        #[derive(Resource, Default)]
-        struct Out(PickOcclusion);
-        fn trace(
-            aim: Res<Aim>,
-            spatial: avian3d::prelude::SpatialQuery,
-            occluders: Query<(), With<PickOccluder>>,
-            doodads: DoodadOccluders,
-            parents: Query<&ChildOf>,
-            objects: PickObjects,
-            mut out: ResMut<Out>,
-        ) {
-            let ray = Ray3d::new(Vec3::new(1.0, 50.0, 2.0), Dir3::NEG_Y);
-            out.0 = trace_occlusion(
-                ray, &spatial, &occluders, &doodads, aim.0, &parents, &objects,
-            );
-        }
+        use benilla_world::terrain_stream::{FacetMap, FacetWmoObject};
         const ZEPPELIN: u64 = 0x1FC0_0000_0000_0010;
-        let run = |wants_location: bool, guid: u64, transport: bool| {
-            let mut app = App::new();
-            app.add_plugins((
-                MinimalPlugins,
-                bevy::transform::TransformPlugin,
-                bevy::asset::AssetPlugin::default(),
-                bevy::scene::ScenePlugin,
-                avian3d::prelude::PhysicsPlugins::new(bevy::app::PostUpdate),
-            ));
-            app.init_asset::<Mesh>();
-            app.finish();
-            app.cleanup();
-            app.insert_resource(Aim(wants_location))
-                .init_resource::<Out>()
-                .add_systems(Update, trace);
-            // The terrain, a world occluder at y 0.
-            app.world_mut().spawn((
-                PickOccluder,
-                RigidBody::Static,
-                Collider::cuboid(40.0, 1.0, 40.0),
-                Transform::from_xyz(0.0, -0.5, 0.0),
-            ));
-            // A deck turned a quarter, its hull a child collider 10 above the terrain.
-            let deck = Transform::from_xyz(0.0, 10.0, 0.0)
-                .with_rotation(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2));
-            let mut object = app.world_mut().spawn((
-                Guid(guid),
-                NetEntity {
-                    kind: EntityKind::GameObject,
-                    display_id: None,
-                    scale: 1.0,
-                },
-                deck,
-                RigidBody::Kinematic,
-            ));
-            if transport {
-                object.insert(crate::transport::Transport::parked());
+        let deck = Transform::from_xyz(0.0, 10.0, 0.0)
+            .with_rotation(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2));
+        let run = |wants_location: bool, id: u64, ledge: bool| {
+            let mut map = FacetMap::default();
+            map.add_floor(Vec3::ZERO, 20.0);
+            if ledge {
+                let at = |x: f32, z: f32| Vec3::new(x, 5.0, z);
+                map.add_faces(&[[at(-9.0, -9.0), at(0.0, 9.0), at(9.0, -9.0)]], 0x08);
+            } else {
+                map.set_wmo_objects(
+                    &[FacetWmoObject {
+                        guid: 1,
+                        part: 0,
+                        model: "deck.wmo".into(),
+                        matrix: crate::game_world::facet_objects::world_object_matrix(&deck),
+                        id,
+                        hidden: false,
+                        solid: true,
+                        moved: true,
+                    }],
+                    &crate::sound::footsteps::tests::hull(0),
+                );
             }
-            let object = object.id();
-            app.world_mut().spawn((
-                Collider::cuboid(8.0, 1.0, 8.0),
-                Transform::from_xyz(0.0, -0.5, 0.0),
-                ChildOf(object),
-            ));
-            for _ in 0..3 {
-                app.update();
-            }
-            (app.world().resource::<Out>().0, deck)
+            let mut world = World::new();
+            world.insert_resource(map);
+            world.init_resource::<Assets<Mesh>>();
+            world
+                .run_system_once(move |collision: WorldCollision, doodads: DoodadOccluders| {
+                    let ray = Ray3d::new(Vec3::new(1.0, 50.0, 2.0), Dir3::NEG_Y);
+                    let placed = |guid| (guid == ZEPPELIN).then(|| GlobalTransform::from(deck));
+                    trace_occlusion(
+                        ray,
+                        777.0,
+                        collision.trace(),
+                        &doodads,
+                        wants_location,
+                        placed,
+                    )
+                })
+                .expect("the trace runs")
         };
-        let (on_deck, deck) = run(true, ZEPPELIN, true);
-        assert_eq!(
-            on_deck.point,
-            Some(Vec3::new(1.0, 0.0, 2.0)),
-            "the world hit"
-        );
+        let on_deck = run(true, ZEPPELIN, false);
         let ground = on_deck
             .object_ground
             .expect("the hull stops the ground leg");
@@ -1592,37 +1561,32 @@ mod tests {
         assert_eq!(guid, ZEPPELIN);
         let want = deck.rotation.inverse() * (ground.point - deck.translation);
         assert!(local.distance(want) < 1e-3, "{local} vs {want}");
+        let plain = run(true, 0, false);
+        assert_eq!(plain.object_ground.and_then(|g| g.deck), None);
+        assert!(plain
+            .ground_point()
+            .is_some_and(|p| (p.y - 10.0).abs() < 1e-3));
+        let ledge = run(true, 0, true);
         assert!(
-            on_deck.ground_point().unwrap().distance(ground.point) < 1e-3,
-            "the reticle rides the deck"
+            ledge.point.is_some_and(|p| p.y.abs() < 1e-3),
+            "the world leg passes it"
         );
-        let (plain, _) = run(true, 0xF110_0000_0000_0020, false);
-        assert_eq!(
-            plain.object_ground.and_then(|g| g.deck),
-            None,
-            "no guid for a plain hull"
-        );
-        assert!(
-            plain.object_ground.is_some(),
-            "a plain hull still stops the ground leg"
-        );
-        let (hover, _) = run(false, ZEPPELIN, true);
-        assert_eq!(hover.object_ground, None, "the world leg passes the hull");
-        assert_eq!(hover.point, Some(Vec3::new(1.0, 0.0, 2.0)));
+        assert!(ledge
+            .ground_point()
+            .is_some_and(|p| (p.y - 5.0).abs() < 1e-3));
+        assert_eq!(run(false, ZEPPELIN, false).object_ground, None);
     }
 
-    /// The pick's sphere gate reads the sequence the clock plays: a state GameObject's main
-    /// transition (the mirror settled on its unbounded Opened), else the loader-idle seed.
+    /// The pick's sphere gate reads the sequence the clock plays: a state GameObject's armed bone-0
+    /// clip (the mirror settled on its unbounded Opened), else the loader-idle seed.
     #[test]
     fn the_playing_clip_is_the_main_transition_else_the_idle() {
         use benilla_assets::AnimClip;
-        use bevy::animation::graph::AnimationNodeIndex;
-        use std::time::Duration;
+        use benilla_world::rig_anim::{AnimClock, AnimPlayer, ArmParams};
 
-        let clip = |anim_id: u16, node: u32, bounds_radius: f32| AnimClip {
+        let clip = |anim_id: u16, seq_index: usize, bounds_radius: f32| AnimClip {
             anim_id,
-            seq_index: 0,
-            node: AnimationNodeIndex::new(node as usize),
+            seq_index,
             looping: true,
             duration: 1.0,
             move_speed: 0.0,
@@ -1632,16 +1596,13 @@ mod tests {
             bounds_min: Vec3::ZERO,
             bounds_max: Vec3::ZERO,
             events: Vec::new().into(),
-            arm_nodes: None,
-            upper_node: None,
             frequency: 0,
             replay: (0, 0),
             poses_bones: false,
+            outgoing_clamps: false,
         };
         let anims = ModelAnimations {
-            graph: Handle::default(),
-            clips: vec![clip(0, 1, 32.6), clip(148, 2, 32.6), clip(149, 3, 0.0)],
-            hand_close: [None, None],
+            clips: vec![clip(0, 0, 32.6), clip(148, 1, 32.6), clip(149, 2, 0.0)],
             playable_animation_lookup: Vec::new(),
             animation_lookup: Vec::new(),
             global_bones: Vec::new(),
@@ -1650,18 +1611,29 @@ mod tests {
         };
         assert_eq!(playing_clip(&anims, None).map(|c| c.anim_id), Some(0));
 
-        let mut player = AnimationPlayer::default();
-        let mut tr = AnimationTransitions::new();
-        tr.play(&mut player, AnimationNodeIndex::new(3), Duration::ZERO);
-        let opened = playing_clip(&anims, Some(&tr)).expect("a playing clip");
+        let mut player = AnimPlayer::default();
+        player.arm_bone(
+            0,
+            2,
+            &anims.clips[2],
+            ArmParams::default(),
+            &AnimClock::at(0),
+        );
+        let opened = playing_clip(&anims, Some(&player)).expect("a playing clip");
         assert_eq!(opened.anim_id, 149);
         assert!(
             opened.bounds_radius.abs() < UNBOUNDED_RADIUS,
             "Opened leaves the pick"
         );
 
-        tr.play(&mut player, AnimationNodeIndex::new(2), Duration::ZERO);
-        let opening = playing_clip(&anims, Some(&tr)).expect("a playing clip");
+        player.arm_bone(
+            0,
+            1,
+            &anims.clips[1],
+            ArmParams::default(),
+            &AnimClock::at(0),
+        );
+        let opening = playing_clip(&anims, Some(&player)).expect("a playing clip");
         assert_eq!(opening.anim_id, 148);
         assert!(
             opening.bounds_radius >= UNBOUNDED_RADIUS,
@@ -1796,18 +1768,19 @@ mod tests {
             point: None,
             ..Default::default()
         });
-        world.init_resource::<crate::vplates::PlateHover>();
+        world.init_resource::<crate::units::vplates::PlateHover>();
         world.init_resource::<Hovered>();
         world.init_resource::<HoveredObject>();
-        world.init_resource::<crate::go_templates::GameObjectTemplates>();
-        world.init_resource::<crate::net::GuidIndex>();
+        world.init_resource::<crate::game_world::go_templates::GameObjectTemplates>();
+        world.init_resource::<benilla_session::net::GuidIndex>();
         world.init_resource::<Assets<Mesh>>();
         world.init_resource::<benilla_world::rig_palette::RigPalettes>();
-        world.insert_resource(crate::net::SelfGuid(Some(1)));
+        world.insert_resource(benilla_session::net::SelfGuid(Some(1)));
+        world.init_resource::<WorldViewRect>();
         world.init_resource::<crate::spell::PicksSelf>();
         world.init_resource::<crate::spell::CorpsePick>();
         world.init_resource::<crate::spell::targeting::UnitPick>();
-        world.insert_resource(crate::net::Reputations(Vec::new(), Vec::new()));
+        world.insert_resource(benilla_session::net::Reputations::default());
         let mut camera = Camera::default();
         camera.computed.clip_from_view = Mat4::perspective_infinite_reverse_rh(1.0, 1.0, 0.1);
         camera.computed.target_info = Some(RenderTargetInfo {
@@ -1816,6 +1789,11 @@ mod tests {
         });
         world.spawn((
             camera,
+            Projection::from(PerspectiveProjection {
+                fov: 1.0,
+                ..default()
+            }),
+            Transform::from_xyz(0.0, 0.0, 10.0),
             GlobalTransform::from_translation(Vec3::new(0.0, 0.0, 10.0)),
             WorldCamera,
         ));
@@ -1833,9 +1811,11 @@ mod tests {
 
         let mut app = App::new();
         app.init_resource::<Assets<SkinnedMeshInverseBindposes>>()
+            .init_resource::<Time>()
             .init_resource::<Time<bevy::time::Real>>()
             .init_resource::<benilla_world::lighting::PropProbes>();
         benilla_world::rig_palette::plugin(&mut app);
+        benilla_world::rig_anim::plugin(&mut app);
         pick_world_in(app.world_mut());
         let world = app.world_mut();
         world.insert_resource(fx::factions());
@@ -1850,9 +1830,9 @@ mod tests {
     }
 
     /// One skinned unit whose root stands at `root` while its rig is drawn at `seat`, as
-    /// [`crate::vehicle`] reseats a passenger: a one-bone body whose single triangle spans a yard
-    /// around its model origin, its normals along +X so its halo is the triangle a yard that way,
-    /// playing a sequence whose bounds sphere is a 1.5-yard ball there.
+    /// [`crate::units::vehicle`] reseats a passenger: a one-bone body whose single triangle spans a
+    /// yard around its model origin, its normals along +X so its halo is the triangle a yard that
+    /// way, playing a sequence whose bounds sphere is a 1.5-yard ball there.
     fn skinned_unit(app: &mut App, root: Vec3, seat: Vec3) -> Entity {
         use benilla_assets::{
             AnimClip, ModelAnimations, ModelJoint, ModelSkeleton, ATTRIBUTE_WOW_JOINT_INDEX,
@@ -1891,7 +1871,6 @@ mod tests {
         let sequence = AnimClip {
             anim_id: 0,
             seq_index: 0,
-            node: Default::default(),
             looping: true,
             duration: 1.0,
             move_speed: 0.0,
@@ -1901,16 +1880,13 @@ mod tests {
             bounds_min: Vec3::splat(-1.0),
             bounds_max: Vec3::splat(1.0),
             events: Vec::new().into(),
-            arm_nodes: None,
-            upper_node: None,
             frequency: 0,
             replay: (0, 0),
             poses_bones: true,
+            outgoing_clamps: false,
         };
         let anims = ModelAnimations {
-            graph: Handle::default(),
             clips: vec![sequence],
-            hand_close: [None, None],
             playable_animation_lookup: Vec::new(),
             animation_lookup: Vec::new(),
             global_bones: Vec::new(),
@@ -1920,10 +1896,7 @@ mod tests {
 
         // The seat the rig hangs from, apart from the unit's own frame.
         let anchor = world
-            .spawn((
-                Transform::default(),
-                GlobalTransform::from_translation(seat),
-            ))
+            .spawn((Transform::from_translation(seat), Visibility::default()))
             .id();
         let unit = world
             .spawn((
@@ -1941,17 +1914,9 @@ mod tests {
                 benilla_world::rig_anim::RigPose::new(anchor, &skeleton),
             ))
             .id();
-        let joints = {
-            let mut commands = world.commands();
-            benilla_world::rig_palette::spawn_joints(&mut commands, anchor, unit, &skeleton)
-        };
-        world.flush();
-        world
-            .entity_mut(joints[0])
-            .insert(GlobalTransform::from_translation(seat));
-        let skin = benilla_world::rig_palette::RigSkin::allocate(
+        let skin = benilla_world::rig_palette::RigSkin::allocate_bones(
             &mut world.resource_mut::<benilla_world::rig_palette::RigPalettes>(),
-            joints,
+            1,
             ibp,
         )
         .expect("a fresh palette has room");
@@ -1962,7 +1927,7 @@ mod tests {
             benilla_world::rig_palette::RigPart(unit),
             Visibility::Inherited,
         ));
-        // The palette is written from the joints' globals, as each frame's compose leaves them.
+        // The frame's animate writes the palette.
         app.update();
         unit
     }
@@ -2150,7 +2115,7 @@ mod tests {
         app.add_plugins(MinimalPlugins);
         app.init_resource::<benilla_world::instance_tint::InstanceTints>();
         pick_world_in(app.world_mut());
-        app.add_plugins(crate::entities::UnitPreAnimatePlugin);
+        app.add_plugins(crate::units::entities::UnitPreAnimatePlugin);
         crate::game_loop::map_post_sets(&mut app);
         let store = |flags2: u32| {
             ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[(
@@ -2234,7 +2199,7 @@ mod tests {
     fn a_flags2_skinned_unit_with_no_shown_attachment_leaves_the_posed_pick() {
         let mut app = skinned_app();
         app.init_resource::<benilla_world::instance_tint::InstanceTints>();
-        app.add_plugins(crate::entities::UnitPreAnimatePlugin);
+        app.add_plugins(crate::units::entities::UnitPreAnimatePlugin);
         let on_ray = Vec3::new(0.0, 0.0, 2.0);
         let unit = skinned_unit(&mut app, on_ray, on_ray);
         let store = |flags2: u32| {
@@ -2302,7 +2267,7 @@ mod tests {
         app.add_plugins(MinimalPlugins);
         app.init_resource::<benilla_world::instance_tint::InstanceTints>();
         pick_world_in(app.world_mut());
-        app.add_plugins(crate::entities::UnitPreAnimatePlugin);
+        app.add_plugins(crate::units::entities::UnitPreAnimatePlugin);
         crate::game_loop::map_post_sets(&mut app);
         let store = |flags2: u32| {
             ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[(
@@ -2342,7 +2307,7 @@ mod tests {
         let mount = app.world_mut().spawn(ChildOf(unit)).id();
         app.world_mut()
             .entity_mut(unit)
-            .insert(crate::entities::mount::MountChild(mount));
+            .insert(crate::units::entities::mount::MountChild(mount));
         let pick = |app: &mut App| {
             app.world_mut()
                 .run_system_cached(update_hover)
@@ -2359,7 +2324,7 @@ mod tests {
         assert!(!hidden(&app), "mounted, the unit stays in the model list");
         app.world_mut()
             .entity_mut(unit)
-            .remove::<crate::entities::mount::MountChild>();
+            .remove::<crate::units::entities::mount::MountChild>();
         app.update();
         assert!(hidden(&app), "no mount, the hidden verdict comes back");
         assert_eq!(
@@ -2376,7 +2341,7 @@ mod tests {
     fn a_mounted_flags2_skinned_unit_with_no_shown_attachment_stays_in_the_posed_pick() {
         let mut app = skinned_app();
         app.init_resource::<benilla_world::instance_tint::InstanceTints>();
-        app.add_plugins(crate::entities::UnitPreAnimatePlugin);
+        app.add_plugins(crate::units::entities::UnitPreAnimatePlugin);
         let on_ray = Vec3::new(0.0, 0.0, 2.0);
         let unit = skinned_unit(&mut app, on_ray, on_ray);
         let store = |flags2: u32| {
@@ -2402,7 +2367,7 @@ mod tests {
         let mount = app.world_mut().spawn(ChildOf(unit)).id();
         app.world_mut()
             .entity_mut(unit)
-            .insert(crate::entities::mount::MountChild(mount));
+            .insert(crate::units::entities::mount::MountChild(mount));
         app.update();
         app.update();
         assert_eq!(
@@ -2412,7 +2377,7 @@ mod tests {
         );
         app.world_mut()
             .entity_mut(unit)
-            .remove::<crate::entities::mount::MountChild>();
+            .remove::<crate::units::entities::mount::MountChild>();
         app.update();
         assert_eq!(
             pick(&mut app),
@@ -2937,6 +2902,44 @@ mod tests {
         (hovered, *world.resource::<HoveredObject>())
     }
 
+    /// The highlight test takes a GameObject's creator's reaction ahead of its own faction's
+    /// (`0x70edd0`): a chest of our faction a hostile creature made is no mouseover.
+    #[test]
+    fn a_gameobject_of_a_hostile_creator_is_not_hovered() {
+        use benilla_protocol::field::{
+            FIELD_GAMEOBJECT_BYTES_1, FIELD_GAMEOBJECT_CREATED_BY, FIELD_GAMEOBJECT_FACTION,
+            FIELD_OBJECT_TYPE, FIELD_UNIT_FACTIONTEMPLATE,
+        };
+        for (creator_template, hovered) in [(Some(2), false), (Some(1), true), (None, true)] {
+            let mut world = unit_pick_world();
+            let chest = object_at(&mut world, 20, Vec3::ZERO);
+            world.entity_mut(chest).insert(ObjectStore(
+                benilla_protocol::ObjectFields::from_pairs(&[
+                    (FIELD_GAMEOBJECT_BYTES_1, 3 << 8),
+                    (FIELD_GAMEOBJECT_FACTION, 1),
+                    (FIELD_GAMEOBJECT_CREATED_BY, 30),
+                ]),
+            ));
+            if let Some(template) = creator_template {
+                let fields = [
+                    (FIELD_OBJECT_TYPE, 0x9),
+                    (FIELD_UNIT_FACTIONTEMPLATE, template),
+                ];
+                let creator = world
+                    .spawn(ObjectStore(benilla_protocol::ObjectFields::from_pairs(
+                        &fields,
+                    )))
+                    .id();
+                world
+                    .resource_mut::<benilla_session::net::GuidIndex>()
+                    .0
+                    .insert(30, creator);
+            }
+            let (_, go) = both_picks(&mut world);
+            assert_eq!(go.target, hovered.then_some(chest), "{creator_template:?}");
+        }
+    }
+
     /// A unit and a GameObject on one ray: the one pick (`0x4f9550`) names the nearer alone, so
     /// one reading is set and the other empty.
     #[test]
@@ -2988,7 +2991,7 @@ mod tests {
             (benilla_protocol::field::FIELD_UNIT_CREATEDBY + 1, 0),
         ]));
         let pet = unit_at(&mut world, 77, 5.0, pet_store);
-        world.insert_resource(crate::ui_pet::PetList(vec![77]));
+        world.insert_resource(crate::windows::pet::PetList(vec![77]));
         let (hovered, _) = both_picks(&mut world);
         assert_eq!(hovered.target, Some(pet), "own pet passes 0x71a390");
         let chest = object_at(&mut world, 20, Vec3::ZERO);
@@ -3015,7 +3018,7 @@ mod tests {
             attributes_ex6: 0x0100_0000,
             ..Default::default()
         };
-        let mut spells = crate::ui_action::Spells::empty_for_tests();
+        let mut spells = crate::windows::action::Spells::empty_for_tests();
         spells.catalog =
             benilla_formats::SpellCatalog::from_displays([(fx::RESURRECTION, def)].into());
         world.insert_resource(spells);
@@ -3090,11 +3093,9 @@ mod tests {
     /// about the model's origin.
     fn sphere_of(radius: f32) -> ModelAnimations {
         ModelAnimations {
-            graph: Handle::default(),
             clips: vec![benilla_assets::AnimClip {
                 anim_id: 0,
                 seq_index: 0,
-                node: bevy::animation::graph::AnimationNodeIndex::new(1),
                 looping: true,
                 duration: 1.0,
                 move_speed: 0.0,
@@ -3104,13 +3105,11 @@ mod tests {
                 bounds_min: Vec3::ZERO,
                 bounds_max: Vec3::ZERO,
                 events: Vec::new().into(),
-                arm_nodes: None,
-                upper_node: None,
                 frequency: 0,
                 replay: (0, 0),
                 poses_bones: false,
+                outgoing_clamps: false,
             }],
-            hand_close: [None, None],
             playable_animation_lookup: Vec::new(),
             animation_lookup: Vec::new(),
             global_bones: Vec::new(),
@@ -3216,23 +3215,23 @@ mod tests {
         assert_eq!(world.resource::<HoveredObject>().target, Some(chest));
     }
 
-    /// Static GameObjects without `ModelAnimations` carry [`crate::entities::IdleSeqBounds`] and
-    /// still run the `0x81cff0` sphere test: a zero-radius idle drops the object, a bounded idle
-    /// on the ray picks it, and a bounded idle off the ray drops it.
+    /// Static GameObjects without `ModelAnimations` carry [`crate::units::entities::IdleSeqBounds`]
+    /// and still run the `0x81cff0` sphere test: a zero-radius idle drops the object, a bounded
+    /// idle on the ray picks it, and a bounded idle off the ray drops it.
     #[test]
     fn a_static_gameobject_without_model_animations_checks_idle_seq_bounds() {
         let mut world = unit_pick_world();
         let unbounded = object_at(&mut world, 20, Vec3::new(0.0, 0.0, 5.0));
         world
             .entity_mut(unbounded)
-            .insert(crate::entities::IdleSeqBounds {
+            .insert(crate::units::entities::IdleSeqBounds {
                 center: Vec3::ZERO,
                 radius: 0.0,
             });
         let behind = object_at(&mut world, 21, Vec3::ZERO);
         world
             .entity_mut(behind)
-            .insert(crate::entities::IdleSeqBounds {
+            .insert(crate::units::entities::IdleSeqBounds {
                 center: Vec3::ZERO,
                 radius: 2.0,
             });
@@ -3247,7 +3246,7 @@ mod tests {
         let missed = object_at(&mut world, 22, Vec3::ZERO);
         world
             .entity_mut(missed)
-            .insert(crate::entities::IdleSeqBounds {
+            .insert(crate::units::entities::IdleSeqBounds {
                 center: Vec3::new(5.0, 0.0, 0.0),
                 radius: 0.5,
             });
@@ -3369,7 +3368,7 @@ mod tests {
         app.world_mut().entity_mut(mount).remove::<Guid>();
         app.world_mut()
             .entity_mut(rider)
-            .insert(crate::entities::mount::MountChild(mount));
+            .insert(crate::units::entities::mount::MountChild(mount));
 
         // Make the rider's sequence unbounded: the mount still picks the rider unit.
         app.world_mut()
@@ -3462,7 +3461,7 @@ mod tests {
             dead_creature(super::super::cursor_mode::UNIT_FLAG_SKINNABLE, 0),
         );
         object_at(&mut world, 20, Vec3::ZERO);
-        let mut learned = crate::ui_action::LearnedAbilities::default();
+        let mut learned = crate::windows::action::LearnedAbilities::default();
         learned.skinning[0] = Some(8613); // Skinning
         world.insert_resource(learned);
         assert_eq!(
@@ -3554,7 +3553,7 @@ mod tests {
         let mut data = [0i32; 24];
         data[8] = 42;
         world
-            .resource_mut::<crate::go_templates::GameObjectTemplates>()
+            .resource_mut::<crate::game_world::go_templates::GameObjectTemplates>()
             .insert(1, 3, 0, "Quest Chest".into(), &data);
         let behind = object_at(&mut world, 20, Vec3::ZERO);
 
@@ -3646,7 +3645,7 @@ mod tests {
             effect_misc_value: [1, 0, 0], // LockType 1 = Pick Lock
             ..Default::default()
         };
-        let mut spells = crate::ui_action::Spells::empty_for_tests();
+        let mut spells = crate::windows::action::Spells::empty_for_tests();
         spells.catalog = benilla_formats::SpellCatalog::from_displays([(PICK_LOCK, def)].into());
         world.insert_resource(spells);
 
@@ -3664,12 +3663,12 @@ mod tests {
             skill: 0,
             action: 0,
         };
-        world.insert_resource(crate::go_templates::Locks(LockCatalog::from_rows([
-            (10, locked_slots),
-            (20, mine_slots),
-        ])));
+        world.insert_resource(crate::game_world::go_templates::Locks(
+            LockCatalog::from_rows([(10, locked_slots), (20, mine_slots)]),
+        ));
 
-        let mut templates = world.resource_mut::<crate::go_templates::GameObjectTemplates>();
+        let mut templates =
+            world.resource_mut::<crate::game_world::go_templates::GameObjectTemplates>();
         let mut mine_data = [0i32; 24];
         mine_data[0] = 20;
         templates.insert(1, 3, 0, "Copper Vein".into(), &mine_data);
@@ -3728,7 +3727,7 @@ mod tests {
         // Once the chest opens (`GoAnim` state 0 = ACTIVE), action 1 no longer applies (`0x70ef90`).
         world
             .entity_mut(chest)
-            .insert(crate::go_anim::GoAnim::seen_in(0));
+            .insert(crate::game_world::go_anim::GoAnim::seen_in(0));
         world.run_system_cached(track_go_pick_groups).ok();
         world.run_system_cached(update_hover).expect("hover runs");
         assert_eq!(

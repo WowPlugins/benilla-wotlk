@@ -57,6 +57,9 @@ pub(crate) fn glide() -> Tween {
 /// [`glide`]'s ramp, just under one 60 fps frame.
 const GLIDE_MS: u64 = 15;
 
+/// The length of [`declick`].
+pub(crate) const DECLICK_MS: u64 = GLIDE_MS;
+
 /// The de-click fade for a force-stop; it survives dropping the handle.
 pub(crate) fn declick() -> Tween {
     glide()
@@ -113,13 +116,37 @@ pub(crate) struct Mixer {
 impl Mixer {
     /// Open `device` (`None` is the system default); without one the caller runs silent.
     pub(crate) fn new(probe_dir: Option<&Path>, device: Option<String>) -> Result<Self> {
-        // The tap's WAV header and the limiter's delay line are sized at build time.
-        let sample_rate = output::probe_sample_rate();
-        let backend_settings = OutputSettings {
+        let settings = OutputSettings {
             mix_ahead_ms: mix_ahead_ms(),
             device_buffer_frames: io_buffer_frames(),
             device,
         };
+        // The tap's WAV header and the limiter's delay line are sized at build time.
+        Self::open(probe_dir, settings, output::probe_sample_rate())
+    }
+
+    /// A mixer on no device, which a test renders by hand ([`Self::render`]).
+    #[cfg(test)]
+    pub(super) fn without_device() -> Self {
+        let device = Some(output::NO_DEVICE.to_owned());
+        let settings = OutputSettings {
+            device,
+            ..Default::default()
+        };
+        Self::open(None, settings, None).expect("no device to fail")
+    }
+
+    /// Mix `secs` of sound into nowhere.
+    #[cfg(test)]
+    pub(super) fn render(&mut self, secs: f32) {
+        self.manager.backend_mut().render(secs);
+    }
+
+    fn open(
+        probe_dir: Option<&Path>,
+        backend_settings: OutputSettings,
+        sample_rate: Option<u32>,
+    ) -> Result<Self> {
         let level = Arc::new(MixLevel::default());
         let limiter_on = Arc::new(AtomicBool::new(true));
         let MainChain {
@@ -419,7 +446,7 @@ struct MainChain {
 /// `SoundBufferSize`, the mix-ahead in ms, read once from the stored config at sound init, as
 /// the reference reads it.
 fn mix_ahead_ms() -> u32 {
-    crate::cvars::boot_cvar("SoundBufferSize")
+    crate::host::cvars::boot_cvar("SoundBufferSize")
         .and_then(|v| v.trim().parse::<f64>().ok())
         .filter(|ms| ms.is_finite())
         .map_or(output::MIX_AHEAD_MS, |ms| {
@@ -519,6 +546,14 @@ pub(crate) fn set_track_position(track: &mut SpatialTrackHandle, pos: Vec3) {
         snap(),
     );
 }
+
+/// How far a 3D voice pans: 0 is 2D, 1 the backend's own strength.
+pub(crate) fn set_track_pan(track: &mut SpatialTrackHandle, pan: f32) {
+    track.set_spatialization_strength(SPATIAL_STRENGTH * pan, glide());
+}
+
+/// The backend's own spatialization strength.
+const SPATIAL_STRENGTH: f32 = 0.75;
 
 /// EAX listener properties to Freeverb `(feedback, damping, wet level)`, as
 /// [`Mixer::set_reverb`] documents.
@@ -1764,6 +1799,87 @@ pub(super) mod tests {
             ..Default::default()
         })
         .expect("mock backend")
+    }
+
+    /// [`mock_manager`] with a meter: the bits of the mix's last left sample.
+    pub(in crate::sound) fn metered_manager() -> (
+        AudioManager<kira::backend::mock::MockBackend>,
+        std::sync::Arc<std::sync::atomic::AtomicU32>,
+    ) {
+        use kira::effect::{Effect, EffectBuilder};
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::Arc;
+
+        struct Last(Arc<AtomicU32>);
+        impl EffectBuilder for Last {
+            type Handle = ();
+            fn build(self) -> (Box<dyn Effect>, ()) {
+                (Box::new(self), ())
+            }
+        }
+        impl Effect for Last {
+            fn process(&mut self, input: &mut [kira::Frame], _dt: f64, _info: &kira::info::Info) {
+                let last = input.last().map_or(0.0, |f| f.left);
+                self.0.store(last.to_bits(), Ordering::Relaxed);
+            }
+        }
+
+        let last = Arc::new(AtomicU32::new(0));
+        let mut main = kira::track::MainTrackBuilder::new();
+        main.add_effect(Last(last.clone()));
+        let manager = AudioManager::new(AudioManagerSettings {
+            backend_settings: kira::backend::mock::MockBackendSettings {
+                sample_rate: 44_100,
+            },
+            main_track_builder: main,
+            ..Default::default()
+        })
+        .expect("mock backend");
+        (manager, last)
+    }
+
+    /// Fades step one level at a constant rate (`0x87a43c`, `0x87a4d4`); a new one only turns it.
+    #[test]
+    fn a_fade_steps_one_linear_level_at_its_own_rate() {
+        use kira::sound::PlaybackState::{Paused, Playing};
+        use std::sync::atomic::Ordering;
+
+        let (mut manager, last) = metered_manager();
+        // Chunks of 128 frames: 344.5 a second.
+        let wav = pcm16_wav(22_050, 2, 4, 22_050, |_| 8_000);
+        let data = sfx_from_bytes(wav).expect("decodes").loop_region(..);
+        let mut h = manager.play(data.fade_in_tween(fade(1000))).expect("plays");
+        let mut run = |chunks: usize| {
+            for _ in 0..chunks {
+                manager.backend_mut().on_start_processing();
+                manager.backend_mut().process();
+            }
+            f32::from_bits(last.load(Ordering::Relaxed))
+        };
+        let at_04 = run(138);
+        h.pause(fade(1000));
+        let mut out = 0;
+        while h.state() != Paused && out < 1000 {
+            run(1);
+            out += 1;
+        }
+        assert!((130..150).contains(&out), "0.4 s out from 40 %: {out}");
+
+        h.resume(fade(1000));
+        run(355);
+        assert_eq!(h.state(), Playing);
+        let full = run(1);
+        assert!((at_04 / full - 0.4).abs() < 0.02, "{at_04} of {full}");
+        h.pause(fade(1000));
+        let half = run(172);
+        assert!((half / full - 0.5).abs() < 0.02, "{half} of {full}");
+        h.pause(fade(1000));
+        let mut out = 0;
+        while h.state() != Paused && out < 1000 {
+            run(1);
+            out += 1;
+        }
+        assert!((165..182).contains(&out), "the fade kept its course: {out}");
     }
 
     /// A stream that runs out of packets before the length its container reported stops there.

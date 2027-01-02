@@ -25,7 +25,9 @@ use crate::view::WorldCamera;
 ///   0 light_ambient (w=the character ambient, a unit's ambient multiplier) · 1 light_diffuse
 ///   (w=clamp on) · 2 light_sun ·
 ///   3 light_spec (w=terrain shininess 20) · 4 fog_color (w=enable) ·
-///   5 fog_params (x=start y=end z=cutoff w=farclip) · 6-11 unused · 12 shadow_mode (w=mode 5) ·
+///   5 fog_params (x=start y=end z=cutoff w=farclip) ·
+///   6-9 the ground layers' slides (`GroundSlide`), read by `terrain`, 0 with no sliding layer
+///      resident · 10-11 unused · 12 shadow_mode (w=mode 5) ·
 ///   13-14 water river {shallow,deep} (w=alpha) · 15-16 water ocean (the same) ·
 ///   17 grade: `.x` the SIDN night fraction ·
 ///   18 wmo_fog_color · 19 wmo_fog_params (x=start y=end): the interior fog triple, read by
@@ -71,6 +73,15 @@ pub fn commit_raw(rgb: [f32; 3]) -> [f32; 3] {
     rgb.map(|c| c.max(0.0))
 }
 
+/// A point light's committed colour: dividing by 4π undoes the spawn's premultiply, so it is the
+/// authored `colour × intensity`, committed raw ([`commit_raw`]). The packed table and the WMO
+/// groups' lamps ([`super::group_lamps`]) both upload it.
+pub(super) fn point_rgb(pl: &WorldPointLight) -> [f32; 3] {
+    let c = pl.color;
+    let s = pl.intensity / (4.0 * std::f32::consts::PI);
+    commit_raw([c[0] * s, c[1] * s, c[2] * s])
+}
+
 /// Capacity of the point-light table, fixed in the WGSL mirror structs (keep in sync); past it
 /// [`build_light_data`] keeps the lights nearest the camera.
 pub(super) const MAX_POINT_LIGHTS: usize = 256;
@@ -85,7 +96,8 @@ const POINT_PACK_RADIUS: f32 = 300.0;
 #[derive(Component, Clone)]
 #[require(LightDrawn)]
 pub struct LightOwner {
-    pub(crate) fade: crate::particles::EmitterFade,
+    /// `None` for a model on a GameObject, whose lights take no distance fade of their own.
+    pub(crate) fade: Option<crate::particles::EmitterFade>,
     /// The placement's anim or cull root, a new one at each wake; `None` while the placement sleeps
     /// past its fade distance, where 12340 links no model (`0x7999bc`, `0x791daf`).
     pub(crate) root: Option<Entity>,
@@ -94,9 +106,26 @@ pub struct LightOwner {
 impl LightOwner {
     /// The owner of a placed map or WMO doodad's lights.
     pub(crate) fn placed(fade: crate::particles::EmitterFade, root: Option<Entity>) -> Self {
-        Self { fade, root }
+        Self {
+            fade: Some(fade),
+            root,
+        }
+    }
+
+    /// The owner of the lights of a model a moving object carries, whose culls judge `root`.
+    pub fn carried(root: Entity) -> Self {
+        Self {
+            fade: None,
+            root: Some(root),
+        }
     }
 }
+
+/// An M2 light's index in its model's light table. A model's update re-files its lights in the
+/// scene's lamp grid in this order (`0x828a90`-`0x828bae`, `0x835690` at `0x828af4`), so it orders
+/// the lamps of one model in a cell ([`crate::lighting::group_lamps`]).
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModelLightIndex(pub u16);
 
 /// Whether a gated light's owner ([`LightOwner`]) is in this frame's scene. The
 /// reference links an M2's lights into its scene light table in the model's update, run for each
@@ -163,11 +192,14 @@ pub struct SharedLightBuffer(pub Buffer);
 pub(super) fn register(app: &mut App) {
     app.init_resource::<WowLightData>()
         .init_resource::<super::prop_probes::PropProbeExtract>()
+        .init_resource::<super::group_lamps::GroupLamps>()
+        .init_resource::<super::group_lamps::GroupLampExtract>()
+        .add_plugins(ExtractResourcePlugin::<super::group_lamps::GroupLampExtract>::default())
         .add_plugins(ExtractResourcePlugin::<WowLightData>::default())
         .add_plugins(ExtractResourcePlugin::<SharedLightBuffer>::default())
         .add_plugins(ExtractResourcePlugin::<super::prop_probes::PropProbeExtract>::default())
-        // After transform propagation: a carried light (a torch in a hand) is a child of a moving
-        // joint, so its `GlobalTransform` is this frame's only once `Propagate` has run.
+        // After the animate: a carried light (a torch in a hand) hangs on a moving bone, so its
+        // `GlobalTransform` is this frame's only once that has run.
         .add_systems(
             PostUpdate,
             (mark_drawn_lights, build_light_data)
@@ -176,6 +208,16 @@ pub(super) fn register(app: &mut App) {
                 .in_set(crate::schedule::WorldWork::Render)
                 .after(bevy::transform::TransformSystems::Propagate)
                 .after(super::update_time_lighting),
+        )
+        // The WMO groups' lamps (`0x7964a0`): once the lights are this frame's and marked, and
+        // the retained pass has baked its regions and claimed their slots. The entity path's
+        // batches take their slots as they spawn (`WmoLampSlot::for_batch`).
+        .add_systems(
+            PostUpdate,
+            super::group_lamps::pick_group_lamps
+                .in_set(crate::schedule::WorldWork::Render)
+                .after(mark_drawn_lights)
+                .after(crate::static_gx::StaticGxBake),
         )
         // After the spawners (PostUpdate): publish the probe table for extraction on change.
         .add_systems(
@@ -187,7 +229,11 @@ pub(super) fn register(app: &mut App) {
     if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
         render_app.add_systems(
             Render,
-            (upload_light, super::prop_probes::upload_prop_probes)
+            (
+                upload_light,
+                super::prop_probes::upload_prop_probes,
+                super::group_lamps::upload_group_lamps,
+            )
                 .in_set(RenderSystems::PrepareResources),
         );
     }
@@ -205,12 +251,14 @@ pub fn new_shared_light_buffer(device: &RenderDevice) -> SharedLightBuffer {
 }
 
 /// The shared light buffer's full size: the per-frame blob ([`LIGHT_HEADER_ROWS`] rows and the
-/// point table), the interior-prop probe region and the skin-palette regions. Every buffer bound
+/// point table), the interior-prop probe region, the WMO groups' lamp region and the skin-palette
+/// regions. Every buffer bound
 /// as `wow_light` must be this big: wgpu validates the bound size against `wow_model.wgsl`'s
 /// whole layout at each draw.
 pub fn light_blob_bytes() -> u64 {
     per_frame_blob_bytes()
         + (PROBE_ROWS * MAX_PROP_PROBES * 16) as u64
+        + super::group_lamps::region_bytes()
         + crate::rig_palette::palette_regions_bytes()
 }
 
@@ -237,6 +285,8 @@ fn build_light_data(
         Option<&LightDrawn>,
         Option<&crate::doodad_anim::LightAnimClock>,
     )>,
+    sliding: Query<(), With<crate::terrain_stream::SlidingGround>>,
+    mut slide: Local<super::ground_slide::GroundSlide>,
     mut data: ResMut<WowLightData>,
     time: Res<Time>,
     mut last_dump: Local<f64>,
@@ -275,6 +325,14 @@ fn build_light_data(
         if terrain.specular { 1.0 } else { 0.0 }, // 19.z Terrain Highlights
         if terrain.low_mip { 1.0 } else { 0.0 },  // 19.w Terrain Texture Low's half-size maps
     ];
+    // Rows 6-9: the ground layers' slides. They move every frame, so they are packed only where a
+    // layer reads them; elsewhere the blob can still stand unchanged.
+    if !crate::dev_state::deterministic_run() {
+        slide.advance(time.delta_secs());
+    }
+    if !sliding.is_empty() {
+        rows[6..10].copy_from_slice(&slide.rows());
+    }
     // Rows 0-2: the model-light core.
     pack_model_core_rows(rows, l.ambient, l.diffuse, l.sun_dir);
     // Row 0 `.w`: the factor on a unit's ambient (`0x7c1968`); off-world blobs keep the 1.
@@ -301,12 +359,7 @@ fn build_light_data(
         .filter_map(|(pl, gt, ..)| {
             let p = gt.translation();
             let d2 = p.distance_squared(cam_pos);
-            (d2 < POINT_PACK_RADIUS * POINT_PACK_RADIUS).then(|| {
-                let c = pl.color;
-                let s = pl.intensity / (4.0 * std::f32::consts::PI);
-                let rgb = commit_raw([c[0] * s, c[1] * s, c[2] * s]);
-                (d2, p, pl.range, rgb)
-            })
+            (d2 < POINT_PACK_RADIUS * POINT_PACK_RADIUS).then(|| (d2, p, pl.range, point_rgb(pl)))
         })
         .collect();
     pts.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -458,6 +511,40 @@ mod tests {
         assert!((rgb[2] - 0.4).abs() < 1e-4, "blue commits raw: {rgb:?}");
     }
 
+    /// The slides run on whether a sliding layer is there or not, and are packed only while a tile
+    /// with one is: without it their rows stay 0, so they alone never make the blob change.
+    #[test]
+    fn the_slides_are_packed_while_a_sliding_tile_is_resident() {
+        let mut app = App::new();
+        app.init_resource::<WowLighting>()
+            .init_resource::<crate::dev_state::DebugState>()
+            .init_resource::<crate::view::ViewDistance>()
+            .init_resource::<WowLightData>()
+            .init_resource::<Time>()
+            .add_systems(Update, build_light_data);
+        let second = |app: &mut App| {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_secs(1));
+            app.update();
+            let rows = app.world().resource::<WowLightData>().0.rows;
+            [rows[6], rows[7], rows[8], rows[9]]
+        };
+        assert_eq!(second(&mut app), [[0.0; 4]; 4], "no sliding tile");
+        let tile = app
+            .world_mut()
+            .spawn(crate::terrain_stream::SlidingGround)
+            .id();
+        // Direction 0 moves the picture north, at 0.125 / 0.24 repeats a second.
+        let north = second(&mut app)[0][1];
+        assert!((north - 2.0 * 0.520_833).abs() < 1e-4, "2 s in: {north}");
+        app.world_mut().despawn(tile);
+        assert_eq!(second(&mut app), [[0.0; 4]; 4], "the tile left");
+        app.world_mut().spawn(crate::terrain_stream::SlidingGround);
+        let north = second(&mut app)[0][1];
+        assert!((north - 4.0 * 0.520_833).abs() < 1e-4, "4 s in: {north}");
+    }
+
     /// A placed model's light is in the table only in the frames its model is drawn.
     #[test]
     fn a_model_light_is_in_the_table_while_its_model_is_drawn() {
@@ -537,5 +624,77 @@ mod tests {
             .entity_mut(root)
             .insert(crate::scene_list::SceneAnimLinked(true));
         assert_eq!(drawn(&mut app), [true, false], "linked again");
+    }
+
+    /// The effect lane takes its fog rate from the scene's light, as 12340's M2 material state
+    /// hands the fog setter the rate of the model's light (`[light+0xb4]`, `0x81fd15` →
+    /// `0x873210`): the packer puts the scene rate in row 20 `.z`, and `wow_effect.wgsl`'s
+    /// `effect_fog` reads it there. The packed bytes are read at the offset naga lays the shipped
+    /// struct's field at, by the lane `effect_fog` names, so a shifted prefix, another row or the
+    /// interior rate beside it fails.
+    #[test]
+    fn the_effect_lane_reads_the_scene_fog_rate_where_the_packer_puts_it() {
+        let mut app = App::new();
+        app.init_resource::<WowLighting>()
+            .init_resource::<crate::dev_state::DebugState>()
+            .init_resource::<crate::view::ViewDistance>()
+            .init_resource::<WowLightData>()
+            .init_resource::<Time>()
+            .add_systems(Update, build_light_data);
+        {
+            let mut l = app.world_mut().resource_mut::<WowLighting>();
+            l.fog_start = 100.0;
+            l.fog_end = 300.0;
+            l.fog_rate = 2.5;
+            l.wmo_fog_start = 20.0;
+            l.wmo_fog_end = 60.0;
+            l.wmo_fog_rate = 7.0;
+        }
+        app.update();
+        let data = app.world().resource::<WowLightData>().0;
+        let bytes: &[u8] = bytemuck::bytes_of(&data);
+
+        let src = include_str!("../shaders/wow_effect.wgsl").replace('\r', "");
+        // The lane `effect_fog` reads the rate from.
+        let body = &src[src.find("fn effect_fog(").expect("effect_fog")..];
+        let body = &body[..body.find("\n}").expect("its end")];
+        let read = "wow_light.point_count.";
+        let at = body
+            .find(read)
+            .expect("effect_fog reads the rate from point_count")
+            + read.len();
+        let lane = match &body[at..at + 1] {
+            "x" => 0,
+            "y" => 1,
+            "z" => 2,
+            "w" => 3,
+            other => panic!("not a lane: {other}"),
+        };
+        // Where naga lays `point_count` in the shipped struct.
+        let decl = &src[src.find("struct WowLight {").expect("the struct")..];
+        let decl = &decl[..decl.find("};").expect("its end") + 2];
+        let module = wgpu::naga::front::wgsl::parse_str(&format!(
+            "{decl}\n@group(0) @binding(0) var<storage, read> wow_light: WowLight;\n"
+        ))
+        .expect("the struct parses");
+        let offset = module
+            .types
+            .iter()
+            .find_map(|(_, ty)| match &ty.inner {
+                wgpu::naga::TypeInner::Struct { members, .. }
+                    if ty.name.as_deref() == Some("WowLight") =>
+                {
+                    members
+                        .iter()
+                        .find(|m| m.name.as_deref() == Some("point_count"))
+                        .map(|m| m.offset as usize)
+                }
+                _ => None,
+            })
+            .expect("WowLight.point_count");
+        assert_eq!(offset, 20 * 16, "point_count is row 20");
+        let at = offset + 4 * lane;
+        let rate = f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        assert_eq!(rate, 2.5, "the effect lane reads the scene fog's rate");
     }
 }

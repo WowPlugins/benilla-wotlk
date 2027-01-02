@@ -266,8 +266,43 @@ fn hit_rect_insets_default_to_zero() {
     assert!(s.errors().is_empty(), "{:?}", s.errors());
 }
 
+/// The wheel walk asks each wheel frame under the pointer from the top down and stops at the first
+/// whose `OnMouseWheel` runs (`0x494915`, `0x48fdb0`): never an ancestor that does not lie under
+/// the pointer, and never a frame out of the wheel list.
 #[test]
-fn the_mouse_wheel_flag_round_trips_and_the_scrolling_kinds_are_born_enabled() {
+fn a_wheel_notch_passes_a_scriptless_frame_to_the_next_one_under_the_pointer() {
+    let mut s = script();
+    s.set_screen_size(800.0, 600.0);
+    s.run(
+        r#"
+        ran = ""
+        function box(name, parent, strata, x)
+            local f = CreateFrame("Frame", name, parent)
+            f:SetPoint("BOTTOMLEFT", nil, "BOTTOMLEFT", x, 0) f:SetWidth(100) f:SetHeight(100)
+            f:SetFrameStrata(strata)
+            f:EnableMouseWheel(true)
+            return f
+        end
+        function log(self) ran = ran .. self:GetName() end
+        box("Below", nil, "LOW", 0):SetScript("OnMouseWheel", log)
+        box("Owner", nil, "MEDIUM", 300):SetScript("OnMouseWheel", log)
+        box("Child", Owner, "HIGH", 0)
+        local off = box("Off", nil, "HIGH", 0)
+        off:SetScript("OnMouseWheel", log) off:EnableMouseWheel(false)
+    "#,
+    )
+    .unwrap();
+    s.resolve();
+    assert!(!s.mouse_wheel(50.0, 50.0, 1.0), "no world frame took it");
+    assert_eq!(s.eval::<String>("return ran").unwrap(), "Below");
+    s.run(r#"ran = "" Child:SetScript("OnMouseWheel", log)"#)
+        .unwrap();
+    s.mouse_wheel(50.0, 50.0, 1.0);
+    assert_eq!(s.eval::<String>("return ran").unwrap(), "Child");
+}
+
+#[test]
+fn the_mouse_wheel_flag_round_trips_and_the_scrolling_kinds_are_born_without_it() {
     let s = script();
     s.run(
         r#"
@@ -278,15 +313,30 @@ fn the_mouse_wheel_flag_round_trips_and_the_scrolling_kinds_are_born_enabled() {
     )
     .unwrap();
 
-    // A plain frame is born wheel-disabled, as in the reference; the two scrolling kinds' own
-    // constructors enable it.
-    assert!(!s
-        .eval::<bool>("return Plain:IsMouseWheelEnabled()")
-        .unwrap());
-    assert!(s
-        .eval::<bool>("return Scroll:IsMouseWheelEnabled()")
-        .unwrap());
-    assert!(s.eval::<bool>("return Msg:IsMouseWheelEnabled()").unwrap());
+    // Only the world frame is born with the wheel (`0x4fada3`), and a Lua `SetScript` does not
+    // give it.
+    s.run(
+        r#"
+        Scroll:SetScript("OnMouseWheel", function() end)
+        Msg:SetScript("OnMouseWheel", function() end)
+    "#,
+    )
+    .unwrap();
+    for name in ["Plain", "Scroll", "Msg"] {
+        assert!(
+            !s.eval::<bool>(&format!("return {name}:IsMouseWheelEnabled()"))
+                .unwrap(),
+            "{name}"
+        );
+    }
+    for name in ["Scroll", "Msg"] {
+        s.run(&format!("{name}:EnableMouseWheel(true)")).unwrap();
+        assert!(
+            s.eval::<bool>(&format!("return {name}:IsMouseWheelEnabled()"))
+                .unwrap(),
+            "{name}"
+        );
+    }
 
     s.run("Plain:EnableMouseWheel(true)").unwrap();
     assert!(s
@@ -603,6 +653,42 @@ fn a_pointer_crossing_a_link_span_fires_enter_then_leave() {
         s.eval::<String>("return table.concat(seen, ',')").unwrap(),
         "in item:1,out [One]"
     );
+}
+
+/// While one of an HTML frame's hyperlink scripts runs, its `SetText` does nothing and the page
+/// stands (`0x96d905`); after it, `SetText` replaces the page.
+#[test]
+fn an_html_frames_link_script_cannot_replace_its_page() {
+    let mut s = script();
+    s.set_screen_size(800.0, 600.0);
+    s.run(
+        r#"
+        ran = {}
+        F = CreateFrame("SimpleHTML", "Page", UIParent)
+        F:SetPoint("BOTTOMLEFT", 0, 0); F:SetWidth(100); F:SetHeight(100); F:EnableMouse(true)
+        F:SetText("first")
+        for _, n in ipairs({ "Enter", "Click", "Leave" }) do
+            F:SetScript("OnHyperlink" .. n, function(self) ran[#ran + 1] = n; self:SetText(n) end)
+        end
+    "#,
+    )
+    .unwrap();
+    s.resolve();
+    let h = s.model_ref().arena.lookup("Page").unwrap();
+    let rect = crate::layout::Rect::new(10.0, 10.0, 20.0, 20.0);
+    s.set_link_spans(vec![(h, rect, "item:1".into(), "[One]".into())]);
+    s.mouse_move(15.0, 15.0);
+    s.mouse_button(15.0, 15.0, "LeftButton", true);
+    s.mouse_button(15.0, 15.0, "LeftButton", false);
+    s.mouse_move(50.0, 50.0);
+    let page = "return (F:GetRegions()):GetText()";
+    assert_eq!(
+        s.eval::<String>("return table.concat(ran, ',')").unwrap(),
+        "Enter,Click,Leave"
+    );
+    assert_eq!(s.eval::<String>(page).unwrap(), "first");
+    s.run(r#"F:SetText("second")"#).unwrap();
+    assert_eq!(s.eval::<String>(page).unwrap(), "second");
 }
 
 /// Script names nothing fires still raise, each on the type that carries it; a name leaves this
@@ -1286,4 +1372,36 @@ fn a_disabled_button_keeps_its_highlight_layer_dark() {
     s.run("F:Enable()").unwrap();
     assert_eq!(lit(&mut s), LIT, "and an enable lights it");
     assert!(s.errors().is_empty(), "{:?}", s.errors());
+}
+
+/// `EnableMouse`, `EnableKeyboard`, `EnableMouseWheel` and `EnableJoystick` read their argument
+/// through `0x815500` with default 1, so no argument enables and `nil`, `0` and `"off"` disable.
+#[test]
+fn the_enable_verbs_read_their_argument_with_default_on() {
+    let s = script();
+    s.run(
+        r#"
+        local f = CreateFrame("Frame")
+        for _, kind in ipairs({ "Mouse", "Keyboard", "MouseWheel", "Joystick" }) do
+            local enable, is = f["Enable" .. kind], f["Is" .. kind .. "Enabled"]
+            local function check(what, want, ...)
+                -- From the opposite state, so a call that does nothing fails.
+                enable(f, not want)
+                enable(f, ...)
+                assert(is(f) == (want and 1 or nil), "Enable" .. kind .. "(" .. what .. ")")
+            end
+            check("", true)
+            check("nil", false, nil)
+            check("0", false, 0)
+            check("1", true, 1)
+            check('"0"', false, "0")
+            check('"off"', false, "off")
+            check('"on"', true, "on")
+            check("true", true, true)
+            check("false", false, false)
+            check("{}", true, {})
+        end
+    "#,
+    )
+    .unwrap();
 }

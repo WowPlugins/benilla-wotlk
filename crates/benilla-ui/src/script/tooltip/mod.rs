@@ -12,6 +12,7 @@
 
 use mlua::{Lua, Table, Value};
 
+use super::binding_abi::bool_or_default;
 use super::event;
 use super::object::{frame_handle_of, publish_global};
 use super::region::region_wrapper;
@@ -509,11 +510,6 @@ pub(super) fn set_shown(lua: &Lua, h: FrameHandle, shown: bool) {
     event::set_shown(lua, h, shown);
 }
 
-/// The default line colour, gold `0xffffd200`. The zone tooltip's
-/// `AddLine(text, "", 1.0, 1.0, 1.0)` (`Minimap.lua:40`) renders in it: the `""` r-slot drops the
-/// whole colour, and the last `1.0` lands in the wrap slot.
-pub(in crate::script) const DEFAULT_TEXT_GOLD: [f32; 4] = [1.0, 210.0 / 255.0, 0.0, 1.0];
-
 /// The client's duration formatter: days, hours, minutes or seconds by threshold, each dividing by
 /// its own unit. `round_up` ceils every arm but seconds, which truncates, so 61 s reads "2 minutes"
 /// and 3 599 999 ms "60 minutes". The text is the player's own `GlobalStrings.lua` through `get`; a
@@ -547,6 +543,35 @@ pub(in crate::script) fn duration_text(
     Some(template.replacen("%d", &n.to_string(), 1))
 }
 
+/// The item builder's time text (`0x61abf0`) in the `%s` of `key`: the largest two units that are
+/// not zero, each rounded down, joined by `TIME_UNIT_DELIMITER`. Seconds take whatever is left, so
+/// a tail under a second reads 0.
+pub(in crate::script) fn two_unit_text(
+    ms: u32,
+    key: &str,
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    const UNITS: [(&str, u32); 4] = [
+        ("DAYS_ABBR", 86_400_000),
+        ("HOURS_ABBR", 3_600_000),
+        ("MINUTES_ABBR", 60_000),
+        ("SECONDS_ABBR", 1_000),
+    ];
+    let mut left = ms;
+    let mut units = Vec::new();
+    for (unit, unit_ms) in UNITS {
+        if units.len() < 2 && (left >= unit_ms || (unit_ms == 1_000 && left > 0)) {
+            units.push(crate::strings::fill(
+                &get(unit)?,
+                &[(left / unit_ms).into()],
+            ));
+            left %= unit_ms;
+        }
+    }
+    let time = units.join(&get("TIME_UNIT_DELIMITER").unwrap_or_default());
+    Some(crate::strings::fill(&get(key)?, &[(&time).into()]))
+}
+
 /// [`crate::strings::plural`], the `_P1` pick of `GetText(token, gender, n)`. There is no gender:
 /// the formatter passes a literal 0, which the string lookup reads as nil. With neither key present
 /// the lookup yields "", which the line core drops, so no line either way.
@@ -568,23 +593,10 @@ fn color_num(v: Option<&Value>) -> Option<f32> {
     }
 }
 
-/// A wrap flag: nil, false, 0 and the strings "0", "off" and "disabled" are false, anything else
-/// true. The reference reads it with its boolean coercion (`binding_abi::bool_or_default`), where
-/// "false", "no" and 0.5 are false too.
-fn bool_arg(v: Option<&Value>) -> bool {
-    match v {
-        None | Some(Value::Nil) | Some(Value::Boolean(false)) => false,
-        Some(Value::Integer(i)) => *i != 0,
-        Some(Value::Number(n)) => *n != 0.0,
-        Some(Value::String(s)) => !s.to_str().ok().is_some_and(|s| {
-            s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("disabled")
-        }),
-        _ => true,
-    }
-}
-
-/// An `AddLine`-family colour, gated on the r-slot alone (`lua_isnumber`), else
-/// [`DEFAULT_TEXT_GOLD`]; past the gate a non-number g or b reads 0, and alpha is always opaque.
+/// An `AddLine`-family colour, gated on the r-slot alone (`lua_isnumber`), else the default line
+/// colour, the tooltip gold; past the gate a non-number g or b reads 0, and alpha is always opaque.
+/// The zone tooltip's `AddLine(text, "", 1.0, 1.0, 1.0)` (`Minimap.lua:40`) renders in the gold:
+/// the `""` r-slot drops the whole colour, and the last `1.0` lands in the wrap slot.
 fn parse_line_color(r: Option<&Value>, g: Option<&Value>, b: Option<&Value>) -> [f32; 4] {
     match color_num(r) {
         Some(r) => [
@@ -593,16 +605,16 @@ fn parse_line_color(r: Option<&Value>, g: Option<&Value>, b: Option<&Value>) -> 
             color_num(b).unwrap_or(0.0),
             1.0,
         ],
-        None => DEFAULT_TEXT_GOLD,
+        None => super::palette::GOLD,
     }
 }
 
-/// An `AddLine` tail, positional `r, g, b, wrap`; the wrap flag is read whatever the colour gate
-/// decides.
+/// An `AddLine` tail, positional `r, g, b, wrap`; the wrap flag, the boolean argument (`0x815500`,
+/// an absent one off, `0x6203bf`), is read whatever the colour gate decides.
 fn parse_line_tail(args: &[Value]) -> ([f32; 4], bool) {
     (
         parse_line_color(args.first(), args.get(1), args.get(2)),
-        bool_arg(args.get(3)),
+        bool_or_default(args.get(3), false),
     )
 }
 

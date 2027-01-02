@@ -10,8 +10,8 @@ pub(crate) mod prop_light;
 pub use assemble::{spawn_model_entities, SpawnMode, SpawnedModel};
 pub(crate) use dormancy::Sleeper;
 use dormancy::{entity_tail, SceneTag};
-pub use fx::point_light;
-use fx::{emitter_fade, spawn_lights_for};
+use fx::spawn_lights_for;
+pub use fx::{emitter_fade, point_light};
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -22,9 +22,6 @@ use benilla_formats::{world_to_tile, M2Bounds};
 use bevy::camera::primitives::Aabb;
 use bevy::prelude::*;
 
-use crate::collision::{
-    camera_layers, pick_layers, walk_layers, GroundDecalSurface, PickOccluder, WalkGround,
-};
 use crate::doodad_anim::wants_rig;
 use crate::interact::WorldObject;
 use crate::lighting::SharedLightBuffer;
@@ -38,12 +35,7 @@ use crate::wmo_portal::{WmoGroupVis, WmoPortalInstance, WmoRoom};
 use benilla_assets::m2_url;
 use benilla_assets::materials::WowModelMaterial;
 
-use super::collider::{
-    build_collider_task, doodad_bodies_disabled, doodad_hulls_bare, placement_collider_data,
-    PendingCollider,
-};
 use super::merge::{MergeSite, StaticMerge};
-use super::weld::{hull_weld_disabled, HullWelds};
 use super::{
     doodad_ground_shade, ModelHandle, Placements, ShadeResolve, TerrainStreamer,
     COVER_SPAWN_BUDGET, SPAWN_BUDGET,
@@ -60,10 +52,9 @@ type SpawnTables<'w, 's> = (
     ResMut<'w, crate::terrain_stream::StreamActivity>,
     Res<'w, crate::terrain_stream::ViewFocus>,
     ResMut<'w, ModelForms>,
-    ResMut<'w, HullWelds>,
     ResMut<'w, StaticMerge>,
     // `None` only under `WOW_STATIC_GX=0`, when the retained pass is not armed.
-    Option<ResMut<'w, crate::static_gx::StaticGx>>,
+    Option<ResMut<'w, crate::static_gx::StaticGxHandle>>,
     // The eye the dormant placements wake and sleep by, and where they were last judged from.
     Query<'w, 's, &'static GlobalTransform, With<crate::view::WorldCamera>>,
     Local<'s, Option<Vec3>>,
@@ -137,7 +128,6 @@ pub(super) fn spawn_loaded_placements(
         mut activity,
         focus,
         mut forms,
-        mut welds,
         mut merge,
         mut staticgx,
         camera,
@@ -344,9 +334,9 @@ pub(super) fn spawn_loaded_placements(
                             SpawnMode::Entities(&s.mask),
                         );
                         if let Some(h) = host.as_ref() {
-                            commands.entity(h.root()).insert(DoodadOrder {
-                                modr: d.modr.clone(),
-                            });
+                            commands
+                                .entity(h.root())
+                                .insert(DoodadOrder::listed(&d.modr));
                         }
                         entity_tail(
                             &mut commands,
@@ -413,8 +403,8 @@ pub(super) fn spawn_loaded_placements(
                     // The placement's one draw-set gate; a map doodad has no instance or rooms.
                     let mut fade = emitter_fade(p.transform, (radius, size, center), None, None);
                     // MDDF flag `0x1` sets the def's flag `0x800` (`0x7beda0`/`0x7beda6`), which
-                    // skips the scene add's feather at alpha 1.0 up to the level's far edge
-                    // (`0x791d65`/`0x791d6a`, `0x791d5a`), where the cull (`0x7999bc`) cuts it.
+                    // skips the scene add's feather at alpha 1.0 (`0x791d65`/`0x791d6a`,
+                    // `0x791d5a`): only its chunk's class cuts it (`0x7999bc`).
                     fade.no_fade = p.mddf_flags & 0x1 != 0;
                     // The pick identity, carried by whichever lane takes a batch.
                     let object = Arc::new(WorldObject {
@@ -503,28 +493,8 @@ pub(super) fn spawn_loaded_placements(
                                 interior_slot: None,
                             }
                         });
-                    // The entity phase above; the hull and lights below stay while it sleeps.
+                    // The entity phase above; the lights below stay while it sleeps.
                     let first_kept = ents.len();
-                    // The collision hull, welded into the owner tile's batch: the body's and the
-                    // camera's, never the mouse pick's, which tests the drawn batches.
-                    if let Some((verts, tris)) = (!doodad_bodies_disabled())
-                        .then(|| placement_collider_data(m.collision.as_ref(), &p.transform))
-                        .flatten()
-                    {
-                        if hull_weld_disabled() {
-                            ents.push(
-                                commands
-                                    .spawn(PendingCollider::new(
-                                        build_collider_task(verts, tris),
-                                        None,
-                                        !doodad_hulls_bare(),
-                                    ))
-                                    .id(),
-                            );
-                        } else {
-                            welds.add_tile(p.owner, verts, tris);
-                        }
-                    }
                     let root = host.as_ref().map(|h| h.root());
                     let first_light = ents.len();
                     spawn_lights_for(
@@ -585,30 +555,12 @@ pub(super) fn spawn_loaded_placements(
                     // its region on it, and the region lives as long as it does.
                     let instance = (has_portals || m.wmo_id != 0).then(|| {
                         commands
-                            .spawn(WmoPortalInstance {
-                                handle: h.clone(),
-                                world_from_local: p.transform.compute_affine(),
-                                name_set: p.name_set,
-                                visible: vec![true; m.group_nav.len()],
-                                // Fogged only once a flood puts the group on the chain.
-                                interior_fog: vec![false; m.group_nav.len()],
-                                liquid_visited: vec![false; m.group_nav.len()],
-                                views: Vec::new(),
-                                // MOGP `groupLiquid`: a room wholly submerged, with no liquid grid.
-                                flooded: m
-                                    .group_nav
-                                    .iter()
-                                    .map(|g| {
-                                        (g.group_liquid != benilla_formats::NO_GROUP_LIQUID)
-                                            .then(|| {
-                                                benilla_formats::LiquidKind::from_nibble(
-                                                    (g.group_liquid & 0xf) as u8,
-                                                )
-                                            })
-                                            .flatten()
-                                    })
-                                    .collect(),
-                            })
+                            .spawn(WmoPortalInstance::placed(
+                                h.clone(),
+                                m,
+                                p.transform.compute_affine(),
+                                p.name_set,
+                            ))
                             .insert((
                                 crate::wmo_portal::WmoPlacementId(unique_id),
                                 crate::wmo_portal::WmoPlacementOrder(p.placement_order),
@@ -685,9 +637,7 @@ pub(super) fn spawn_loaded_placements(
                     // only through a portal window. The tag is unconditional; the camera's own
                     // building is exempted per frame from `CameraInteriorClaim`.
                     for e in &ents {
-                        commands
-                            .entity(*e)
-                            .insert(crate::exterior_cull::ExteriorScene);
+                        commands.entity(*e).insert(crate::wmo_portal::ExteriorScene);
                     }
                     // Tie each group's submeshes (`by_batch` is index-parallel with them) to the
                     // instance. A building the flood cannot narrow keeps every group visible but still
@@ -733,6 +683,7 @@ pub(super) fn spawn_loaded_placements(
                                     instance,
                                     group: gi as u16,
                                 }),
+                                (p.placement_order, gi as u16),
                                 &p.transform,
                                 m.group_bounds.get(gi),
                             ),
@@ -744,9 +695,7 @@ pub(super) fn spawn_loaded_placements(
                         // unconditionally: an instance-less placement is never the camera's room,
                         // so the tag alone is right for it.
                         for &e in &ents[first..] {
-                            commands
-                                .entity(e)
-                                .insert(crate::exterior_cull::ExteriorScene);
+                            commands.entity(e).insert(crate::wmo_portal::ExteriorScene);
                         }
                         if let Some(instance) = p.portal_instance {
                             let groups: Arc<[u16]> = Arc::from([gi as u16].as_slice());
@@ -759,79 +708,6 @@ pub(super) fn spawn_loaded_placements(
                                 });
                             }
                         }
-                    }
-                    // A collider per audience, each on its layer: the reference gathers different
-                    // faces for the body (drops DETAIL), the camera (drops NOCAMCOLLIDE, keeps
-                    // DETAIL), the mouse pick (drops MOPY `0x88` and blended faces, keeps DETAIL)
-                    // and the ground decals (drop MOPY `0x88` alone: the pick's faces and the
-                    // blended rest).
-                    if let Some((verts, tris)) =
-                        placement_collider_data(m.collision.as_ref(), &p.transform)
-                    {
-                        ents.push(
-                            commands
-                                .spawn((
-                                    PendingCollider::new(
-                                        build_collider_task(verts, tris),
-                                        Some(walk_layers()),
-                                        true,
-                                    ),
-                                    // The body's ground, which the conform tilt reads.
-                                    WalkGround,
-                                ))
-                                .id(),
-                        );
-                    }
-                    if let Some((verts, tris)) =
-                        placement_collider_data(m.collision_camera.as_ref(), &p.transform)
-                    {
-                        ents.push(
-                            commands
-                                .spawn(PendingCollider::new(
-                                    build_collider_task(verts, tris),
-                                    Some(camera_layers()),
-                                    true,
-                                ))
-                                .id(),
-                        );
-                    }
-                    // The mouse pick's occluder, on a layer of its own: the world trace passes the
-                    // collision-only and blended faces the body stops on (`PickOccluder`). Its
-                    // faces take the ground decals too, so the reticle drapes where the pick lands.
-                    if let Some((verts, tris)) =
-                        placement_collider_data(m.collision_pick.as_ref(), &p.transform)
-                    {
-                        ents.push(
-                            commands
-                                .spawn((
-                                    PendingCollider::new(
-                                        build_collider_task(verts, tris),
-                                        Some(pick_layers()),
-                                        true,
-                                    ),
-                                    PickOccluder,
-                                    GroundDecalSurface,
-                                ))
-                                .id(),
-                        );
-                    }
-                    // The blended faces the pick passes: a decal receiver alone, on the pick layer,
-                    // which only the pick's trace asks for and its `PickOccluder` test then skips.
-                    if let Some((verts, tris)) =
-                        placement_collider_data(m.collision_decal_blended.as_ref(), &p.transform)
-                    {
-                        ents.push(
-                            commands
-                                .spawn((
-                                    PendingCollider::new(
-                                        build_collider_task(verts, tris),
-                                        Some(pick_layers()),
-                                        true,
-                                    ),
-                                    GroundDecalSurface,
-                                ))
-                                .id(),
-                        );
                     }
                     // The root's MOLT lights are not spawned: 12340 reads the chunk (`0x7d7647`) and
                     // creates no light from it. A building is lit by its lamps' models.
@@ -1019,9 +895,9 @@ pub(super) fn spawn_loaded_placements(
                 );
             }
             if let Some(h) = host.as_ref() {
-                commands.entity(h.root()).insert(DoodadOrder {
-                    modr: d.modr.clone(),
-                });
+                commands
+                    .entity(h.root())
+                    .insert(DoodadOrder::listed(&d.modr));
             }
             *sleeper_epoch += 1;
             d.sleeper =
@@ -1038,29 +914,8 @@ pub(super) fn spawn_loaded_placements(
                     anim_bound,
                     interior_slot,
                 });
-            // The entity phase above; the hull and lights below stay while it sleeps.
+            // The entity phase above; the lights below stay while it sleeps.
             let first_kept = ents.len();
-            // Solid to body and camera iff it has a collision hull, like a map doodad; welded per
-            // placement, as every prop despawns with its building. The mouse pick tests its drawn
-            // batches instead.
-            if let Some((verts, tris)) = (!doodad_bodies_disabled())
-                .then(|| placement_collider_data(m.collision.as_ref(), &d.transform))
-                .flatten()
-            {
-                if hull_weld_disabled() {
-                    ents.push(
-                        commands
-                            .spawn(PendingCollider::new(
-                                build_collider_task(verts, tris),
-                                None,
-                                !doodad_hulls_bare(),
-                            ))
-                            .id(),
-                    );
-                } else {
-                    welds.add_prop(unique_id, verts, tris);
-                }
-            }
             let first_light = ents.len();
             spawn_lights_for(
                 &mut commands,
@@ -1383,8 +1238,6 @@ mod light_tests {
             .init_asset::<Mesh>()
             .init_asset::<Shader>()
             .init_asset::<bevy::mesh::skinning::SkinnedMeshInverseBindposes>()
-            .init_asset::<AnimationClip>()
-            .init_asset::<AnimationGraph>()
             .init_asset::<WowModelMaterial>()
             .init_resource::<Placements>()
             .init_resource::<TerrainStreamer>()
@@ -1395,7 +1248,6 @@ mod light_tests {
             .init_resource::<crate::terrain_stream::StreamActivity>()
             .init_resource::<crate::terrain_stream::ViewFocus>()
             .init_resource::<ModelForms>()
-            .init_resource::<HullWelds>()
             .init_resource::<StaticMerge>();
         benilla_assets::register_asset_loaders(&mut app);
         let (device, _queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor::default());

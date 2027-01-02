@@ -22,6 +22,9 @@
 //! - Interior probe slot (an interior M2 prop or entity: interior material, `model_flags.z` set,
 //!   not a WMO): bits 6..=18 are the probe table slot ([`crate::lighting::PropProbes`]).
 //!   [`probe_bits`] always carries a non-zero alpha, so slot 0 is valid.
+//! - WMO lamp slot (a WMO batch on the entity path, `model_flags.x` set): bits 6..=18 are its
+//!   group's slot in the lamp table ([`crate::lighting::group_lamps`]), slot 0 none. Its holder
+//!   ([`crate::lighting::WmoLampSlot`]) keeps the shade writer off it.
 //!
 //! The writers, deconflicted by field and by order:
 //!
@@ -32,14 +35,17 @@
 //!    moves; the fog bit is whether that room is on the camera's chain, re-read every frame. It
 //!    runs through a fade, carrying the alpha; only the material defers to 1, which picks the
 //!    law's blend twin (`FadeMaterials::material_for`).
-//! 3. `model_render::visibility::apply_model_visibility` drives the `DoodadFade` distance fade and
+//! 3. `benilla-scene`'s `apply_model_visibility` drives the `DoodadFade` distance fade and
 //!    glow-card dimming, never on a lit interior prop, and owns the fog bit of room-bound WMO
 //!    content (`WmoGroupVis`), the reference's per-group gate; a WMO part holds no `InteriorLit`,
 //!    so it never meets 2.
 //! 4. `player::apply_self_model_fade`, the first-person feather, runs after 1-3 and owns the self
 //!    body's alpha while it feathers; on the frame it ends it restores the alpha itself (2 carries
 //!    alpha through) and hands the material back to the law.
-//! 5. `entity_shade::update_ground_shade` owns the shade byte and the unit bit of entity parts and
+//! 5. A WMO batch's spawner writes its lamp slot once ([`crate::lighting::WmoLampSlot::tag`]), and
+//!    no writer changes bits 6..=18 after: 1, 3 and 4 write alpha and flags only, 2 never takes a
+//!    WMO part, and `entity_shade` passes a slot holder by.
+//! 6. `entity_shade::update_ground_shade` owns the shade byte and the unit bit of entity parts and
 //!    runs after 2 to re-assert them over 2's exterior reset. Both share bits 6..=18 with the probe
 //!    slot, so it writes only through an [`ExteriorPayload`]. `entity_shade::shade_kept_again` does
 //!    the same in `PostUpdate` for a body the frame's cull keeps again.
@@ -150,11 +156,18 @@ pub fn alpha_bits(alpha: f32) -> u32 {
 
 /// Sets or clears [`INTERIOR_FOG_BIT`] alone: the probe slot says how a prop is lit, the
 /// reference's only which fog triple its batch gets.
-pub(crate) fn with_interior_fog(tag: u32, on: bool) -> u32 {
+pub fn with_interior_fog(tag: u32, on: bool) -> u32 {
     match on {
         true => tag | INTERIOR_FOG_BIT,
         false => tag & !INTERIOR_FOG_BIT,
     }
+}
+
+/// Writes a WMO batch's lamp slot into bits 6..=18, keeping the flags, the rig field and the alpha
+/// (an untagged `0` made opaque first, as [`with_shade`] does).
+pub(crate) fn with_wmo_lamp_slot(tag: u32, slot: u16) -> u32 {
+    debug_assert!((slot as usize) < crate::lighting::MAX_LAMP_SLOTS);
+    (tag & !(ALPHA_MASK | PROBE_MASK)) | carried_alpha(tag) | (u32::from(slot) << PROBE_SHIFT)
 }
 
 /// Writes the alpha field alone: the fade writers' read-modify-write.
@@ -168,8 +181,8 @@ pub fn with_alpha(tag: u32, alpha: f32) -> u32 {
 #[derive(Clone, Copy)]
 pub struct ExteriorPayload(());
 
-/// The payload question: `None` when bits 6..=18 hold a probe slot, as for an entity part on the
-/// classifier's Bake law (`on_bake_law`, `InteriorLit::is_bake`) or a lit interior MODD prop
+/// The payload question: `None` when bits 6..=18 hold a probe slot, as for an entity part on one of
+/// the classifier's laws with a slot (`on_bake_law`, `InteriorLit::is_bake`) or a lit interior MODD prop
 /// (`own_probe`, [`InteriorProbePayload`]).
 pub fn exterior_payload(on_bake_law: bool, own_probe: bool) -> Option<ExteriorPayload> {
     (!on_bake_law && !own_probe).then_some(ExteriorPayload(()))
@@ -247,6 +260,19 @@ mod tests {
     /// A witness for the tests about the bits rather than the population.
     fn ext() -> ExteriorPayload {
         exterior_payload(false, false).expect("neither probe population")
+    }
+
+    /// A WMO batch's lamp slot takes bits 6..=18 and leaves the flags, the rig field and the alpha;
+    /// an untagged batch turns opaque, as a non-zero payload must carry a non-zero alpha.
+    #[test]
+    fn a_wmo_lamp_slot_keeps_the_other_fields() {
+        let tag = HIGHLIGHT_BIT | INTERIOR_FOG_BIT | rig_bits(5) | alpha_bits(0.5);
+        let with = with_wmo_lamp_slot(tag, 8191);
+        assert_eq!((with & PROBE_MASK) >> PROBE_SHIFT, 8191);
+        assert_eq!(with & !PROBE_MASK, tag);
+        assert_eq!(with_wmo_lamp_slot(with, 3) & !PROBE_MASK, tag);
+        assert_eq!(with_wmo_lamp_slot(0, 3), (3 << PROBE_SHIFT) | ALPHA_MASK);
+        assert_eq!(alpha_of(with_wmo_lamp_slot(0, 3)), 1.0);
     }
 
     #[test]

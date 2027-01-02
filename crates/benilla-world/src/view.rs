@@ -1,15 +1,15 @@
 //! The view: the camera the scene renders through ([`WorldCamera`]), its optic ([`CAM_FOVY`]),
-//! and how far the detailed world draws ([`ViewDistance`], the reference's `nearclip` and
-//! `farclip` pair). `farclip` bounds the per-pixel wall, the CPU cull ([`within_farclip`]) and
-//! the terrain residency window (`terrain_stream::window`), which derives its reach from it as the
-//! reference does.
+//! its near plane ([`NEAR_CLIP`]), and how far the detailed world draws ([`ViewDistance`], the
+//! reference's `farclip`). `farclip` bounds the per-pixel wall, the CPU cull ([`within_farclip`])
+//! and the terrain residency window (`terrain_stream::window`), which derives its reach from it as
+//! the reference does.
 
 use bevy::prelude::*;
 
 /// The viewer's own body, as the world needs it: the eye point for the WMO interior probe, a wading
 /// body for the water foam, the commanded speed for the precipitation tilt. Defaulted, it is no
 /// body at all, which is what the world viewer runs with.
-#[derive(Resource, Clone, Copy)]
+#[derive(Resource, Clone, Copy, PartialEq)]
 pub struct Viewer {
     /// The avatar's position in Bevy space; `None` with no live avatar or a detached eye.
     pub at: Option<Vec3>,
@@ -23,8 +23,11 @@ pub struct Viewer {
     pub self_fade: f32,
     /// Drunkenness, `0.0..=1.0`: `PLAYER_BYTES_3` byte 1, clamped at 100; the full-screen haze.
     pub drunk: f32,
-    /// A ghost: the active `LightParams` slot is 4, the death profile, applied instantly.
+    /// A ghost, which no WMO interior's fog reaches (`0x77fb90`).
     pub ghost: bool,
+    /// The screen effect's `Light.dbc` slot, 0 to 7, which lights the world in the blend's place at
+    /// once (`0x7ecec0`, `0x7f345a`); `None` is no override.
+    pub light_slot: Option<usize>,
     /// A loading cover is over the world. The appear ramp arms on its falling edge, since the
     /// reference's trigger is the player seeing the entity.
     pub world_covered: bool,
@@ -41,6 +44,7 @@ impl Default for Viewer {
             self_fade: 1.0,
             drunk: 0.0,
             ghost: false,
+            light_slot: None,
             world_covered: false,
         }
     }
@@ -62,17 +66,13 @@ impl Viewer {
 
 /// View distance in yards. `farclip` is the one view distance: the detailed world's far wall and
 /// the reach of terrain residency, the `farclip` CVar ([`ViewDistance::setting`]) as the current
-/// map admits it ([`validate_farclip`]). `nearclip` shares the resource because the reference
-/// stamps both onto the camera every frame, the `nearclip` record's float to `[cam+0x38]` and the
-/// `farclip` one's to `[cam+0x3c]`.
+/// map admits it ([`validate_farclip`]).
 #[derive(Resource, Clone, Copy)]
 pub struct ViewDistance {
     /// The far wall in use, [`Self::setting`] validated for the current map.
     pub farclip: f32,
     /// The `farclip` CVar as written.
     pub setting: f32,
-    /// The camera near plane in yards, the `nearclip` CVar ([`stamp_near_clip`]).
-    pub nearclip: f32,
     /// The horizon's reach as a multiple of [`Self::farclip`], the `horizonFarclipScale` CVar
     /// ([`Self::set_horizon_scale`]).
     pub horizon_scale: f32,
@@ -106,20 +106,13 @@ pub fn validate_farclip(setting: f32, map_id: u32) -> f32 {
     }
 }
 
-/// The settable range of [`ViewDistance::nearclip`]: the bounds in the reference's `nearclip`
-/// change callback, 0.01 and 0.33.
-///
-/// Deviation: the reference refuses a value outside them, echoing "NearClip must be in range 0.01 -
-/// 0.33"; ours clamps, as every CVar consumer here clamps at its own edge.
-pub const NEARCLIP_RANGE: std::ops::RangeInclusive<f32> = 0.01..=0.33;
-
 /// The world camera's multisampling, the `gxMultisample` CVar: a sample count in [`MSAA_RANGE`], 1
 /// meaning none, as both reference backends read it. Its default, 1, is the reference's:
 /// the registration takes it from the `VideoHardware.dbc` row the hardware detection matched, and
 /// every fallback row holds 1.
 ///
 /// Latched, as the reference registers it ("set pending gxRestart"): a write moves this at the
-/// `RestartGx` commit, and `benilla-app`'s `video` hands it to the world camera then.
+/// `RestartGx` commit, and `benilla-app`'s `host::video` hands it to the world camera then.
 #[derive(Resource, Clone, Copy, PartialEq, Eq, Debug)]
 pub struct MsaaSetting {
     /// The requested sample count; 1 is none.
@@ -158,14 +151,15 @@ impl MsaaSetting {
 }
 
 /// The sample counts this GPU accepts in all three formats we multisample into (the
-/// `Rgba16Float` target, `Depth32Float` depth, the swapchain), each a separate wgpu capability;
-/// Bevy passes a count on unchecked, and wgpu fails validation on one the device lacks.
+/// `ViewTarget::TEXTURE_FORMAT_HDR` target, `Depth32Float` depth, the swapchain), each a separate
+/// wgpu capability; Bevy passes a count on unchecked, and wgpu fails validation on one the device
+/// lacks.
 fn supported_sample_counts(adapter: &bevy::render::renderer::RenderAdapter) -> Vec<u32> {
     use bevy::image::BevyDefault as _;
     use bevy::render::render_resource::TextureFormat;
 
     let formats = [
-        TextureFormat::Rgba16Float,
+        bevy::render::view::ViewTarget::TEXTURE_FORMAT_HDR,
         TextureFormat::Depth32Float,
         TextureFormat::bevy_default(),
     ];
@@ -280,11 +274,6 @@ impl ViewDistance {
         self.farclip = validate_farclip(setting, map_id);
     }
 
-    /// Set the near plane from a `nearclip` write, clamped to [`NEARCLIP_RANGE`].
-    pub fn set_nearclip(&mut self, v: f32) {
-        self.nearclip = v.clamp(*NEARCLIP_RANGE.start(), *NEARCLIP_RANGE.end());
-    }
-
     /// Take a `horizonFarclipScale` write, clamped to [`HORIZON_SCALE_RANGE`] (`0x78d7c0`). A NaN,
     /// which the reference's string parse never yields and ours does, takes the floor.
     pub fn set_horizon_scale(&mut self, v: f32) {
@@ -323,7 +312,6 @@ impl Default for ViewDistance {
         Self {
             farclip: validate_farclip(setting, 0),
             setting,
-            nearclip: NEARCLIP_DEFAULT,
             horizon_scale: HORIZON_SCALE_DEFAULT,
         }
     }
@@ -349,7 +337,7 @@ pub fn within_farclip(
 #[derive(Component)]
 pub struct WorldCamera;
 
-/// A scene object whose `GlobalTransform` the scene writes after propagation: never a camera or a
+/// A scene object whose `GlobalTransform` the scene writes after its animate: never a camera or a
 /// light, so Bevy's light cascades and light gizmos, which read only those, are provably apart.
 pub(crate) type SceneObject = (
     Without<WorldCamera>,
@@ -360,7 +348,7 @@ pub(crate) type SceneObject = (
 );
 
 /// The `$WOW_MSAA` knob as a Bevy `Msaa` level, 4x when unset. `8` falls back to 4x:
-/// `Rgba16Float` is only guaranteed `[1, 4]` samples, and there is no adapter to ask here.
+/// a color target is only guaranteed `[1, 4]` samples, and there is no adapter to ask here.
 pub fn msaa_from_env() -> bevy::render::view::Msaa {
     use bevy::render::view::Msaa;
     match std::env::var("WOW_MSAA").ok().as_deref() {
@@ -368,7 +356,7 @@ pub fn msaa_from_env() -> bevy::render::view::Msaa {
         Some("2") => Msaa::Sample2,
         Some("8") => {
             warn!(
-                "WOW_MSAA=8: Rgba16Float is only guaranteed [1, 4] samples and this adapter \
+                "WOW_MSAA=8: a color target is only guaranteed [1, 4] samples and this adapter \
                  reports [1, 2, 4] — falling back to 4x rather than panicking the render thread"
             );
             Msaa::Sample4
@@ -377,60 +365,28 @@ pub fn msaa_from_env() -> bevy::render::view::Msaa {
     }
 }
 
-/// The `nearclip` CVar's registered default, 0.1; the camera ctor's 1/9 is overwritten from the
-/// record in the first frame, before it renders. The small near keeps the waterline-crossing band
-/// inches tall (`liquid::detect_submersion`), and the self-avatar fade completes over it
-/// ([`crate::model_fade::self_model_fade_alpha`]), as in the reference, where both are
-/// `[cam+0x38]`.
-pub const NEARCLIP_DEFAULT: f32 = 0.1;
+/// The world camera's near plane in yards. The reference stores this constant wherever it sets one
+/// (`0x77f490`, `0x78083c`, `0x781452`), whatever `nearclip` holds, and stamps it on the camera each
+/// update (`0x607b1f`). The small near keeps the waterline-crossing band inches tall
+/// (`liquid::detect_submersion`), and the self-avatar fade completes over it
+/// ([`crate::model_fade::self_model_fade_alpha`]), as in the reference, where both are `[cam+0x38]`.
+pub const NEAR_CLIP: f32 = 0.2;
 
-/// The reference's near stamp: the live `nearclip` onto the world camera's projection every frame.
-/// The far plane is not stamped: ours is [`CAM_FAR`].
-pub fn stamp_near_clip(
-    view: Res<ViewDistance>,
-    mut cam: Query<&mut Projection, With<WorldCamera>>,
-) {
-    for mut proj in &mut cam {
-        // `&mut` marks the component changed even when the value is equal, so compare first.
-        let Projection::Perspective(current) = proj.as_ref() else {
-            continue;
-        };
-        if current.near == view.nearclip {
-            continue;
-        }
-        if let Projection::Perspective(p) = &mut *proj {
-            p.near = view.nearclip;
-        }
-    }
-}
 /// The vertical field of view in radians, shared by the projection and every consumer of the near
 /// rectangle: 54° at any aspect, the reference's. Its world projection (`0x607cb0`) takes the game
 /// camera's fov, π/2 from the constructor (`0x606b30`), times 0.6 as a vertical angle (`0x6bf370`).
 pub const CAM_FOVY: f32 = REFERENCE_CAMERA_FOV * 0.6;
 
 /// The game camera's fov in radians, π/2 (`0x606b30`); the projection uses 0.6 of it vertically.
-const REFERENCE_CAMERA_FOV: f32 = std::f32::consts::FRAC_PI_2;
+pub(crate) const REFERENCE_CAMERA_FOV: f32 = std::f32::consts::FRAC_PI_2;
 
-/// The world camera's pose made current within `Update`, for every viewer authority there: Bevy
-/// propagates `GlobalTransform` in `PostUpdate`, a whole jump late after a teleport snap.
+/// The world camera's lens and pose made current within `Update`, for every viewer authority there
+/// ([`crate::camera_step::set_world_camera`]): the scene's animate, in
+/// `PostUpdate`, is a whole jump late after a teleport snap.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CameraPoseSet;
 
-/// The root world cameras' two transforms: [`publish_camera_pose`] copies `Transform` into
-/// `GlobalTransform` early ([`CameraPoseSet`]), `set_if_neq` so a still camera stays unchanged.
-type RootCameraPose<'w, 's> =
-    Query<'w, 's, (&'static Transform, &'static mut GlobalTransform), RootCamera>;
-/// A world camera with no parent, for which Bevy's `PostUpdate` propagation is exactly that copy;
-/// a parented camera keeps Bevy's value and its one-frame lag.
-type RootCamera = (With<WorldCamera>, Without<ChildOf>);
-
-pub(crate) fn publish_camera_pose(mut cam: RootCameraPose) {
-    for (t, mut g) in &mut cam {
-        g.set_if_neq(GlobalTransform::from(*t));
-    }
-}
-
-/// The view lane's plugin: [`stamp_near_clip`] and [`publish_camera_pose`].
+/// The view lane's plugin: [`ViewDistance`] and its validation on a map change.
 pub(crate) struct ViewPlugin;
 
 impl Plugin for ViewPlugin {
@@ -471,32 +427,18 @@ pub fn revalidate_farclip(
 }
 
 pub(crate) fn plugin(app: &mut App) {
-    // In `Update`, so this frame's `nearclip` write reaches this frame's projection, as the
-    // reference runs inside the world-frame driver; initialized here too for a harness with only
-    // this plugin.
     app.init_resource::<ViewDistance>()
         .init_resource::<ProjectedTextures>()
         .add_systems(
             Update,
-            (
-                // After the stream into entities names the map, before anything reads the clip.
-                revalidate_farclip,
-                stamp_near_clip,
-            )
-                .chain()
-                .in_set(crate::schedule::WorldWork::Net),
+            // After the stream into entities names the map, before anything reads the clip.
+            revalidate_farclip.in_set(crate::schedule::WorldWork::Net),
         );
-    app.add_systems(
-        Update,
-        // After the controller writes this frame's `Transform`: the stage order puts it there.
-        publish_camera_pose.in_set(CameraPoseSet),
-    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy::ecs::system::RunSystemOnce;
 
     /// The world projection opens 0.6 of the camera's π/2 vertically: 54° at any aspect, so the
     /// camera at a given zoom frames as much of the scene as the reference's does.
@@ -538,121 +480,6 @@ mod tests {
         assert_eq!(v.horizon_walk_chunks(), 229);
     }
 
-    /// The reference's near stamp reaches the projection, and an unchanged one stays unmarked.
-    #[test]
-    fn the_near_plane_follows_the_cvar_and_settles() {
-        let mut app = App::new();
-        app.add_systems(Update, stamp_near_clip);
-        let cam = app
-            .world_mut()
-            .spawn((
-                WorldCamera,
-                Projection::from(PerspectiveProjection {
-                    near: NEARCLIP_DEFAULT,
-                    ..default()
-                }),
-            ))
-            .id();
-        // A `nearclip 0.3` write, from a player or an addon's `ConsoleExec`.
-        app.insert_resource(ViewDistance {
-            farclip: 350.0,
-            setting: 350.0,
-            nearclip: 0.3,
-            horizon_scale: HORIZON_SCALE_DEFAULT,
-        });
-        app.update();
-        let near = |app: &App| match app.world().get::<Projection>(cam).unwrap() {
-            Projection::Perspective(p) => p.near,
-            _ => unreachable!("spawned perspective"),
-        };
-        assert_eq!(near(&app), 0.3, "the stamp is the reference's, every frame");
-
-        // A second frame with nothing moved must not mark the projection changed.
-        let tick = app.world().read_change_tick();
-        app.update();
-        assert_eq!(near(&app), 0.3);
-        let now = app.world().read_change_tick();
-        assert!(
-            !app.world()
-                .entity(cam)
-                .get_ref::<Projection>()
-                .unwrap()
-                .last_changed()
-                .is_newer_than(tick, now),
-            "an unchanged near plane must not dirty the projection"
-        );
-    }
-
-    /// [`CameraPoseSet`]'s contract: a reader ordered after it sees this frame's teleport snap,
-    /// with the stages in the order a program with no game gives them.
-    #[test]
-    fn a_reader_after_the_pose_set_sees_this_frames_camera() {
-        #[derive(Resource, Default)]
-        struct Seen(Vec3);
-
-        fn snap_the_camera(mut cam: Query<&mut Transform, With<WorldCamera>>) {
-            for mut t in &mut cam {
-                t.translation = Vec3::new(500.0, 0.0, 0.0);
-            }
-        }
-        fn read_the_pose(cam: Query<&GlobalTransform, With<WorldCamera>>, mut seen: ResMut<Seen>) {
-            for g in &cam {
-                seen.0 = g.translation();
-            }
-        }
-
-        let mut app = App::new();
-        app.init_resource::<Seen>();
-        crate::schedule::order_stages(&mut app);
-        app.add_systems(
-            Update,
-            snap_the_camera.in_set(crate::schedule::WorldStage::Input),
-        );
-        plugin(&mut app);
-        app.add_systems(Update, read_the_pose.after(CameraPoseSet));
-        app.world_mut().spawn((
-            WorldCamera,
-            Transform::default(),
-            GlobalTransform::default(),
-        ));
-
-        app.update();
-        assert_eq!(
-            app.world().resource::<Seen>().0,
-            Vec3::new(500.0, 0.0, 0.0),
-            "an Update-stage viewer authority must see the snapped pose, not the frame-old one"
-        );
-    }
-
-    /// A parented camera is left to Bevy: a child's local `Transform` is not a world pose.
-    #[test]
-    fn a_parented_camera_is_left_alone() {
-        let mut app = App::new();
-        plugin(&mut app);
-        let parent = app.world_mut().spawn(Transform::default()).id();
-        let child = app
-            .world_mut()
-            .spawn((
-                WorldCamera,
-                Transform::from_xyz(7.0, 0.0, 0.0),
-                GlobalTransform::default(),
-            ))
-            .id();
-        app.world_mut().entity_mut(parent).add_child(child);
-
-        app.world_mut()
-            .run_system_once(publish_camera_pose)
-            .unwrap();
-        assert_eq!(
-            app.world()
-                .entity(child)
-                .get::<GlobalTransform>()
-                .unwrap()
-                .translation(),
-            Vec3::ZERO,
-            "the child's local transform is not a world pose"
-        );
-    }
     /// The wall is planar depth along camera-forward, measured to the sphere's nearest point.
     #[test]
     fn planar_depth_of_the_nearest_point() {

@@ -95,6 +95,7 @@ pub mod testing {
             texture: None,
             blend: benilla_formats::ParticleBlend::Add,
             blend_mode: None,
+            fogged: true,
             color: RibbonTrack::constant([1.0; 3]),
             alpha: RibbonTrack::constant(1.0),
             height_above: RibbonTrack::constant(0.1),
@@ -139,6 +140,7 @@ pub mod bgwin;
 pub mod billboard;
 pub mod boot;
 pub mod build_id;
+pub mod camera_step;
 pub mod card_store;
 pub mod clouds;
 pub mod clutter;
@@ -148,12 +150,10 @@ pub mod dev_state;
 pub mod doodad_anim;
 pub mod entity_shade;
 pub mod ext_shadow;
-pub mod exterior_cull;
 pub mod fanout;
 pub mod far_wall;
 pub mod ffx_glow;
 pub mod final_pass;
-mod frame_marks;
 pub mod frame_pace;
 pub mod ground_fx;
 pub mod held_state;
@@ -176,14 +176,12 @@ pub mod model_fade;
 pub mod model_forms;
 pub mod model_render;
 pub mod modkeys;
-pub mod occlusion;
 pub mod particles;
 pub mod ribbons;
 pub mod ride_frame;
 pub mod rig_anim;
 pub mod rig_palette;
 pub mod rig_rider;
-pub mod scene_doodads;
 pub mod scene_draw;
 pub mod scene_list;
 pub mod schedule;

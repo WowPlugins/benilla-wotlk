@@ -10,6 +10,8 @@ mod blob; // off-world light blobs (portrait booths, body panes, glue scene)
 mod character_ambient; // the area's ambient multiplier on units
 mod daynight; // the sun, moon and day/night curves
 mod global_light; // the shared global-light storage buffer
+mod ground_slide; // the ground layers that slide
+pub mod group_lamps; // the WMO groups' lamps, picked on the CPU
 mod overrides; // the server's light overrides
 mod prop_probes; // the light-probe table
 mod resolve; // the per-frame time-of-day resolve and the interior-fog crossfade
@@ -19,9 +21,10 @@ pub use character_ambient::CharacterAmbient;
 #[cfg(test)]
 pub(crate) use global_light::mark_drawn_lights;
 pub use global_light::{
-    in_scene_table, new_shared_light_buffer, LightDrawn, LightOwner, SharedLightBuffer,
-    WorldPointLight,
+    in_scene_table, new_shared_light_buffer, LightDrawn, LightOwner, ModelLightIndex,
+    SharedLightBuffer, WorldPointLight,
 };
+pub use group_lamps::{LampScope, WmoLampSlot, MAX_LAMP_SLOTS};
 pub use overrides::LightOverrides;
 pub use prop_probes::{PropProbeSlot, PropProbes, MAX_PROP_PROBES, PROBE_ROWS};
 // The std430 layout stays in the crate: off-world producers state values through `LightBlob`,
@@ -58,7 +61,7 @@ pub struct WowLighting {
     /// WMO's MFOG by the 4 s [`WmoCrossfade`]. Only content tagged as in a room on the camera's
     /// portal chain reads it: the group's surfaces and liquid and the M2s in it; terrain, ADT
     /// liquid, the sky and exterior groups keep the scene fog.
-    pub(crate) wmo_fog_color: [f32; 3],
+    pub wmo_fog_color: [f32; 3],
     pub(crate) wmo_fog_start: f32,
     pub(crate) wmo_fog_end: f32,
     /// The interior triple's rate, crossfaded with it.
@@ -236,7 +239,11 @@ impl Plugin for LightingPlugin {
             .add_systems(Startup, setup_lighting.after(AssetSet::Open))
             .add_systems(
                 Update,
-                (update_time_lighting, apply_sky_backdrop)
+                (
+                    update_time_lighting,
+                    // The clear keys on the frame's portal views.
+                    apply_sky_backdrop.after(crate::wmo_portal::WmoPvsSet),
+                )
                     .chain()
                     .in_set(LightingResolveSet)
                     // The storm blend reads the last weather update's densities: 12340's day and
@@ -298,9 +305,10 @@ mod ordering_tests {
         );
     }
 
-    /// Every `Update` reader of [`WowLighting`] in this crate joins [`LightingConsumeSet`], checked
-    /// by reading the crate's source; `ALLOWED` lists the readers already after the resolve by
-    /// schedule, each with its reason. `benilla-app`'s readers are outside this check.
+    /// Every `Update` reader of [`WowLighting`] in this crate and `benilla-scene` joins
+    /// [`LightingConsumeSet`], checked by reading the crates' source; `ALLOWED` lists the readers
+    /// already after the resolve by schedule, each with its reason. `benilla-app`'s readers are
+    /// outside this check.
     #[test]
     fn every_update_reader_joins_the_consume_set() {
         /// Readers already after the resolve by schedule: file, reason.
@@ -318,14 +326,16 @@ mod ordering_tests {
                 "the celestial follows: PostUpdate, BillboardPlace",
             ),
             ("weather/precip/mod.rs", "push_precip: PostUpdate"),
+            ("portal_paint.rs", "paint_portal_views: PostUpdate"),
             (
                 "ext_shadow.rs",
                 "aim_shadow_light, place_cascades: PostUpdate",
             ),
         ];
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let world = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let scene = world.join("../../benilla-scene/src");
         let mut offenders = Vec::new();
-        let mut stack = vec![root.clone()];
+        let mut stack = vec![world.clone(), scene.clone()];
         while let Some(dir) = stack.pop() {
             for entry in std::fs::read_dir(&dir).expect("read_dir") {
                 let path = entry.expect("dir entry").path();
@@ -353,7 +363,8 @@ mod ordering_tests {
                     continue;
                 }
                 let rel = path
-                    .strip_prefix(&root)
+                    .strip_prefix(&scene)
+                    .or_else(|_| path.strip_prefix(&world))
                     .expect("under src")
                     .to_string_lossy()
                     .replace('\\', "/");

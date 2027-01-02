@@ -1,23 +1,27 @@
 //! The server-authored path walk ([`Spline`], `SMSG_MONSTER_MOVE`): the descriptor the animation
 //! reads, and the pose of a deck path or a body the movement layer does not move.
 
+use benilla_session::net::motion::spline::SwimStamp;
+use std::f32::consts::{PI, TAU};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use benilla_assets::coords::{bevy_to_wow, wow_to_bevy};
+use benilla_movement::spline::BACKWARD_PATH;
 use benilla_protocol::{CreateSpline, EntityKind, MonsterMoveFacing, SplineArc, SplineCycle};
 use bevy::prelude::*;
 
-use crate::entities::CollisionHeight;
-use crate::player::swim_enter_depth;
+use crate::units::entities::CollisionHeight;
 
-use super::super::{NetEntity, ObjectStore};
+use super::body::SwimOwed;
+use benilla_session::net::{NetEntity, ObjectStore};
 
 /// A server-dictated path (`SMSG_MONSTER_MOVE`) in raw WoW coordinates, walked at constant speed
 /// over `duration` from `start`; present only while the unit is on it. Sparse, as it comes and
 /// goes with every path.
 #[derive(Component, Debug, Clone)]
 #[component(storage = "SparseSet")]
+#[require(MoveEventCue)]
 pub(crate) struct Spline {
     pub(crate) points: Vec<[f32; 3]>,
     pub(crate) start: Instant,
@@ -27,8 +31,9 @@ pub(crate) struct Spline {
     pub(crate) id: u32,
     /// The `FLYING` bit was clear: a walk, drawn level; a flying path takes its attitude.
     pub(crate) grounded: bool,
-    /// The transport of a deck path (`SMSG_MONSTER_MOVE_TRANSPORT`), whose points are deck-local:
-    /// sampled into the rider's [`crate::transport::TransportRider`] pose.
+    /// The transport of a path no movement body runs, a vehicle seat's or a create's on a deck,
+    /// whose points are deck-local: sampled into the rider's [`crate::game_world::transport::TransportRider`]
+    /// pose.
     pub(crate) deck: Option<u64>,
     /// `SPLINEFLAG_PARABOLIC`: the jump arc over the path, airborne from its effect start
     /// (`0x98ca00`), off the terrain and in the Fall or Jump special.
@@ -41,6 +46,9 @@ pub(crate) struct Spline {
     /// in 12340"). Z drops from it by the fall curve from rest and stops at the end's
     /// (`0x987d20`) and the facing stays (`0x98ca00`).
     pub(crate) fall_from: Option<f32>,
+    /// Spline flag `0x8000000`: the walk runs the unit backward (`0x98c770`), faced half a turn
+    /// from the tangent (`0x98ca00`).
+    pub(crate) backward: bool,
     /// Catmull-Rom evaluation, else straight segments: `flags & 0x42000` (`0x6f15c3`, `0x98c7b0`).
     pub(crate) catmull_rom: bool,
     /// The facing the unit takes when the walk ends (`0x6eb0b0`'s done branch).
@@ -83,9 +91,64 @@ impl From<SplineCycle> for Cycle {
 #[derive(Component, Debug, Clone, Copy)]
 pub(crate) struct SplineStopped(pub(crate) u32);
 
+/// One applied `SMSG_MONSTER_MOVE` or `_TRANSPORT`: the handler `0x73c8e0` re-picks the base at
+/// `0x73d28c` on every applied move, whether it starts a path, snaps or stops. Each receipt
+/// stamps a fresh sequence so a repeat still counts as a re-pick event.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MonsterMoveCue(pub(crate) u64);
+
+impl MonsterMoveCue {
+    /// A fresh stamp for one applied move.
+    pub(crate) fn next() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+/// The stamp of the unit's last move event that re-picks its base (`0x73ac30`), 0 for none yet, and
+/// what the event's pick found.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[require(crate::units::creature_anim::ModelAsked)]
+pub(crate) struct MoveEventCue(
+    pub(crate) u64,
+    pub(crate) crate::units::creature_anim::move_event::Found,
+);
+
+impl MoveEventCue {
+    /// A fresh stamp for one event.
+    #[cfg(test)]
+    pub(crate) fn next() -> Self {
+        Self::finding(Default::default())
+    }
+
+    /// A fresh stamp for one event whose pick found `found`.
+    pub(crate) fn finding(found: crate::units::creature_anim::move_event::Found) -> Self {
+        Self(Self::stamp(), found)
+    }
+
+    /// A fresh stamp.
+    pub(crate) fn stamp() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Takes what an update told of the unit: its last event, or its landing alone (stamp 0), which
+    /// leaves the event it holds, ahead of that landing. An event keeps the landing before it.
+    pub(crate) fn tell(&mut self, told: Self) {
+        if told.0 == 0 {
+            self.1.landed = told.1.landed;
+            self.1.past_landing = false;
+        } else {
+            let landed = told.1.landed.or(self.1.landed);
+            *self = told;
+            self.1.landed = landed;
+        }
+    }
+}
+
 impl Spline {
-    /// Average speed in yd/s (path length over duration); [`crate::creature_anim`] picks Walk or
-    /// Run from it.
+    /// Average speed in yd/s (path length over duration); [`crate::units::creature_anim`] picks
+    /// Walk or Run from it.
     pub(crate) fn speed(&self) -> f32 {
         let length: f32 = self
             .points
@@ -269,10 +332,17 @@ impl Spline {
                     catmull_rom(pts, ends, i, t)
                 };
                 let (dx, dy, dz) = (dir[0], dir[1], dir[2]);
-                // A falling path keeps the facing, as a fixed one does (`0x98ca00`).
+                // A falling path keeps the facing, as a fixed one does (`0x98cbd8`).
                 let facing =
                     (!self.facing_fixed && self.fall_from.is_none() && dx * dx + dy * dy > 1e-6)
-                        .then(|| dy.atan2(dx));
+                        .then(|| {
+                            let yaw = dy.atan2(dx);
+                            if self.backward {
+                                (yaw - PI).rem_euclid(TAU)
+                            } else {
+                                yaw
+                            }
+                        });
                 let z = self.fall_z(now).unwrap_or(pos[2] + self.arc_height(now));
                 let pos = [pos[0], pos[1], z];
                 let dlen = (dx * dx + dy * dy + dz * dz).sqrt();
@@ -286,6 +356,12 @@ impl Spline {
             want -= len;
         }
         (*pts.last().unwrap(), None, 0.0)
+    }
+
+    /// The facing a backward path that sets none leaves: the kept one less π, on every step
+    /// (`0x98cc29`-`0x98cc53`).
+    fn turned_kept(&self, kept: f32) -> Option<f32> {
+        self.backward.then(|| (kept - PI).rem_euclid(TAU))
     }
 
     /// The flying `(pitch, bank)` in radians: pitch is the tangent's climb; bank is
@@ -303,7 +379,9 @@ impl Spline {
         if dlen <= 2.384e-7 {
             return (pitch, 0.0);
         }
-        let (tx, ty) = (f.cos(), f.sin());
+        // The bank is taken from the travel direction, not the turned facing (`0x98cc82`).
+        let travel = if self.backward { f + PI } else { f };
+        let (tx, ty) = (travel.cos(), travel.sin());
         let (ux, uy) = (dx / dlen, dy / dlen);
         let dot = (tx * ux + ty * uy).clamp(-1.0, 1.0);
         let cross = tx * uy - ty * ux;
@@ -371,6 +449,7 @@ pub(in crate::net) fn monster_move_spline(
     fall_from: Option<f32>,
     end_facing: MonsterMoveFacing,
     cycle: Option<SplineCycle>,
+    backward: bool,
 ) -> Option<Spline> {
     if stop || duration_ms == 0 || path.len() < 2 {
         return None;
@@ -383,6 +462,7 @@ pub(in crate::net) fn monster_move_spline(
         // `flying` is the decoder's `Flying | Catmullrom`.
         grounded: !flying,
         catmull_rom: flying,
+        backward,
         end_facing,
         deck,
         arc,
@@ -422,6 +502,7 @@ pub(in crate::net) fn create_spline(spline: CreateSpline) -> Option<Spline> {
         id: spline.id,
         grounded: !spline.flying,
         catmull_rom: spline.catmull_rom,
+        backward: spline.flags & BACKWARD_PATH != 0,
         end_facing: spline.final_facing,
         // The create block's spline tail names no transport; its path is in world coordinates.
         deck: None,
@@ -529,13 +610,15 @@ pub(in crate::net) fn sample_splines(
         &mut Transform,
         Has<CreatureSwimming>,
         // For the `spl` trace only; the sampler never gates on it.
-        Option<&super::super::Guid>,
+        Option<&benilla_session::net::Guid>,
         // A deck path's destination; `transport::compose_riders` carries it to the world later.
-        Option<&mut crate::transport::TransportRider>,
+        Option<&mut crate::game_world::transport::TransportRider>,
         // A unit the movement layer moves: its walk only tells the animation.
         Has<super::UnitBody>,
         // The unit we drive, whose path off a vehicle is the mover's own block's.
-        Has<crate::net::Embodied>,
+        Has<benilla_session::net::Embodied>,
+        &mut MoveEventCue,
+        Option<&super::super::UnitMoveModes>,
     )>,
     mut trace_next: Local<f32>,
     time: Res<Time>,
@@ -547,7 +630,8 @@ pub(in crate::net) fn sample_splines(
     if tick {
         *trace_next = time.elapsed_secs() + SPL_TRACE_SECS;
     }
-    for (entity, mut spline, mut t, swimming, guid, rider, bodied, driven) in &mut q {
+    for (entity, mut spline, mut t, swimming, guid, rider, bodied, driven, mut cue, modes) in &mut q
+    {
         if (bodied || driven) && spline.deck.is_none() {
             continue;
         }
@@ -575,16 +659,26 @@ pub(in crate::net) fn sample_splines(
             let done = spline.finished(now);
             if let Some(mut rider) = rider.filter(|r| r.transport_guid == deck) {
                 rider.local_pos = wow_pos;
-                if let Some(f) = facing {
+                if let Some(f) = facing.or_else(|| spline.turned_kept(rider.local_orientation)) {
                     rider.local_orientation = f;
                 }
-                // A deck path's end angle is deck-local, like its points.
-                if let (true, MonsterMoveFacing::Angle(a)) = (done, spline.end_facing) {
-                    rider.local_orientation = a;
+                // A deck path's end angle and spot are deck-local, like its points (`0x6eb11b`,
+                // `0x6eb17f`); the bearing to a unit is taken in the world.
+                if done {
+                    if let MonsterMoveFacing::Target(_) = spline.end_facing {
+                        commands
+                            .entity(entity)
+                            .try_insert(super::facing::WalkEndFacing(spline.end_facing));
+                    } else if let Some(a) =
+                        super::facing::resolve_facing(spline.end_facing, wow_pos, |_| None)
+                    {
+                        rider.local_orientation = a;
+                    }
                 }
             }
             if done {
                 commands.entity(entity).try_remove::<Spline>();
+                tell_walked(&spline, swimming, modes, &mut cue);
             }
             continue;
         }
@@ -609,6 +703,8 @@ pub(in crate::net) fn sample_splines(
             } else {
                 Quat::from_rotation_y(f)
             };
+        } else if let Some(f) = spline.turned_kept(super::yaw_of(t.rotation)) {
+            t.rotation = Quat::from_rotation_y(f);
         }
         if let Some(was) = was {
             trace_ride(guid.map_or(0, |g| g.0), &spline, wow_pos, was, now);
@@ -630,12 +726,46 @@ pub(in crate::net) fn sample_splines(
             }
             // try_: a streamed unit can despawn in the same frame, before the commands apply.
             commands.entity(entity).try_remove::<Spline>();
+            tell_walked(&spline, swimming, modes, &mut cue);
             if !matches!(spline.end_facing, MonsterMoveFacing::None) {
                 commands
                     .entity(entity)
                     .try_insert(super::facing::WalkEndFacing(spline.end_facing));
             }
         }
+    }
+}
+
+/// The end of a walk no movement block runs, told as a block's path running out is (`0x6eb0b0`):
+/// its move stopped (`0x6eb0f8`), a landing or an event.
+fn tell_walked(
+    spline: &Spline,
+    swimming: bool,
+    modes: Option<&super::super::UnitMoveModes>,
+    cue: &mut MoveEventCue,
+) {
+    use benilla_movement::{flags as mf, spline as path};
+    let mut flags = 0;
+    if spline.arc.is_some() {
+        flags |= path::PARABOLIC;
+    }
+    if spline.fall_from.is_some() {
+        flags |= path::FALLS;
+    }
+    let word = modes.map_or(0, |m| m.0.bits()) & !(mf::FORWARD | mf::BACKWARD);
+    let stopped = benilla_movement::block::MoveBlock {
+        flags: word | if swimming { mf::SWIMMING } else { 0 },
+        ..Default::default()
+    };
+    let mut told = crate::units::creature_anim::move_event::Repicks::default();
+    let moved = if spline.backward {
+        mf::BACKWARD
+    } else {
+        mf::FORWARD
+    };
+    told.path_ended(flags, moved, &stopped);
+    if let Some(told) = told.take() {
+        cue.tell(told);
     }
 }
 
@@ -687,10 +817,12 @@ fn trace_ride(guid: u64, spline: &Spline, pos: [f32; 3], was: [f32; 3], now: Ins
 
 /// Whether benilla derives this body's swim state in [`mark_swimming_creatures`]. The reference never asks the kind: it links any unit a
 /// `SMSG_MONSTER_MOVE` names, and the per-frame vertical-zero gate reads only the mover's flags.
-/// So: every `Unit`; a `Player` a server spline has moved, until the relay takes it back
-/// (`derived_before` is [`super::UnitBody`]'s presence); never the body we steer
-/// ([`crate::net::Embodied`]); nothing else. A relayed player's Z comes grounded by its own client,
-/// and a down-ray would flatten its dead-reckoned jump arc.
+/// So: every `Unit`; a `Player` a server spline has moved or whose create or movement block gave
+/// it a body, until the relay takes it back (`derived_before` is [`super::UnitBody`]'s presence);
+/// never the body we steer
+/// ([`benilla_session::net::Embodied`]); nothing else. A relayed player's Z comes grounded by its own client,
+/// and a down-ray would flatten its dead-reckoned jump arc; its swim is decided on its own block
+/// as its frame's update moves it ([`super::move_remote_units`]).
 pub(crate) fn ground_derived(
     kind: EntityKind,
     splined: bool,
@@ -718,72 +850,98 @@ type SwimMarkQuery = (
     &'static mut SwimStamp,
     // [`ground_derived`]'s other inputs.
     Has<Spline>,
-    Has<super::UnitBody>,
-    Has<crate::net::Embodied>,
+    // The body carries the flags the swim gates read, too, and takes the decision's verbs.
+    Option<&'static mut super::UnitBody>,
+    Has<benilla_session::net::Embodied>,
     Has<crate::net::RemoteMotion>,
-    // Out of view: the mark feeds only the swim clips, which a parked rig skips.
+    // Flight and swim opcodes change the flags without moving the unit; they write this too, and
+    // a stop of the decision clears its swim.
+    Option<Mut<'static, super::UnitMoveModes>>,
+    Has<crate::game_world::transport::TransportRider>,
+    // Out of view: with no body the mark feeds only the swim clips, which a parked rig skips.
     Has<benilla_world::rig_anim::AnimParked>,
 );
 
-/// The stamp [`mark_swimming_creatures`] leaves once a unit's room claim settles; 1.12 water is
-/// static, so it holds until the unit moves or the `ColliderEpoch` bumps. A stamped unit re-enters
-/// the mark only when its `Transform` or its descriptors change (a `UNIT_FIELD_FLAGS` delta must
-/// re-ask); an unstamped one every frame.
-///
-/// A field every streamed entity carries ([`NetEntity`] requires it), not a marker: a marker set
-/// and cleared as units move mints an archetype for each set of components it meets, none is ever
-/// freed, and every unit query walks them all.
-#[derive(Component, Default)]
-pub(in crate::net) struct SwimStamp(bool);
-
-/// The exit band (yd) below the swim boundary: the player boundary's 1/36-yd hysteresis, an
-/// absolute distance, not scaled with collision height.
-const CREATURE_SWIM_EXIT_BAND: f32 = 1.0 / 36.0;
-
 /// A server-moved body ([`ground_derived`]) past the swim boundary, which no packet carries for
-/// one. The 1.12 client runs its depth decision on every linked mover and sets SWIMMING itself on
-/// a unit it does not steer.
+/// one. The reference runs its depth decision on every listed mover (`0x6f0bba`) and sets SWIMMING
+/// itself on a unit it does not steer.
 ///
 /// The decision reads `UNIT_FIELD_FLAGS` on both legs ([`crate::player::may_swim`]): a unit with
 /// none of the three bits walks the lakebed, where vmangos paths it (`Object.cpp:2007`). Depth uses
-/// the unit's own collision height; the point the reference measures it from is untraced. The
-/// levitating bail (`0x400`) is not read: a spline-walked unit has no live flag word, and vmangos
-/// sets the bit on a creature only from a script (`boss_onyxia.cpp:679`). The splash
-/// (`sound::water`) sits outside the flag gate, as in the reference.
+/// the unit's own collision height; the point the reference measures it from is untraced. A unit
+/// aboard a transport never swims (`0x730d75`), and [`held_swim`] names the units the decision
+/// leaves as they are. The splash (`sound::water`) sits outside the flag gate, as in the reference.
 #[derive(Component)]
 pub(crate) struct CreatureSwimming;
 
-/// The reference's swim depth decision for one creature:
+/// The reference's swim depth decision for one creature of height `h`, with `depth` `None` over
+/// no liquid:
 ///
 /// ```text
-/// enter iff  flags ∧ depth >  0.75·h              (mask 0x41 + jne: ZF, strict)
-/// stay  iff  flags ∧ depth >= 0.75·h − 1/36       (mask 5 + jnp: parity, inclusive)
+/// enter iff  flags ∧ 0.75·h < depth                   (53-bit line, strict, NaN no)
+/// stay  iff  flags ∧ liquid ∧ ¬(f32(0.75·h − 1/36) > depth)   (NaN stays)
 /// ```
 ///
+/// The player's own tests: [`crate::player::deep_enough_to_start`] and
+/// [`crate::player::deep_enough_to_stay`].
 /// A false flag term forces a stop at any depth, not only a refused start.
-fn creature_swim_state(marked: bool, depth: f32, boundary: f32, unit_flags: u32) -> bool {
+fn creature_swim_state(marked: bool, depth: Option<f32>, h: f32, unit_flags: u32) -> bool {
     if !crate::player::may_swim(unit_flags) {
         return false; // both legs: without a permit a unit can neither start nor stay
     }
     if marked {
-        depth >= boundary - CREATURE_SWIM_EXIT_BAND
+        crate::player::deep_enough_to_stay(depth, h)
     } else {
-        depth > boundary
+        depth.is_some_and(|d| crate::player::deep_enough_to_start(d, h))
     }
 }
 
-/// Maintains [`CreatureSwimming`] on every [`ground_derived`] body from the water over its feet.
+/// The decision's verdict on a body's own block that it does not leave alone ([`held_swim`]) and
+/// that rides no transport: whether it swims after, from its swim bit, the depth `None` over no
+/// liquid, its height and `UNIT_FIELD_FLAGS`. The start leg waits out a rising take-off
+/// (`0x730dd5`).
+pub(in crate::net) fn block_swims(
+    b: &benilla_movement::block::MoveBlock,
+    depth: Option<f32>,
+    h: f32,
+    unit_flags: u32,
+) -> bool {
+    let was = b.flags & benilla_movement::flags::SWIMMING != 0;
+    creature_swim_state(was, depth, h, unit_flags) && (was || !benilla_movement::fall::rising(b))
+}
+
+/// The swim state of a unit the decision leaves alone, which is its flags word's: one whose second
+/// word has `0x4` (`0x730d1f`), and a swimmer that is flying too (`0x730e83`). `None` for a unit
+/// the depth decides. A take-off clears the swim (`0x989890`) and a swim start the flight
+/// (`0x989660`), so only a word the server sent with both holds a swimmer out of the water.
+pub(in crate::net) fn held_swim(flags: u32, flags2: u16) -> Option<bool> {
+    use benilla_movement::flags::{FLYING, SWIMMING};
+    let swims = flags & SWIMMING != 0;
+    let held = flags2 & crate::player::SKIPS_SWIM_DECISION != 0 || (swims && flags & FLYING != 0);
+    held.then_some(swims)
+}
+
+/// Maintains [`CreatureSwimming`] on every [`ground_derived`] body from the liquid over its feet, magma
+/// and slime included (`0x730d3d`).
+///
+/// A unit with a movement block ([`super::UnitBody`]) is decided on its block's own swim bit, the
+/// word the reference reads (`0x730d96`), and its verdict moves the block
+/// ([`super::body::swim_decided`]): a stop starts a fall, which the next decisions follow until
+/// the unit is deep enough to swim again, at three quarters of its height. It is decided as its
+/// movement arrives ([`SwimOwed`]; twice for a new player) and then in each frame that moves it
+/// (`0x6f0bba`), in view or not; a still one is left where it is. Since the block moves on it,
+/// that verdict waits for the unit's room, the ground there and its descriptors, which the
+/// reference reads before it applies a create's movement (`0x4d6d3b` before `0x4d6d63`).
 pub(in crate::net) fn mark_swimming_creatures(
     mut commands: Commands,
     mut units: Query<SwimMarkQuery>,
     world: benilla_world::world_point::WorldPoint,
-    epoch: Res<benilla_world::collision::ColliderEpoch>,
-    mut last_epoch: Local<Option<u64>>,
+    facets: benilla_world::terrain_stream::WorldFacets,
+    // The dry decisions, for the splash line (`sound::water`); absent where nothing splashes.
+    mut dry: Option<ResMut<crate::player::DryDecisions>>,
 ) {
-    // A collider epoch change (liquid streams with the colliders) drops every stamp held before
-    // this run; one set in this run stands.
-    let now = epoch.get();
-    let epoch_moved = last_epoch.replace(now) != Some(now);
+    // Another set of surfaces drops every stamp held before this run; one set in this run stands.
+    let liquids_changed = world.liquids_changed();
     for (
         e,
         net,
@@ -793,53 +951,210 @@ pub(in crate::net) fn mark_swimming_creatures(
         marked,
         mut stamp,
         splined,
-        clamped,
+        mut body,
         embodied,
         relayed,
+        mut modes,
+        aboard,
         parked,
     ) in &mut units
     {
+        let derived = ground_derived(net.kind, splined, body.is_some(), embodied, relayed);
+        if let Some(b) = body.as_mut().filter(|_| derived) {
+            let held = held_swim(b.block.flags, b.block.flags2).is_some();
+            let rides = aboard && !held;
+            if rides {
+                // Off the deck it is asked again.
+                if b.swim_owed != SwimOwed::Status {
+                    b.swim_owed = SwimOwed::Status;
+                }
+                // The walk still decides a rider it moves (`0x6f0bba`): a transport only refuses
+                // the swim (`0x730d75`), and the dry branch runs the splash line whatever that
+                // refused. Here only that line is run; the swim stays off.
+                let swims = b.block.flags & benilla_movement::flags::SWIMMING != 0;
+                if let Some(dry) = dry.as_mut().filter(|_| b.listed && !swims) {
+                    let wow = bevy_to_wow(t.translation);
+                    let claim = world.claim_at(benilla_world::world_point::Subject::Unit(e), wow);
+                    if claim != benilla_world::liquid::LiquidClaim::Unknown
+                        && facets.map().loaded_at(wow[0], wow[1])
+                    {
+                        let depth = world
+                            .liquid_at_claimed(claim, wow)
+                            .map_or(0.0, |hit| hit.surface_z - wow[2]);
+                        dry.0.push(crate::player::DryDecision {
+                            unit: crate::player::Decided::Unit(e),
+                            depth,
+                            h: collision.copied().unwrap_or_default().0,
+                            create: false,
+                        });
+                    }
+                }
+            } else if b.swim_owed != SwimOwed::None || b.listed {
+                let own = collision.copied().unwrap_or_default();
+                // The heights the decisions owed read, in order; one decision past them. A block
+                // the create left still is decided in the constructor first (`0x73fb44` ->
+                // `0x6eb9a6`), on the constructor's height (`0x6ebd75`).
+                let ctor = Some(CollisionHeight::default());
+                let heights = match b.swim_owed {
+                    SwimOwed::Create { still: true } => [ctor, ctor],
+                    SwimOwed::Create { still: false } => [ctor, None],
+                    SwimOwed::CreatePlayer { still: true } => [ctor, Some(own)],
+                    _ => [Some(own), None],
+                };
+                if held {
+                    b.swim_owed = SwimOwed::None;
+                } else if let Some(store) = store.as_ref() {
+                    let wow = bevy_to_wow(t.translation);
+                    let claim = world.claim_at(benilla_world::world_point::Subject::Unit(e), wow);
+                    if claim != benilla_world::liquid::LiquidClaim::Unknown
+                        && facets.map().loaded_at(wow[0], wow[1])
+                    {
+                        let depth = world
+                            .liquid_at_claimed(claim, wow)
+                            .map(|hit| hit.surface_z - wow[2]);
+                        // The decisions on the constructor's height run before the unit has its
+                        // splash sound (`0x73f718` zeroes it, `0x73fef2` sets it): the
+                        // constructor's and a creature's create (`0x73fd0b`). A player's init
+                        // (`0x6e8397`) runs after, on its own height.
+                        let silent = match b.swim_owed {
+                            SwimOwed::Create { still: true } => 2,
+                            SwimOwed::Create { still: false }
+                            | SwimOwed::CreatePlayer { still: true } => 1,
+                            _ => 0,
+                        };
+                        // The constructor's own decision reads no liquid: the unit's map entity is
+                        // made after the constructor (`0x4d401a`, then `0x743760` -> `0x7438b0`),
+                        // so `0x77f1e0` finds none (`0x77f1e8`) and its depth is 0 (`0x730d42`).
+                        // Dry, its splash line cannot cross and stores 0; swimming, it stops the
+                        // swim at once (`0x730e8f` -> `0x721290` -> `0x7212f0` -> `0x6eb020`),
+                        // which the create's decision then finds stopped.
+                        let constructed = usize::from(matches!(
+                            b.swim_owed,
+                            SwimOwed::Create { still: true }
+                                | SwimOwed::CreatePlayer { still: true }
+                        ));
+                        // The walk's verdict is queued (`0x6f0bba`); one as its movement arrives
+                        // runs at once (`0x6eb9a6`), with no event.
+                        let queued = match b.swim_owed {
+                            SwimOwed::None => true,
+                            SwimOwed::Status => {
+                                b.block.flags & benilla_movement::flags::KEEPS_LISTED != 0
+                            }
+                            SwimOwed::Create { .. } | SwimOwed::CreatePlayer { .. } => false,
+                        };
+                        if b.swim_owed != SwimOwed::None {
+                            b.swim_owed = SwimOwed::None;
+                        }
+                        for (i, height) in heights.into_iter().flatten().enumerate() {
+                            let was = b.block.flags & benilla_movement::flags::SWIMMING != 0;
+                            let read = if i < constructed { None } else { depth };
+                            if let Some(dry) = dry.as_mut().filter(|_| !was) {
+                                dry.0.push(crate::player::DryDecision {
+                                    unit: crate::player::Decided::Unit(e),
+                                    depth: read.unwrap_or(0.0),
+                                    h: height.0,
+                                    create: i < silent,
+                                });
+                            }
+                            let swims = block_swims(&b.block, read, height.0, store.0.unit_flags());
+                            if swims != was {
+                                super::body::swim_decided(b, swims);
+                                // A start at once takes the body off the movers list unless
+                                // something keeps it there (`0x721210` -> `0x6ebf70` ->
+                                // `0x6eaf50`), as after the constructor's stop listed it.
+                                if swims && !queued {
+                                    super::body::unlist(b, true, &mut facets.source());
+                                }
+                                // The queued verb's own move event (`0x6eff05`, `0x6efaaa`).
+                                b.repick.event(queued);
+                                // One word in the reference: the stop clears the granted swim too.
+                                if let Some(m) = modes.as_mut().filter(|_| !swims) {
+                                    if m.0.intersects(
+                                        crate::units::creature_anim::move_flags::SWIMMING,
+                                    ) {
+                                        m.0.remove(
+                                            crate::units::creature_anim::move_flags::SWIMMING,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // The mark is the block's swim, once its movement was decided.
+            if rides || b.swim_owed == SwimOwed::None {
+                let swims = !rides && b.block.flags & benilla_movement::flags::SWIMMING != 0;
+                if swims && !marked {
+                    commands.entity(e).insert(CreatureSwimming);
+                } else if !swims && marked {
+                    commands.entity(e).remove::<CreatureSwimming>();
+                }
+            }
+            continue;
+        }
         let evaluated = stamp.0;
         // What this visit does to the stamp: set it, drop it, or leave it.
         let (mut set, mut dropped) = (false, false);
-        let due = !evaluated || t.is_changed() || store.as_ref().is_some_and(|s| s.is_changed());
+        let due = !evaluated
+            || t.is_changed()
+            || world.room_changed(e)
+            || store.as_ref().is_some_and(|s| s.is_changed())
+            || modes.as_ref().is_some_and(|m| m.is_changed());
+        let mut decided = None;
         if due {
             if parked && !embodied {
                 // A parked unit drops its stamp, so the frame it wakes re-asks the water it
                 // stands in.
                 dropped = true;
-            } else if !ground_derived(net.kind, splined, clamped, embodied, relayed) {
+            } else if !derived {
                 // A kind no input can admit (a GameObject) is stamped once, so the gate drops
                 // it; a player can join the set standing still, and stays unstamped. GameObjects
-                // don't swim; a relayed player's flag arrives on the wire.
+                // don't swim; a relayed player's block is decided as it moves.
                 set = !evaluated && !matches!(net.kind, EntityKind::Unit | EntityKind::Player);
+            } else if aboard {
+                dropped = true;
+                decided = Some(false);
             } else {
                 // The unit's own room decides whose liquid answers (an interior's, not the ADT
                 // water over it). An unsettled claim may not enter swim, but a stale mark may
                 // always clear; unstamped, it is retried until the claim lands.
-                let who = benilla_world::world_point::Subject::Unit(e);
-                if marked || world.room_settled(who) {
+                // The room is looked up once, for this test and the liquid query both.
+                let wow = bevy_to_wow(t.translation);
+                let claim = world.claim_at(benilla_world::world_point::Subject::Unit(e), wow);
+                if marked || claim != benilla_world::liquid::LiquidClaim::Unknown {
                     set = !evaluated;
-                    let wow = bevy_to_wow(t.translation);
                     let depth = world
-                        .water_surface_at(who, wow)
-                        .map_or(f32::MIN, |s| s - wow[2]);
-                    let boundary = swim_enter_depth(collision.copied().unwrap_or_default().0);
+                        .liquid_at_claimed(claim, wow)
+                        .map(|hit| hit.surface_z - wow[2]);
+                    let h = collision.copied().unwrap_or_default().0;
                     // Flags read 0 until the descriptor block lands; a changed `ObjectStore`
                     // re-asks then.
-                    let flags = store.map_or(0, |s| s.0.unit_flags());
-                    let swimming = creature_swim_state(marked, depth, boundary, flags);
-                    if swimming != marked {
-                        if swimming {
-                            commands.entity(e).insert(CreatureSwimming);
-                        } else {
-                            commands.entity(e).remove::<CreatureSwimming>();
-                        }
+                    let flags = store.as_ref().map_or(0, |s| s.0.unit_flags());
+                    decided = Some(creature_swim_state(marked, depth, h, flags));
+                    // A unit with no movement block, which the reference never has: its
+                    // decisions are these, and none is known for a create's.
+                    if let Some(dry) = dry.as_mut().filter(|_| !marked) {
+                        dry.0.push(crate::player::DryDecision {
+                            unit: crate::player::Decided::Unit(e),
+                            depth: depth.unwrap_or(0.0),
+                            h,
+                            create: false,
+                        });
                     }
                 }
             }
         }
-        let stamped = set || (evaluated && !dropped && !epoch_moved);
+        match decided {
+            Some(true) if !marked => {
+                commands.entity(e).insert(CreatureSwimming);
+            }
+            Some(false) if marked => {
+                commands.entity(e).remove::<CreatureSwimming>();
+            }
+            _ => {}
+        }
+        let stamped = set || (evaluated && !dropped && !liquids_changed);
         if stamped != evaluated {
             stamp.0 = stamped;
         }
@@ -889,9 +1204,37 @@ mod tests {
             catmull_rom: !grounded,
             end_facing: benilla_protocol::MonsterMoveFacing::None,
             cycle: None,
+            backward: false,
         };
         let now = Instant::now();
         (spline, now)
+    }
+
+    /// A backward walk faces its tangent less π (`0x98cc29`); a fixed or falling one keeps the
+    /// facing. A flying one banks by its travel, not the turned facing.
+    #[test]
+    fn a_backward_path_faces_away_from_its_tangent() {
+        let line = vec![[0.0, 0.0, 0.0], [0.0, 10.0, 0.0]];
+        let (mut s, now) = spline_at(line, true, 0.5);
+        s.backward = true;
+        let facing = s.sample(now).1.expect("faced");
+        assert!((facing - 3.0 * PI / 2.0).abs() < 1e-5, "{facing}");
+        s.facing_fixed = true;
+        assert_eq!(s.sample(now).1, None);
+        s.facing_fixed = false;
+        s.fall_from = Some(0.0);
+        assert_eq!(s.sample(now).1, None);
+        assert_eq!(s.turned_kept(1.0), Some(1.0 + PI));
+        s.backward = false;
+        assert_eq!(s.turned_kept(1.0), None);
+
+        let turn = vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0]];
+        let (mut s, now) = spline_at(turn, false, 0.48);
+        let forward = s.flight_attitude(now);
+        s.backward = true;
+        let back = s.flight_attitude(now);
+        assert!(forward.1.abs() > 0.1, "banked: {forward:?}");
+        assert!((forward.1 - back.1).abs() < 1e-4, "{forward:?} {back:?}");
     }
 
     /// A knockback (`MoveKnockbackFrom`: 2 yd high over 10 s, `a = 8h/T²`) arcs over the chord,
@@ -1050,6 +1393,75 @@ mod tests {
         assert!(matches!(s.end_facing, MonsterMoveFacing::Angle(a) if a == 2.0));
     }
 
+    /// A backward path with a fixed facing turns the kept one half way round on every step, as the
+    /// mover's does (`0x98cc29`), in the world and on a deck.
+    #[test]
+    fn a_fixed_backward_path_turns_the_kept_facing_each_step() {
+        const SHIP: u64 = 5;
+        for deck in [None, Some(SHIP)] {
+            let mut app = App::new();
+            app.init_resource::<Time>()
+                .add_systems(Update, sample_splines);
+            let (mut s, _) = spline_at(vec![[0.0; 3], [10.0, 0.0, 0.0]], true, 0.1);
+            s.duration = Duration::from_secs(1000);
+            (s.backward, s.facing_fixed, s.deck) = (true, true, deck);
+            let unit = app
+                .world_mut()
+                .spawn((s, Transform::from_rotation(Quat::from_rotation_y(1.0))))
+                .id();
+            if deck.is_some() {
+                app.world_mut().entity_mut(unit).insert(
+                    crate::game_world::transport::TransportRider {
+                        transport_guid: SHIP,
+                        local_pos: [0.0; 3],
+                        local_orientation: 1.0,
+                        seat: -1,
+                    },
+                );
+            }
+            for turned in [1.0 + PI, 1.0] {
+                app.update();
+                let yaw = match app
+                    .world()
+                    .get::<crate::game_world::transport::TransportRider>(unit)
+                {
+                    Some(rider) => rider.local_orientation,
+                    None => {
+                        super::super::yaw_of(app.world().get::<Transform>(unit).unwrap().rotation)
+                    }
+                };
+                let off = (yaw - turned + PI).rem_euclid(TAU) - PI;
+                assert!(off.abs() < 1e-4, "{deck:?}: {yaw} {turned}");
+            }
+        }
+    }
+
+    /// A create's walk runs backward on its flags' backward bit (`0x6f1240`).
+    #[test]
+    fn a_created_backward_walk_is_backward() {
+        let s = create_spline(CreateSpline {
+            path: vec![[0.0, 0.0, 0.0], [20.0, 0.0, 0.0]],
+            id: 7,
+            time_passed_ms: 0,
+            duration_ms: 12_000,
+            flying: false,
+            cyclic: false,
+            enter_cycle: false,
+            duration_mods: [1.0, 1.0],
+            phantoms: [[0.0; 3]; 2],
+            run_mode: true,
+            arc: None,
+            facing_fixed: false,
+            falling: false,
+            final_facing: MonsterMoveFacing::Angle(2.0),
+            catmull_rom: true,
+            flags: BACKWARD_PATH,
+            effect_start_ms: 0,
+        })
+        .expect("a live walk");
+        assert!(s.backward);
+    }
+
     /// A walk that ends hands its final facing on; one with none leaves nothing.
     #[test]
     fn a_finished_walk_leaves_its_final_facing() {
@@ -1079,6 +1491,75 @@ mod tests {
         assert!(w
             .get::<super::super::facing::WalkEndFacing>(plain)
             .is_none());
+    }
+
+    /// A deck path ends facing its spot, in the deck's frame, or its unit, from the world into it
+    /// (`0x6eb0f6`); a unit not there keeps the walk's facing, a backward fixed one its turned one.
+    #[test]
+    fn a_deck_walk_ends_facing_in_the_decks_frame() {
+        use super::super::facing::apply_walk_end_facing;
+        use crate::game_world::transport::TransportRider;
+        use benilla_session::net::GuidIndex;
+        use std::f32::consts::FRAC_PI_2;
+        const SHIP: u64 = 5;
+        const ASHORE: u64 = 6;
+        const ABOARD: u64 = 7;
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<GuidIndex>()
+            .add_systems(Update, (sample_splines, apply_walk_end_facing).chain());
+        let deck = Transform::from_translation(wow_to_bevy([100.0, 200.0, 10.0]))
+            .with_rotation(Quat::from_rotation_y(1.0));
+        let on_deck =
+            |p: [f32; 3]| Transform::from_translation(deck.transform_point(wow_to_bevy(p)));
+        let rider = |local_pos| TransportRider {
+            transport_guid: SHIP,
+            local_pos,
+            local_orientation: 0.5,
+            seat: -1,
+        };
+        let ship = app.world_mut().spawn(deck).id();
+        // Off the deck's left, in the world.
+        let ashore = app.world_mut().spawn(on_deck([4.0, -3.0, 0.0])).id();
+        // Behind the path's end, its world pose not composed yet.
+        let aboard = app
+            .world_mut()
+            .spawn((Transform::default(), rider([1.0, 0.0, 0.0])))
+            .id();
+        app.world_mut().resource_mut::<GuidIndex>().0.extend([
+            (SHIP, ship),
+            (ASHORE, ashore),
+            (ABOARD, aboard),
+        ]);
+        let cases = [
+            (MonsterMoveFacing::Spot([4.0, 3.0, 0.0]), false, FRAC_PI_2),
+            (MonsterMoveFacing::Target(ASHORE), false, -FRAC_PI_2),
+            (MonsterMoveFacing::Target(ABOARD), false, PI),
+            (MonsterMoveFacing::Target(0x99), false, 0.0),
+            (MonsterMoveFacing::Angle(2.0), false, 2.0),
+            (MonsterMoveFacing::Spot([4.0, 3.0, 0.0]), true, FRAC_PI_2),
+            (MonsterMoveFacing::Target(0x99), true, 0.5 - PI),
+        ];
+        let units = cases.map(|(end_facing, turned, want)| {
+            let (mut s, _) = spline_at(vec![[0.0; 3], [4.0, 0.0, 0.0]], true, 2.0);
+            (s.deck, s.end_facing) = (Some(SHIP), end_facing);
+            (s.backward, s.facing_fixed) = (turned, turned);
+            let e = app
+                .world_mut()
+                .spawn((s, Transform::default(), rider([0.0; 3])))
+                .id();
+            (e, end_facing, want)
+        });
+        app.update();
+        for (e, end_facing, want) in units {
+            let yaw = app
+                .world()
+                .get::<TransportRider>(e)
+                .unwrap()
+                .local_orientation;
+            let off = (yaw - want + PI).rem_euclid(TAU) - PI;
+            assert!(off.abs() < 1e-4, "{end_facing:?}: {yaw}, want {want}");
+        }
     }
 
     /// A flyer that ends its path on a climb hovers level (`0x6eb0b0` stops the move, `0x71fd80`
@@ -1117,6 +1598,38 @@ mod tests {
         let (yaw, pitch, roll) = euler(done);
         assert!((yaw - heading).abs() < 1e-3, "the heading is kept: {yaw}");
         assert_eq!((pitch, roll), (0.0, 0.0), "hovers level");
+    }
+
+    /// A walk no movement block runs tells its end as a block's does (`0x6eb1bf`-`0x6eb1f5`), a deck
+    /// path's too, and nothing before it.
+    #[test]
+    fn a_walks_end_is_told_as_a_paths_is() {
+        for deck in [None, Some(5)] {
+            for (arc, falls, frac, event, loud) in [
+                (true, false, 2.0, false, Some(true)),
+                (false, true, 2.0, false, Some(false)),
+                (false, false, 2.0, true, None),
+                (true, false, 0.1, false, None),
+            ] {
+                let mut app = App::new();
+                app.add_plugins(MinimalPlugins)
+                    .add_systems(Update, sample_splines);
+                let (mut s, _) = spline_at(vec![[0.0, 0.0, 2.0], [5.0, 0.0, 0.0]], true, frac);
+                s.deck = deck;
+                s.arc = arc.then_some(SplineArc {
+                    vertical_acceleration: 0.2,
+                    effect_start_ms: 0,
+                });
+                s.fall_from = falls.then_some(2.0);
+                let e = app.world_mut().spawn((Transform::default(), s)).id();
+                app.update();
+                let cue = app.world().get::<super::MoveEventCue>(e).unwrap();
+                let what = format!("{deck:?} arc {arc} falls {falls} at {frac}");
+                assert_eq!(cue.0 != 0, event, "{what}");
+                assert_eq!(cue.1.landed.map(|l| l.loud), loud, "{what}");
+                assert!(cue.1.landed.is_none_or(|l| l.flags.is_empty()), "{what}");
+            }
+        }
     }
 
     /// A cyclic path never ends: the spline stays and no end facing is owed.
@@ -1188,7 +1701,7 @@ mod tests {
         }
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
-            .init_resource::<crate::net::GuidIndex>()
+            .init_resource::<benilla_session::net::GuidIndex>()
             .add_systems(
                 Update,
                 (despawn, sample_splines, apply_walk_end_facing).chain(),
@@ -1328,8 +1841,8 @@ mod tests {
 /// `Creature.cpp:517`); with any one of the three gate bits it swims.
 #[cfg(test)]
 mod swim_gate {
-    use super::{creature_swim_state, CREATURE_SWIM_EXIT_BAND};
-    use crate::player::swim_enter_depth;
+    use super::creature_swim_state;
+    use crate::player::{swim_enter_depth, swim_exit_depth};
 
     /// The Shore Strider from the DBCs: display 4945 → CreatureModelData 35 (`SeaGiant.mdx`),
     /// `collisionHeight` 2.083, `CreatureDisplayInfo.scale` 1.75, `modelScale` 1.0.
@@ -1340,13 +1853,18 @@ mod swim_gate {
     const PLAYER_CONTROLLED: u32 = 0x8;
     const PET_IN_COMBAT: u32 = 0x800;
 
+    /// The sea giant's swim line as an f32 depth, 2.73393750191 (the line itself is 2.73393756151).
+    fn boundary() -> f32 {
+        swim_enter_depth(SEA_GIANT_H) as f32
+    }
+
     #[test]
     fn a_sea_giant_walks_the_lakebed_however_deep_the_water() {
-        let boundary = swim_enter_depth(SEA_GIANT_H);
+        let boundary = boundary();
         // Just past the boundary, then far past it.
         for depth in [boundary + 0.01, boundary * 2.0, 100.0] {
             assert!(
-                !creature_swim_state(false, depth, boundary, NO_FLAGS),
+                !creature_swim_state(false, Some(depth), SEA_GIANT_H, NO_FLAGS),
                 "a unit with no swim flag must never enter swim (depth {depth})"
             );
         }
@@ -1355,7 +1873,7 @@ mod swim_gate {
     /// Any one of the three bits admits the unit on the same depth law.
     #[test]
     fn a_flagged_unit_still_enters_on_the_same_depth_law() {
-        let boundary = swim_enter_depth(SEA_GIANT_H);
+        let boundary = boundary();
         for flags in [
             USE_SWIM_ANIMATION,
             PLAYER_CONTROLLED,
@@ -1363,51 +1881,80 @@ mod swim_gate {
             USE_SWIM_ANIMATION | PLAYER_CONTROLLED | PET_IN_COMBAT,
         ] {
             assert!(
-                creature_swim_state(false, boundary + 0.01, boundary, flags),
+                creature_swim_state(false, Some(boundary + 0.01), SEA_GIANT_H, flags),
                 "flags {flags:#x} deep enough → swims"
             );
             assert!(
-                !creature_swim_state(false, boundary, boundary, flags),
-                "flags {flags:#x} exactly at the boundary → not yet (the compare is STRICT)"
+                !creature_swim_state(false, Some(boundary), SEA_GIANT_H, flags),
+                "flags {flags:#x} at the boundary → not yet (the compare is STRICT)"
             );
         }
     }
 
-    /// Leaving keeps the 1/36-yd band and is inclusive at its edge (a parity test), where entering
-    /// is strict (a ZF test).
+    /// Leaving keeps the 1/36-yd band and is inclusive at its edge, where entering is strict.
     #[test]
     fn leaving_keeps_its_hysteresis_and_is_inclusive_where_entering_is_strict() {
-        let boundary = swim_enter_depth(SEA_GIANT_H);
+        let stay = swim_exit_depth(SEA_GIANT_H);
         let flags = USE_SWIM_ANIMATION;
         assert!(
-            creature_swim_state(true, boundary - CREATURE_SWIM_EXIT_BAND, boundary, flags),
+            creature_swim_state(true, Some(stay), SEA_GIANT_H, flags),
             "exactly at the lower edge it holds (the stay compare is inclusive)"
         );
         assert!(
-            !creature_swim_state(
-                true,
-                boundary - CREATURE_SWIM_EXIT_BAND - 1e-4,
-                boundary,
-                flags
-            ),
+            !creature_swim_state(true, Some(stay - 1e-4), SEA_GIANT_H, flags),
             "below the band it leaves"
         );
         assert!(
-            !creature_swim_state(true, f32::MIN, boundary, flags),
+            !creature_swim_state(true, None, SEA_GIANT_H, flags),
             "no liquid at all leaves"
+        );
+    }
+
+    /// The creature's start and stay read the line unrounded, as the player's do (`0x730d90`-
+    /// `0x730db6`): at a human male's height, a depth of 0x3fbf6ba1 (1.49547207355) is under
+    /// the stay line f32(1.52324992418 - 1/36) = 1.49547219276 and stops, which the line rounded
+    /// first keeps; at h 2.0310004 the depth 0x3fc2f9de (1.52325034142) is past the line
+    /// 1.52325028181 and starts. A NaN depth keeps a swimmer and starts nobody.
+    #[test]
+    fn a_creature_s_lines_are_unrounded_and_a_nan_depth_keeps_it() {
+        let flags = USE_SWIM_ANIMATION;
+        let at = |bits: u32| Some(f32::from_bits(bits));
+        let human_male = 2.031;
+        assert!(creature_swim_state(
+            true,
+            at(0x3fbf_6ba2),
+            human_male,
+            flags
+        ));
+        assert!(
+            !creature_swim_state(true, at(0x3fbf_6ba1), human_male, flags),
+            "stops"
+        );
+        let h = f32::from_bits(0x4001_fbe9);
+        assert!(!creature_swim_state(false, at(0x3fc2_f9dd), h, flags));
+        assert!(
+            creature_swim_state(false, at(0x3fc2_f9de), h, flags),
+            "starts"
+        );
+        assert!(
+            creature_swim_state(true, Some(f32::NAN), human_male, flags),
+            "NaN stays"
+        );
+        assert!(
+            !creature_swim_state(false, Some(f32::NAN), human_male, flags),
+            "NaN starts not"
         );
     }
 
     /// Losing the flag mid-water (a charm ending) stops the swim at any depth.
     #[test]
     fn losing_the_flag_mid_water_stops_the_swim_at_any_depth() {
-        let boundary = swim_enter_depth(SEA_GIANT_H);
         assert!(
-            creature_swim_state(true, 100.0, boundary, PLAYER_CONTROLLED),
+            creature_swim_state(true, Some(100.0), SEA_GIANT_H, PLAYER_CONTROLLED),
             "charmed and deep: swimming"
         );
         assert!(
-            !creature_swim_state(true, 100.0, boundary, NO_FLAGS),
+            !creature_swim_state(true, Some(100.0), SEA_GIANT_H, NO_FLAGS),
             "charm ends, still 100 yd down: the reference stops it anyway"
         );
     }
@@ -1415,12 +1962,16 @@ mod swim_gate {
     /// Flags 0 before the descriptor block lands cannot enter; the real flags then can.
     #[test]
     fn an_unresolved_descriptor_cannot_enter_but_is_not_stuck() {
-        let boundary = swim_enter_depth(SEA_GIANT_H);
-        assert!(!creature_swim_state(false, 100.0, boundary, NO_FLAGS));
+        assert!(!creature_swim_state(
+            false,
+            Some(100.0),
+            SEA_GIANT_H,
+            NO_FLAGS
+        ));
         assert!(creature_swim_state(
             false,
-            100.0,
-            boundary,
+            Some(100.0),
+            SEA_GIANT_H,
             USE_SWIM_ANIMATION
         ));
     }
@@ -1432,67 +1983,33 @@ mod swim_gate {
 mod server_moved_players {
     use std::time::{Duration, Instant};
 
-    use avian3d::prelude::*;
     use benilla_assets::coords::wow_to_bevy;
     use benilla_protocol::EntityKind;
     use bevy::ecs::system::RunSystemOnce;
     use bevy::prelude::*;
 
+    use super::super::body::SwimOwed;
     use super::{ground_derived, CreatureSwimming, Spline};
-    use crate::net::{NetEntity, RemoteMotion};
-    use benilla_world::collision::ColliderEpoch;
+    use crate::net::RemoteMotion;
+    use crate::units::entities::CollisionHeight;
+    use benilla_session::net::NetEntity;
 
-    /// The rims the waypoints stand on, and the trench floor 2.5 yd below, within the probe.
+    /// The rims the waypoints stand on.
     const RIM_Z: f32 = 10.0;
-    const FLOOR_Y: f32 = 7.5;
 
     /// The two waypoints, raw WoW, both on a rim: the chord is level at [`RIM_Z`].
     const RIM_A: [f32; 3] = [0.0, 9.0, RIM_Z];
     const RIM_B: [f32; 3] = [0.0, -9.0, RIM_Z];
 
-    /// A ground strip: the `(bevy x, bevy y)` profile extruded ±5 along Bevy Z, faces up.
-    fn ground_strip(app: &mut App, profile: &[(f32, f32)]) -> Entity {
-        let mut verts = Vec::new();
-        let mut tris = Vec::new();
-        for (i, &(x, y)) in profile.iter().enumerate() {
-            verts.push(Vec3::new(x, y, -5.0));
-            verts.push(Vec3::new(x, y, 5.0));
-            if i > 0 {
-                let b = (i as u32 - 1) * 2;
-                tris.push([b, b + 1, b + 3]);
-                tris.push([b, b + 3, b + 2]);
-            }
-        }
-        app.world_mut()
-            .spawn((
-                RigidBody::Static,
-                Collider::trimesh(verts, tris),
-                Transform::default(),
-            ))
-            .id()
-    }
-
-    /// The hollow, and one `kind` body on the chord over its floor.
-    fn hollow(kind: EntityKind) -> (App, Entity) {
+    /// A dry world, and one `kind` body half-way between the two rims.
+    fn dry(kind: EntityKind) -> (App, Entity) {
         let mut app = App::new();
-        app.init_resource::<benilla_world::collision::MoverTraceExclusions>();
         app.add_plugins((
             MinimalPlugins,
             bevy::transform::TransformPlugin,
             bevy::asset::AssetPlugin::default(),
-            bevy::scene::ScenePlugin,
-            PhysicsPlugins::new(bevy::app::PostUpdate),
         ));
-        app.init_asset::<Mesh>().init_resource::<ColliderEpoch>();
         benilla_world::world_point::init_world_point_resources(app.world_mut());
-        app.finish();
-        app.cleanup();
-        // rim ─╮        ╭─ rim
-        //      ╰────────╯   the flat floor the chord flies over
-        ground_strip(
-            &mut app,
-            &[(-9.0, RIM_Z), (-3.0, FLOOR_Y), (3.0, FLOOR_Y), (9.0, RIM_Z)],
-        );
         let body = app
             .world_mut()
             .spawn((
@@ -1505,7 +2022,7 @@ mod server_moved_players {
                 Transform::from_translation(wow_to_bevy([0.0, 0.0, RIM_Z])),
             ))
             .id();
-        app.update(); // seats Position/Rotation and the collider trees
+        app.update();
         (app, body)
     }
 
@@ -1524,6 +2041,7 @@ mod server_moved_players {
             catmull_rom: false,
             end_facing: benilla_protocol::MonsterMoveFacing::None,
             cycle: None,
+            backward: false,
         });
     }
 
@@ -1531,10 +2049,12 @@ mod server_moved_players {
         RemoteMotion {
             wow_pos: [0.0, 0.0, RIM_Z],
             orientation: 0.0,
-            flags: crate::creature_anim::move_flags::FORWARD,
+            flags: crate::units::creature_anim::move_flags::FORWARD,
             pitch: 0.0,
             speed: 7.0,
+            base_speed: None,
             vertical_velocity: 0.0,
+            air: None,
             jump_xy_vel: [0.0; 2],
             fall_start_z: None,
             fall: None,
@@ -1549,7 +2069,7 @@ mod server_moved_players {
     /// relayed one, whose flag is the wire's. PLAYER_CONTROLLED (bit 3) is on every player object.
     #[test]
     fn the_swim_mark_reaches_a_bot_and_not_a_relayed_player() {
-        let (mut app, bot) = hollow(EntityKind::Player);
+        let (mut app, bot) = dry(EntityKind::Player);
         walking(&mut app, bot);
         app.world_mut().entity_mut(bot).insert(CreatureSwimming);
 
@@ -1585,25 +2105,715 @@ mod server_moved_players {
         );
     }
 
-    /// A GameObject is stamped on its first visit, so the mark's gate stops walking it each frame.
+    /// A creature with the swim animation (`0x8000`) swims in every kind of liquid past the line
+    /// over its feet, and leaves each where it is shallow.
     #[test]
-    fn a_gameobject_leaves_the_swim_mark_after_one_visit() {
-        let (mut app, go) = hollow(EntityKind::GameObject);
+    fn a_creature_swims_in_magma_and_slime_as_in_water() {
+        use benilla_formats::LiquidKind::*;
+        for kind in [Still, Ocean, Slime, Magma] {
+            for (over_feet, swims) in [(3.0, true), (1.0, false)] {
+                let (mut app, body) = dry(EntityKind::Unit);
+                app.world_mut().entity_mut(body).insert((
+                    benilla_session::net::ObjectStore(benilla_protocol::ObjectFields::from_pairs(
+                        &[(benilla_protocol::field::FIELD_UNIT_FLAGS, 0x8000)],
+                    )),
+                    benilla_world::wmo_portal::UnitWmoRoom::default(),
+                ));
+                benilla_world::world_point::lay_liquid_for_tests(
+                    app.world_mut(),
+                    kind,
+                    RIM_Z + over_feet,
+                );
+                app.world_mut()
+                    .run_system_once(super::mark_swimming_creatures)
+                    .expect("run the swim mark");
+                assert_eq!(
+                    app.world().get::<CreatureSwimming>(body).is_some(),
+                    swims,
+                    "{kind:?} {over_feet} yd over the feet"
+                );
+            }
+        }
+    }
+
+    /// One run of the mark for a unit `h` tall that may swim, its feet at `z` under still water
+    /// laid at `level`: through its movement block's path when it has one (`body`, the block's
+    /// flags), else through the marker's own, `marked` or not. Says whether it swims after.
+    fn decided_at(level: f32, z: f32, h: f32, body: Option<u32>, marked: bool) -> bool {
+        let (mut app, unit) = dry(EntityKind::Unit);
+        // A map with no tile answers every ask.
+        app.insert_resource(benilla_world::terrain_stream::FacetMap::new(
+            false,
+            |_, _| false,
+        ));
+        let mut entity = app.world_mut().entity_mut(unit);
+        entity.insert((
+            benilla_session::net::ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[(
+                benilla_protocol::field::FIELD_UNIT_FLAGS,
+                0x8000,
+            )])),
+            benilla_world::wmo_portal::UnitWmoRoom::default(),
+            crate::net::UnitMoveModes::default(),
+            CollisionHeight(h),
+            Transform::from_translation(wow_to_bevy([0.0, 0.0, z])),
+        ));
+        if let Some(flags) = body {
+            let mut b = crate::net::UnitBody::default();
+            b.block.flags = flags;
+            b.swim_owed = SwimOwed::Status;
+            entity.insert(b);
+        }
+        if marked {
+            entity.insert(CreatureSwimming);
+        }
+        benilla_world::world_point::lay_liquid_for_tests(
+            app.world_mut(),
+            benilla_formats::LiquidKind::Still,
+            level,
+        );
         app.world_mut()
             .run_system_once(super::mark_swimming_creatures)
             .expect("run the swim mark");
-        assert!(app.world().get::<super::SwimStamp>(go).is_some_and(|s| s.0));
+        app.world().get::<CreatureSwimming>(unit).is_some()
     }
 
-    /// A stamp holds while the entity and the world's colliders stay put and through a move of
-    /// the entity itself; a collider epoch change drops it, and the next visit stamps it again.
+    /// Both of the mark's paths, a unit with a movement block and one without, read the line
+    /// unrounded (`0x730d90`-`0x730db6`), at the unit's own height. Water at 2 yd and the feet at
+    /// `2 - depth` give each depth exactly. A swimmer 2.031 tall stays at 1.49547219276
+    /// (0x3fbf6ba2), its stay line, and stops an ulp under it; one 2.0310004 tall starts at
+    /// 1.52325034142 (0x3fc2f9de), past its line 1.52325028181, and not an ulp under.
     #[test]
-    fn a_stamp_holds_until_the_collider_epoch_moves() {
-        let (mut app, go) = hollow(EntityKind::GameObject);
+    fn both_paths_of_the_mark_read_the_line_unrounded() {
+        use benilla_movement::flags::SWIMMING;
+        let at = |h: f32, depth: u32, body: Option<u32>, marked: bool| {
+            let depth = f32::from_bits(depth);
+            decided_at(2.0, 2.0 - depth, h, body, marked)
+        };
+        let (stays, starts) = (2.031, f32::from_bits(0x4001_fbe9));
+        for (path, swimmer, walker) in [
+            ("block", (Some(SWIMMING), false), (Some(0), false)),
+            ("marker", (None, true), (None, false)),
+        ] {
+            let ((sb, sm), (wb, wm)) = (swimmer, walker);
+            assert!(at(stays, 0x3fbf_6ba2, sb, sm), "{path}: at the stay line");
+            assert!(
+                !at(stays, 0x3fbf_6ba1, sb, sm),
+                "{path}: under it, it stops"
+            );
+            assert!(
+                at(starts, 0x3fc2_f9de, wb, wm),
+                "{path}: past the line, it starts"
+            );
+            assert!(!at(starts, 0x3fc2_f9dd, wb, wm), "{path}: short of it");
+        }
+    }
+
+    /// A creature that may swim, 3 yd under water, with its body's two flags words, and the mark.
+    fn submerged(flags: u32, flags2: u16) -> (App, Entity, bevy::ecs::system::SystemId) {
+        let (mut app, unit) = dry(EntityKind::Unit);
+        let mut body = crate::net::UnitBody::default();
+        body.block.flags = flags;
+        body.block.flags2 = flags2;
+        body.swim_owed = SwimOwed::Status;
+        // A map with no tile answers every ask.
+        app.insert_resource(benilla_world::terrain_stream::FacetMap::new(
+            false,
+            |_, _| false,
+        ));
+        app.world_mut().entity_mut(unit).insert((
+            benilla_session::net::ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[(
+                benilla_protocol::field::FIELD_UNIT_FLAGS,
+                0x8000,
+            )])),
+            benilla_world::wmo_portal::UnitWmoRoom::default(),
+            crate::net::UnitMoveModes::default(),
+            body,
+        ));
+        benilla_world::world_point::lay_liquid_for_tests(
+            app.world_mut(),
+            benilla_formats::LiquidKind::Still,
+            RIM_Z + 3.0,
+        );
         let mark = app
             .world_mut()
             .register_system(super::mark_swimming_creatures);
-        let stamped = |app: &App| app.world().get::<super::SwimStamp>(go).is_some_and(|s| s.0);
+        (app, unit, mark)
+    }
+
+    /// Runs the mark and says whether the unit swims.
+    fn swims_after(app: &mut App, unit: Entity, mark: bevy::ecs::system::SystemId) -> bool {
+        app.world_mut().run_system(mark).expect("run the swim mark");
+        app.world().get::<CreatureSwimming>(unit).is_some()
+    }
+
+    /// Puts the unit's feet `up` yd over the rim.
+    fn lift(app: &mut App, unit: Entity, up: f32) {
+        app.world_mut()
+            .get_mut::<Transform>(unit)
+            .expect("the unit has a transform")
+            .translation = wow_to_bevy([0.0, 0.0, RIM_Z + up]);
+    }
+
+    /// The second word's `0x4` leaves the swim bit as the server sent it, under water and out
+    /// (`0x730d1f`).
+    #[test]
+    fn a_creature_with_the_second_word_s_0x4_keeps_the_swim_it_was_sent() {
+        use benilla_movement::flags::SWIMMING;
+        for (flags, swims) in [(0, false), (SWIMMING, true)] {
+            let (mut app, unit, mark) = submerged(flags, 0x4);
+            assert_eq!(swims_after(&mut app, unit, mark), swims, "under water");
+            lift(&mut app, unit, 10.0);
+            assert_eq!(swims_after(&mut app, unit, mark), swims, "over it");
+        }
+    }
+
+    /// A rider doesn't swim however deep its deck is, and swims from the frame it leaves the deck,
+    /// without a move of its own (`0x730d75`).
+    #[test]
+    fn a_creature_aboard_a_transport_does_not_swim() {
+        let (mut app, unit, mark) = submerged(0, 0);
+        assert!(swims_after(&mut app, unit, mark), "in the water");
+        app.world_mut()
+            .entity_mut(unit)
+            .insert(crate::game_world::transport::TransportRider {
+                transport_guid: 9,
+                local_pos: [0.0; 3],
+                local_orientation: 0.0,
+                seat: -1,
+            });
+        lift(&mut app, unit, 0.0);
+        assert!(!swims_after(&mut app, unit, mark), "aboard");
+        assert!(!swims_after(&mut app, unit, mark), "and it stays so");
+        app.world_mut()
+            .entity_mut(unit)
+            .remove::<crate::game_world::transport::TransportRider>();
+        assert!(swims_after(&mut app, unit, mark), "overboard");
+    }
+
+    /// A swimmer sent as flying too keeps swimming over the water (`0x730e83`), until its flight
+    /// starts anew: a take-off clears the swim (`0x989890`). One sent as flying alone swims by its
+    /// depth.
+    #[test]
+    fn a_flying_swimmer_swims_on_until_it_takes_off() {
+        use benilla_movement::flags::{CAN_FLY, FLYING, SWIMMING};
+        let (mut app, unit, mark) = submerged(CAN_FLY | FLYING | SWIMMING, 0);
+        lift(&mut app, unit, 10.0);
+        assert!(swims_after(&mut app, unit, mark), "held over the water");
+        // The opcode's two writes, with the unit where it was.
+        let mut entity = app.world_mut().entity_mut(unit);
+        assert!(entity
+            .get_mut::<crate::net::UnitBody>()
+            .expect("the unit has a body")
+            .block
+            .start_flight());
+        entity.insert(crate::net::UnitMoveModes(
+            crate::units::creature_anim::move_flags::FLYING,
+        ));
+        assert!(!swims_after(&mut app, unit, mark), "in the air");
+
+        let (mut app, unit, mark) = submerged(CAN_FLY | FLYING, 0);
+        assert!(swims_after(&mut app, unit, mark), "a flyer under water");
+        app.world_mut()
+            .get_mut::<crate::net::UnitBody>(unit)
+            .expect("the unit has a body")
+            .listed = true;
+        lift(&mut app, unit, 10.0);
+        assert!(!swims_after(&mut app, unit, mark), "and out of it");
+    }
+
+    /// The walk's verdict is a queued event that re-picks the base (`0x6eff05`, `0x6efaaa` ->
+    /// `0x73ed10`); one a still unit's movement brings runs at once with none (`0x6eb9a6`).
+    #[test]
+    fn a_walked_creature_s_swim_verdict_re_picks() {
+        let due = |app: &App, unit| {
+            let body = app.world().get::<crate::net::UnitBody>(unit);
+            body.expect("the unit has a body").repick.due()
+        };
+        let (mut app, unit, mark) = submerged(0, 0);
+        assert!(swims_after(&mut app, unit, mark));
+        assert!(!due(&app, unit), "at once");
+        app.world_mut()
+            .get_mut::<crate::net::UnitBody>(unit)
+            .expect("the unit has a body")
+            .listed = true;
+        assert!(swims_after(&mut app, unit, mark));
+        assert!(!due(&app, unit), "unchanged");
+        lift(&mut app, unit, 10.0);
+        assert!(!swims_after(&mut app, unit, mark));
+        assert!(due(&app, unit), "the walk's stop");
+
+        let (mut app, unit, mark) = submerged(benilla_movement::flags::FORWARD, 0);
+        assert!(swims_after(&mut app, unit, mark));
+        assert!(due(&app, unit), "a mover's start");
+    }
+
+    /// The unit's feet `depth` yd under the test water's surface (3 yd over the rim).
+    fn at_depth(app: &mut App, unit: Entity, depth: f32) {
+        lift(app, unit, 3.0 - depth);
+    }
+
+    fn block(app: &App, unit: Entity) -> crate::net::UnitBody {
+        app.world()
+            .get::<crate::net::UnitBody>(unit)
+            .expect("the unit has a body")
+            .clone()
+    }
+
+    /// A still unit the server sent swimming, put in shallower than its stay line
+    /// (`0.75·h − 1/36`), stops swimming and falls from rest, listed, with the granted swim gone
+    /// (`0x730ead` -> `0x721290` -> `0x98bff0`); deep enough to swim, the next decision starts
+    /// its swim and ends the fall (`0x730de8` -> `0x721210` -> `0x989660`). One put in at or
+    /// under its stay line keeps swimming where it is.
+    #[test]
+    fn a_still_swimmer_put_in_too_shallow_sinks_to_its_swim_line() {
+        use crate::units::creature_anim::move_flags as mvf;
+        use benilla_movement::flags::{FALLING, SWIMMING};
+        let line = crate::player::swim_enter_depth(crate::player::DEFAULT_COLLISION_HEIGHT) as f32;
+        let stay = crate::player::swim_exit_depth(crate::player::DEFAULT_COLLISION_HEIGHT);
+
+        let (mut app, unit, mark) = submerged(SWIMMING, 0);
+        app.world_mut()
+            .entity_mut(unit)
+            .insert(crate::net::UnitMoveModes(mvf::SWIMMING));
+        at_depth(&mut app, unit, stay - 0.01);
+        assert!(!swims_after(&mut app, unit, mark), "too shallow");
+        let b = block(&app, unit);
+        assert_eq!(b.block.flags & (SWIMMING | FALLING), FALLING, "it falls");
+        assert!(b.listed, "on the movers list");
+        assert_eq!(b.block.fall_velocity, 0.0, "from rest");
+        let granted = app.world().get::<crate::net::UnitMoveModes>(unit).unwrap();
+        assert!(
+            !granted.0.intersects(mvf::SWIMMING),
+            "the word's swim is gone"
+        );
+
+        // The fall nears the line, then passes it.
+        at_depth(&mut app, unit, line - 0.002);
+        assert!(!swims_after(&mut app, unit, mark), "short of the line");
+        at_depth(&mut app, unit, line + 0.01);
+        assert!(swims_after(&mut app, unit, mark), "past it");
+        let b = block(&app, unit);
+        assert_eq!(
+            b.block.flags & (SWIMMING | FALLING),
+            SWIMMING,
+            "the fall ends"
+        );
+
+        let (mut app, unit, mark) = submerged(SWIMMING, 0);
+        at_depth(&mut app, unit, stay + 0.001);
+        assert!(swims_after(&mut app, unit, mark), "within the band");
+        let b = block(&app, unit);
+        assert_eq!(
+            b.block.flags & (SWIMMING | FALLING),
+            SWIMMING,
+            "it stays put"
+        );
+        assert!(!b.listed, "and still");
+    }
+
+    /// A new unit's create decision reads the default height (`0x73fd0b` before `0x73febf`), after
+    /// the constructor's over no liquid stopped the swim it was sent still (`0x730e8f`): a tall
+    /// swimmer over its own line swims again and, off the movers list (`0x6ebf70` -> `0x6eaf50`),
+    /// goes on swimming where the server put it; a small one the default's line leaves stopped
+    /// swims on in its own box a frame later. Its next status, and each frame that moves it, reads
+    /// its own height.
+    #[test]
+    fn a_new_unit_is_decided_once_on_the_default_height() {
+        use benilla_movement::flags::{FALLING, SWIMMING};
+        let word = |app: &App, unit: Entity| block(app, unit).block.flags & (SWIMMING | FALLING);
+        let new = |height: f32, depth: f32, owed: SwimOwed| {
+            let (mut app, unit, mark) = submerged(SWIMMING, 0);
+            at_depth(&mut app, unit, depth);
+            let mut e = app.world_mut().entity_mut(unit);
+            e.insert(CollisionHeight(height));
+            e.get_mut::<crate::net::UnitBody>().unwrap().swim_owed = owed;
+            (app, unit, mark)
+        };
+        // Tall, over its own line of 6 yd and under the default's.
+        let (mut app, unit, mark) = new(8.0, 2.5, SwimOwed::Create { still: true });
+        assert!(swims_after(&mut app, unit, mark), "the default's line");
+        assert!(!block(&app, unit).listed, "off the list again");
+        app.world_mut()
+            .get_mut::<benilla_session::net::ObjectStore>(unit)
+            .unwrap()
+            .set_changed();
+        lift(&mut app, unit, 0.5);
+        assert!(swims_after(&mut app, unit, mark), "still, it is left be");
+        assert_eq!(word(&app, unit), SWIMMING);
+        // A later status of the same unit sinks it.
+        let (mut app, unit, mark) = new(8.0, 2.5, SwimOwed::Status);
+        assert!(!swims_after(&mut app, unit, mark), "its own line");
+        assert_eq!(word(&app, unit), FALLING);
+        // Small, under its own line of 0.375 yd and over the default's.
+        let (mut app, unit, mark) = new(0.5, 1.0, SwimOwed::Create { still: true });
+        assert!(!swims_after(&mut app, unit, mark), "the default's line");
+        assert_eq!(word(&app, unit), FALLING);
+        assert!(swims_after(&mut app, unit, mark), "its own, a frame on");
+        assert_eq!(word(&app, unit), SWIMMING);
+    }
+
+    /// The dry decisions the mark handed to the splash in one run, emptied.
+    fn dried(app: &mut App, mark: bevy::ecs::system::SystemId) -> Vec<crate::player::DryDecision> {
+        app.world_mut().run_system(mark).expect("run the swim mark");
+        std::mem::take(
+            &mut app
+                .world_mut()
+                .resource_mut::<crate::player::DryDecisions>()
+                .0,
+        )
+    }
+
+    /// The splash line runs in the unit's swim decisions and in no other frame (`0x730ded`, in
+    /// `0x730d10` alone): a create's on the constructor's height and without a sound
+    /// (`0x73fd0b` before `0x73febf` and `0x73fef2`), a listed body's on its own height in each
+    /// frame (`0x6f0bba`), none for a still body that is moved, and none for a decision that finds
+    /// the body swimming (`0x730db9`).
+    #[test]
+    fn the_splash_line_runs_in_a_creature_s_decisions_alone() {
+        use crate::player::{Decided, DryDecision, DEFAULT_COLLISION_HEIGHT};
+        use benilla_movement::flags::SWIMMING;
+        let near = |got: &[DryDecision], want: &[(f32, f32, bool)], case: &str| {
+            assert_eq!(got.len(), want.len(), "{case}: {got:?}");
+            for (g, &(depth, h, create)) in got.iter().zip(want) {
+                assert!((g.depth - depth).abs() < 1e-4, "{case}: {got:?}");
+                assert_eq!((g.h, g.create), (h, create), "{case}");
+            }
+        };
+        let (mut app, unit, mark) = submerged(0, 0);
+        app.init_resource::<crate::player::DryDecisions>();
+        // 0.5 yd tall: its own splash line is at 0.2 yd, the constructor's at 0.81.
+        app.world_mut()
+            .entity_mut(unit)
+            .insert(CollisionHeight(0.5));
+        app.world_mut()
+            .get_mut::<crate::net::UnitBody>(unit)
+            .unwrap()
+            .swim_owed = SwimOwed::Create { still: false };
+        at_depth(&mut app, unit, 0.5);
+        let got = dried(&mut app, mark);
+        assert!(got.iter().all(|d| d.unit == Decided::Unit(unit)));
+        near(&got, &[(0.5, DEFAULT_COLLISION_HEIGHT, true)], "the create");
+        // Still and off the list, a move makes no decision.
+        at_depth(&mut app, unit, 0.1);
+        near(&dried(&mut app, mark), &[], "moved, unlisted");
+        // Listed, each frame is decided, moved or not.
+        app.world_mut()
+            .get_mut::<crate::net::UnitBody>(unit)
+            .unwrap()
+            .listed = true;
+        near(&dried(&mut app, mark), &[(0.1, 0.5, false)], "listed");
+        near(
+            &dried(&mut app, mark),
+            &[(0.1, 0.5, false)],
+            "listed, unmoved",
+        );
+        // A status's decision on a swimmer has no dry branch.
+        {
+            let mut e = app.world_mut().entity_mut(unit);
+            let mut body = e.get_mut::<crate::net::UnitBody>().unwrap();
+            body.block.flags |= SWIMMING;
+            body.swim_owed = SwimOwed::Status;
+        }
+        near(&dried(&mut app, mark), &[], "swimming");
+    }
+
+    /// A player created still is decided twice: in the constructor on its height (`0x73fb44` ->
+    /// `0x6eb9a6`, `0x6ebd75`), with no splash sound yet (`0x73f718` before `0x73fef2`) and at
+    /// depth 0, since its map entity, which holds the liquid, is made after the constructor
+    /// (`0x743760` -> `0x7438b0`; `0x77f1e8`); then by its init on its own height at the create's
+    /// depth (`0x6e8397`), which may cross and sound. One created moving has only the init's.
+    #[test]
+    fn a_still_player_s_constructor_decision_is_silent() {
+        use crate::player::DEFAULT_COLLISION_HEIGHT;
+        for (still, want) in [
+            (true, vec![(DEFAULT_COLLISION_HEIGHT, true), (0.5, false)]),
+            (false, vec![(0.5, false)]),
+        ] {
+            let (mut app, unit, mark) = submerged(0, 0);
+            app.init_resource::<crate::player::DryDecisions>();
+            app.world_mut()
+                .entity_mut(unit)
+                .insert(CollisionHeight(0.5));
+            app.world_mut()
+                .get_mut::<crate::net::UnitBody>(unit)
+                .unwrap()
+                .swim_owed = SwimOwed::CreatePlayer { still };
+            at_depth(&mut app, unit, 0.5);
+            let got = dried(&mut app, mark);
+            let seen: Vec<_> = got.iter().map(|d| (d.h, d.create)).collect();
+            assert_eq!(seen, want, "still {still}: {got:?}");
+            let depths: Vec<_> = got.iter().map(|d| d.depth).collect();
+            let want_depths: &[f32] = if still { &[0.0, 0.5] } else { &[0.5] };
+            assert!(
+                depths.len() == want_depths.len()
+                    && depths
+                        .iter()
+                        .zip(want_depths)
+                        .all(|(a, b)| (a - b).abs() < 1e-4),
+                "the constructor's reads no liquid: {got:?}"
+            );
+        }
+    }
+
+    /// A unit created still is decided in its constructor over no liquid (`0x73fb44` ->
+    /// `0x6eb9a6`; no map entity yet, `0x77f1e8`): dry, at depth 0, which crosses nothing; swimming,
+    /// it stops the swim at once (`0x730e8f` -> `0x721290` -> `0x6eb020`), so the create's decision
+    /// (`0x73fd0b`, a player's init `0x6e8397`) finds it dry, runs the splash line at the real
+    /// depth and may start the swim again. One created moving has the create's decision alone.
+    #[test]
+    fn a_still_create_s_constructor_decision_reads_no_liquid() {
+        use crate::player::DEFAULT_COLLISION_HEIGHT as CTOR;
+        use benilla_movement::flags::{FALLING, SWIMMING};
+        // (sent swimming, owed, own height, depth) -> (depth, height, silent) handed on, swims after.
+        type Case = (u32, SwimOwed, f32, f32, &'static [(f32, f32, bool)], bool);
+        let cases: [Case; 8] = [
+            // Dry and still: the constructor's at depth 0, then the create's, both silent.
+            (
+                0,
+                SwimOwed::Create { still: true },
+                0.5,
+                0.5,
+                &[(0.0, CTOR, true), (0.5, CTOR, true)],
+                false,
+            ),
+            (
+                0,
+                SwimOwed::Create { still: false },
+                0.5,
+                0.5,
+                &[(0.5, CTOR, true)],
+                false,
+            ),
+            // Sent swimming, 1 yd deep: stopped, then dry on the default's line (0.81 under 1.0),
+            // too shallow for its start (1.52).
+            (
+                SWIMMING,
+                SwimOwed::Create { still: true },
+                0.5,
+                1.0,
+                &[(1.0, CTOR, true)],
+                false,
+            ),
+            (
+                SWIMMING,
+                SwimOwed::Create { still: false },
+                0.5,
+                1.0,
+                &[],
+                false,
+            ),
+            // Sent swimming, 2.5 yd deep: stopped, then started again.
+            (
+                SWIMMING,
+                SwimOwed::Create { still: true },
+                8.0,
+                2.5,
+                &[(2.5, CTOR, true)],
+                true,
+            ),
+            (
+                SWIMMING,
+                SwimOwed::Create { still: false },
+                8.0,
+                2.5,
+                &[],
+                true,
+            ),
+            // A player: its init's on its own height sounds.
+            (
+                SWIMMING,
+                SwimOwed::CreatePlayer { still: true },
+                2.0,
+                2.5,
+                &[(2.5, 2.0, false)],
+                true,
+            ),
+            (
+                SWIMMING,
+                SwimOwed::CreatePlayer { still: false },
+                2.0,
+                2.5,
+                &[],
+                true,
+            ),
+        ];
+        for (flags, owed, own, depth, want, swims) in cases {
+            let case = format!("{owed:?} flags {flags:#x} own {own} depth {depth}");
+            let (mut app, unit, mark) = submerged(flags, 0);
+            app.init_resource::<crate::player::DryDecisions>();
+            at_depth(&mut app, unit, depth);
+            let mut e = app.world_mut().entity_mut(unit);
+            e.insert(CollisionHeight(own));
+            e.get_mut::<crate::net::UnitBody>().unwrap().swim_owed = owed;
+            let got = dried(&mut app, mark);
+            let seen: Vec<_> = got.iter().map(|d| (d.depth, d.h, d.create)).collect();
+            assert_eq!(seen.len(), want.len(), "{case}: {got:?}");
+            for (g, w) in seen.iter().zip(want) {
+                assert!((g.0 - w.0).abs() < 1e-4, "{case}: {got:?}");
+                assert_eq!((g.1, g.2), (w.1, w.2), "{case}: {got:?}");
+            }
+            let b = block(&app, unit);
+            let word = b.block.flags & (SWIMMING | FALLING);
+            assert_eq!(word & SWIMMING != 0, swims, "{case}");
+            if swims {
+                assert_eq!(word, SWIMMING, "{case}: the start ends the fall");
+            }
+            if flags == SWIMMING && !swims {
+                assert_eq!(word, FALLING, "{case}: the stop's fall");
+            }
+            if swims {
+                assert!(!b.listed, "{case}: a start at once unlists");
+            }
+        }
+    }
+
+    /// A rider may not swim (`0x730d75`), but the walk still decides one it moves, and its dry
+    /// branch runs the splash line (`0x730ded`) whatever the start test refused: on its own height,
+    /// only while it is listed.
+    #[test]
+    fn a_listed_rider_s_decision_runs_the_splash_line() {
+        let (mut app, unit, mark) = submerged(0, 0);
+        app.init_resource::<crate::player::DryDecisions>();
+        app.world_mut()
+            .entity_mut(unit)
+            .insert(crate::game_world::transport::TransportRider {
+                transport_guid: 9,
+                local_pos: [0.0; 3],
+                local_orientation: 0.0,
+                seat: -1,
+            });
+        at_depth(&mut app, unit, 1.0);
+        assert!(dried(&mut app, mark).is_empty(), "a still rider");
+        app.world_mut()
+            .get_mut::<crate::net::UnitBody>(unit)
+            .unwrap()
+            .listed = true;
+        let got = dried(&mut app, mark);
+        assert_eq!(got.len(), 1, "a moving rider: {got:?}");
+        assert!(
+            (got[0].depth - 1.0).abs() < 1e-4 && !got[0].create,
+            "{got:?}"
+        );
+        assert!(
+            app.world().get::<CreatureSwimming>(unit).is_none(),
+            "and it does not swim"
+        );
+    }
+
+    /// While the tile under it is still being read, a unit's decision waits: with no liquid there
+    /// yet it would stop its swim.
+    #[test]
+    fn a_swimmer_waits_for_the_ground_to_load() {
+        use benilla_movement::flags::SWIMMING;
+        use benilla_world::terrain_stream::FacetMap;
+        let (mut app, unit, mark) = submerged(SWIMMING, 0);
+        app.insert_resource(FacetMap::new(false, |_, _| true));
+        at_depth(&mut app, unit, 1.0);
+        assert!(!swims_after(&mut app, unit, mark), "no mark yet");
+        assert_ne!(block(&app, unit).block.flags & SWIMMING, 0, "unmoved");
+        app.insert_resource(FacetMap::new(false, |_, _| false));
+        assert!(!swims_after(&mut app, unit, mark), "decided");
+        assert_eq!(block(&app, unit).block.flags & SWIMMING, 0, "it sinks");
+    }
+
+    /// A body waits for its descriptors before its block moves on a verdict: with no
+    /// `UNIT_FIELD_FLAGS` yet it would read as barred from swimming and fall.
+    #[test]
+    fn a_swimmer_without_descriptors_keeps_its_swim_until_they_land() {
+        use benilla_movement::flags::SWIMMING;
+        let (mut app, unit, mark) = submerged(SWIMMING, 0);
+        app.world_mut()
+            .entity_mut(unit)
+            .remove::<benilla_session::net::ObjectStore>();
+        assert!(!swims_after(&mut app, unit, mark), "no mark yet");
+        assert_ne!(
+            block(&app, unit).block.flags & SWIMMING,
+            0,
+            "the block swims on"
+        );
+    }
+
+    /// The decision runs for a unit out of view too (`0x6f0bba` has no view test): a parked rig
+    /// skips it only for a unit with no body.
+    #[test]
+    fn a_unit_out_of_view_stops_and_starts_its_swim() {
+        use benilla_movement::flags::{FALLING, SWIMMING};
+        use benilla_world::rig_anim::AnimParked;
+        let (mut app, unit, mark) = submerged(SWIMMING, 0);
+        app.world_mut().entity_mut(unit).insert(AnimParked);
+        at_depth(&mut app, unit, 1.0);
+        assert!(!swims_after(&mut app, unit, mark), "too shallow");
+        let b = block(&app, unit);
+        assert_eq!(b.block.flags & (SWIMMING | FALLING), FALLING, "it sinks");
+        assert!(b.listed);
+        at_depth(&mut app, unit, 1.6);
+        assert!(swims_after(&mut app, unit, mark), "past its line");
+        let b = block(&app, unit);
+        assert_eq!(
+            b.block.flags & (SWIMMING | FALLING),
+            SWIMMING,
+            "the fall ends"
+        );
+
+        app.world_mut()
+            .entity_mut(unit)
+            .remove::<(crate::net::UnitBody, CreatureSwimming)>();
+        assert!(!swims_after(&mut app, unit, mark), "no body, no clips");
+        app.world_mut().entity_mut(unit).remove::<AnimParked>();
+        assert!(swims_after(&mut app, unit, mark), "it wakes to its swim");
+    }
+
+    /// A body still rising from a take-off doesn't start to swim however deep it is, and does
+    /// once past its apex (`0x986ea0` at `0x730dd5`).
+    #[test]
+    fn a_rising_body_starts_to_swim_past_its_apex() {
+        use benilla_movement::flags::{FALLING, SWIMMING};
+        let (mut app, unit, mark) = submerged(0, 0);
+        {
+            let mut entity = app.world_mut().entity_mut(unit);
+            let mut body = entity.get_mut::<crate::net::UnitBody>().unwrap();
+            assert!(body.block.start_falling(-7.0), "a jump");
+            body.block.fall_time_ms = 300;
+            body.listed = true;
+        }
+        assert!(!swims_after(&mut app, unit, mark), "rising");
+        app.world_mut()
+            .get_mut::<crate::net::UnitBody>(unit)
+            .unwrap()
+            .block
+            .fall_time_ms = 400;
+        lift(&mut app, unit, 0.0);
+        assert!(swims_after(&mut app, unit, mark), "past the apex");
+        let b = block(&app, unit);
+        assert_eq!(b.block.flags & (SWIMMING | FALLING), SWIMMING);
+    }
+
+    /// A GameObject is stamped on its first visit, so the mark's gate stops walking it each frame.
+    #[test]
+    fn a_gameobject_leaves_the_swim_mark_after_one_visit() {
+        let (mut app, go) = dry(EntityKind::GameObject);
+        app.world_mut()
+            .run_system_once(super::mark_swimming_creatures)
+            .expect("run the swim mark");
+        assert!(app
+            .world()
+            .get::<benilla_session::net::motion::spline::SwimStamp>(go)
+            .is_some_and(|s| s.0));
+    }
+
+    /// A stamp holds while the entity and the world's liquids stay put and through a move of the
+    /// entity itself; a surface that comes drops it, and the next visit stamps it again.
+    #[test]
+    fn a_stamp_holds_until_a_liquid_comes() {
+        let (mut app, go) = dry(EntityKind::GameObject);
+        let mark = app
+            .world_mut()
+            .register_system(super::mark_swimming_creatures);
+        let stamped = |app: &App| {
+            app.world()
+                .get::<benilla_session::net::motion::spline::SwimStamp>(go)
+                .is_some_and(|s| s.0)
+        };
         let run = |app: &mut App| app.world_mut().run_system(mark).expect("run the swim mark");
         run(&mut app);
         assert!(stamped(&app), "the first visit stamps");
@@ -1619,11 +2829,15 @@ mod server_moved_players {
             stamped(&app),
             "a kind the mark never admits keeps its stamp when it moves"
         );
-        app.world_mut().resource_mut::<ColliderEpoch>().bump();
+        benilla_world::world_point::lay_liquid_for_tests(
+            app.world_mut(),
+            benilla_formats::LiquidKind::Still,
+            RIM_Z,
+        );
         run(&mut app);
         assert!(
             !stamped(&app),
-            "the epoch moved: every stamp held before this run drops"
+            "another surface: every stamp held before this run drops"
         );
         run(&mut app);
         assert!(stamped(&app), "and the next visit stamps again");

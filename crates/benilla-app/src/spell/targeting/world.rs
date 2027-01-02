@@ -28,7 +28,7 @@ use super::TargetingWants;
 ///
 /// Runs as its own press after `select_on_click`, which reads the mode this clears, its GCD reaching the frame's tick (`0x480410` before `0x495320`); a drop's terrain click goes to it first (`0x52737a` -> `0x80c340`).
 pub(crate) fn commit_ground_cast_on_click(world: &mut World) {
-    crate::script_calls::press_step(world, ground_commit, ());
+    crate::ui_host::script_calls::press_step(world, ground_commit, ());
 }
 
 fn ground_commit(
@@ -36,7 +36,7 @@ fn ground_commit(
     mut drops: MessageReader<crate::target::WorldDropClick>,
     // The point the press ray hit (the reference's `+0x2e8`), read unchanged at the release.
     press: Res<crate::target::PressPick>,
-    mut ui: ResMut<crate::ui_script::live::UiEvents>,
+    mut ui: ResMut<crate::ui_host::script::live::UiEvents>,
     mut ladder: crate::spell::CastLadder,
 ) {
     let occlusion = press.occlusion;
@@ -92,7 +92,7 @@ pub(crate) fn location_cast_takes(
 ///
 /// Runs after `select_on_click`, as the terrain commit does, as a press of its own.
 pub(crate) fn commit_object_cast_on_click(world: &mut World) {
-    crate::script_calls::press_step(world, object_commit, ());
+    crate::ui_host::script_calls::press_step(world, object_commit, ());
 }
 
 fn object_commit(
@@ -100,7 +100,7 @@ fn object_commit(
     // The press's pick: the object the gesture started on.
     press: Res<crate::target::PressPick>,
     checks: super::BindChecks,
-    mut ui: ResMut<crate::ui_script::live::UiEvents>,
+    mut ui: ResMut<crate::ui_host::script::live::UiEvents>,
     mut ladder: crate::spell::CastLadder,
 ) {
     let (hovered, hovered_object) = (press.hovered, press.object);
@@ -121,25 +121,30 @@ fn object_commit(
         ladder.press.defer(&mut ui);
         return;
     }
-    let held = ladder.ground.pending_for(TargetingWants::GameObject);
-    let Some((spell_id, commit)) = held else {
+    let Some(guid) = hovered_object.guid else {
         return;
     };
-    let Some(guid) = hovered_object.guid else {
+    bind_target_object(&mut ladder, guid);
+    // The commit's cast-bar edges, fired at its step (`0x80b556`).
+    ladder.press.defer(&mut ui);
+}
+
+/// The target bind's GameObject arm: a word in `0x4800` commits ungated, else stays up (`0x80c1a6`).
+pub(super) fn bind_target_object(ladder: &mut crate::spell::CastLadder, guid: u64) {
+    let held = ladder.ground.pending_for(TargetingWants::GameObject);
+    let Some((spell_id, commit)) = held else {
         return;
     };
     debug!("ui_action: cast {spell_id} committed at gameobject {guid:#x}");
     // `CMSG_CAST_SPELL` mask `0x800` and the packed guid, or `CMSG_USE_ITEM` for a key.
     ladder.commit_targeted(spell_id, commit, TargetedBind::Object(guid));
-    // The commit's cast-bar edges, fired at its step (`0x80b556`).
-    ladder.press.defer(&mut ui);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::net::{ClientCommand, NetCommands};
     use benilla_assets::coords::bevy_to_wow;
+    use benilla_session::net::{ClientCommand, NetCommands};
     use bevy::ecs::system::SystemId;
     use crossbeam_channel::Receiver;
 
@@ -155,19 +160,19 @@ mod tests {
         let mut world = World::new();
         world.insert_resource(NetCommands(tx));
         world.init_resource::<crate::items::Items>();
-        world.init_resource::<crate::net::GuidIndex>();
-        world.insert_resource(crate::net::Reputations(Vec::new(), Vec::new()));
+        world.init_resource::<benilla_session::net::GuidIndex>();
+        world.insert_resource(benilla_session::net::Reputations::default());
         world.init_resource::<crate::spell::PendingCast>();
         world.init_resource::<crate::spell::QueuedMeleeSpell>();
         world.init_resource::<crate::spell::Cooldowns>();
         world.init_resource::<crate::spell::SpellModifiers>();
-        world.init_resource::<crate::ui_action::RefusalsSeen>();
-        world.init_resource::<crate::ui_cast::PressEdges>();
-        world.init_resource::<crate::ui_script::live::UiEvents>();
+        world.init_resource::<crate::windows::action::RefusalsSeen>();
+        world.init_resource::<crate::windows::cast::PressEdges>();
+        world.init_resource::<crate::ui_host::script::live::UiEvents>();
         world.init_resource::<crate::spell::AutoRepeatActive>();
         world.init_resource::<super::super::SpellTargeting>();
         world.init_resource::<crate::spell::HeldForPick>();
-        world.init_resource::<Messages<crate::creature_anim::SheathRequest>>();
+        world.init_resource::<Messages<crate::units::creature_anim::SheathRequest>>();
         world.init_resource::<Messages<WorldClick>>();
         world.init_resource::<Messages<crate::target::WorldDropClick>>();
         // The commit legs read the press latch, not the live hover.
@@ -501,7 +506,7 @@ mod tests {
         const HEAL: u32 = 2050;
         const ALLY: u64 = 0xF130_0000_0000_0001;
         let (mut world, rx, id) = fixture();
-        let mut spells = crate::ui_action::Spells::empty_for_tests();
+        let mut spells = crate::windows::action::Spells::empty_for_tests();
         spells.catalog = benilla_formats::SpellCatalog::from_displays(HashMap::from([(
             HEAL,
             benilla_formats::SpellDisplay {
@@ -520,7 +525,7 @@ mod tests {
             },
         )]));
         world.insert_resource(spells);
-        world.spawn((crate::net::SelfPlayer, GlobalTransform::default()));
+        world.spawn((benilla_session::net::SelfPlayer, GlobalTransform::default()));
         let ally = world
             .spawn(GlobalTransform::from_translation(Vec3::new(40.0, 0.0, 0.0)))
             .id();
@@ -539,8 +544,8 @@ mod tests {
         click(&mut world, id);
         assert!(rx.try_recv().is_err(), "out of range sends nothing");
         assert_eq!(
-            crate::ui_action::take_refusals(&mut world),
-            vec![crate::ui_action::CastFail::local(HEAL, 0x59)],
+            crate::windows::action::take_refusals(&mut world),
+            vec![crate::windows::action::CastFail::local(HEAL, 0x59)],
             "\"Out of range.\""
         );
         assert!(
@@ -560,7 +565,7 @@ mod tests {
                 ..
             })
         ));
-        assert!(crate::ui_action::take_refusals(&mut world).is_empty());
+        assert!(crate::windows::action::take_refusals(&mut world).is_empty());
         assert!(!world.resource::<super::super::SpellTargeting>().active());
     }
 
@@ -577,13 +582,13 @@ mod tests {
 
         let clicked = |word: u32,
                        commit: crate::spell::cast_send::CastCommit,
-                       corpse: crate::net::ObjectStore,
+                       corpse: benilla_session::net::ObjectStore,
                        distance: f32| {
             let (mut world, rx, id) = fixture();
             world.insert_resource(fx::spells());
             world.insert_resource(fx::factions());
             world.spawn((
-                crate::net::SelfPlayer,
+                benilla_session::net::SelfPlayer,
                 GlobalTransform::default(),
                 fx::caster(1.5),
             ));
@@ -606,7 +611,7 @@ mod tests {
             );
             click(&mut world, id);
             let sent = rx.try_recv().ok();
-            let errors = crate::ui_action::take_refusals(&mut world);
+            let errors = crate::windows::action::take_refusals(&mut world);
             let armed = world.resource::<super::super::SpellTargeting>().active();
             (sent, errors, armed)
         };
@@ -653,7 +658,10 @@ mod tests {
         assert!(sent.is_none() && armed);
         assert_eq!(
             errors,
-            vec![crate::ui_action::CastFail::local(fx::RESURRECTION, 0x59)]
+            vec![crate::windows::action::CastFail::local(
+                fx::RESURRECTION,
+                0x59
+            )]
         );
 
         // An item's cast: the same corpse block under `CMSG_USE_ITEM`.

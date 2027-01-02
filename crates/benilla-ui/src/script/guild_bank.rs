@@ -4,9 +4,10 @@
 //! (bank money); each send the app gates is a [`GuildBankRequest`] it runs inside the verb's call
 //! ([`super::ScriptCall::GuildBank`]).
 
+use crate::script::binding_abi::opt_string;
 use mlua::{Lua, MultiValue, Value};
 
-use super::binding_abi::{flag, number_arg};
+use super::binding_abi::{chop, chop_arg, flag, ftol_arg, int_arg, IntCast};
 use super::cursor::{self, CursorGuildBankItem, CursorMoney, CursorPayload};
 use super::{read_live, write_live, GuildBankVerdict, HostAnswer, HostAsk, Model};
 
@@ -37,6 +38,8 @@ const TAB_COSTS: [u32; GUILD_BANK_TABS] = [
 /// One bank slot, resolved for display.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GuildBankSlotView {
+    /// The slot's charges byte (`0x630592`).
+    pub charges: u8,
     pub item_id: u32,
     /// `Interface\Icons\…`; `None` while the template is in flight.
     pub texture: Option<String>,
@@ -321,9 +324,12 @@ pub(super) fn use_container_item(
     true
 }
 
-/// A 1-based Lua tab or slot as the reference's byte: `trunc(arg) - 1`, wrapping.
-fn index_arg(lua: &Lua, v: Value, usage: &'static str) -> mlua::Result<u8> {
-    Ok(number_arg(lua, v, usage)?.wrapping_sub(1) as u8)
+/// A 1-based Lua tab or slot as the reference's byte: the binding's cast, then `- 1`, wrapping.
+/// Every tab and transaction index answers as [`IntCast::Ftol`], through the call (`0x5a43ec`) or
+/// an inline chop stored to a dword (`0x5a6038`, `0x5a6df5`); only `GetGuildBankItemInfo` and
+/// `GetGuildBankItemLink` store their slot's chop to a qword (`0x5a6060`, `0x5a4d8b`).
+fn index_arg(lua: &Lua, v: Value, usage: &'static str, cast: IntCast) -> mlua::Result<u8> {
+    Ok(int_arg(lua, v, usage, cast)?.wrapping_sub(1) as u8)
 }
 
 /// `Interface\Icons\<icon>` (the client's string lookup, table 3), the question mark for an empty
@@ -349,13 +355,7 @@ pub(super) fn age_parts(written_at: u32, now: u32) -> [i64; 4] {
 }
 
 pub(super) fn unix_now() -> u32 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as u32)
-}
-
-fn str_or_nil(lua: &Lua, s: Option<&str>) -> mlua::Result<Value> {
-    s.map_or(Ok(Value::Nil), |s| lua.create_string(s).map(Value::String))
+    crate::civil::unix_seconds() as u32
 }
 
 /// Our rank's bank rights for `tab`: `(rights, withdrawals per day)` off the rank table at the
@@ -377,7 +377,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "QueryGuildBankTab",
         lua.create_function(|lua, tab: Value| {
-            let tab = index_arg(lua, tab, "Usage: QueryGuildBankTab(tab)")?;
+            let tab = index_arg(lua, tab, "Usage: QueryGuildBankTab(tab)", IntCast::Ftol)?;
             if usize::from(tab) < GUILD_BANK_TABS {
                 let mut model = crate::script::model_mut_of(lua);
                 model.call(super::ScriptCall::GuildBank(GuildBankRequest::QueryTab(
@@ -392,7 +392,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "SetCurrentGuildBankTab",
         lua.create_function(|lua, tab: Value| {
-            let tab = index_arg(lua, tab, "Usage: SetCurrentTab(tab)")?;
+            let tab = index_arg(lua, tab, "Usage: SetCurrentTab(tab)", IntCast::Ftol)?;
             if usize::from(tab) < GUILD_BANK_TABS {
                 write_live(|l| l.set_guild_bank_current_tab(tab));
             }
@@ -415,8 +415,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "GetGuildBankItemInfo",
         lua.create_function(|lua, (tab, slot): (Value, Value)| {
             const USAGE: &str = "Usage: GetGuildBankItemInfo(tab, slot)";
-            let tab = index_arg(lua, tab, USAGE)?;
-            let slot = index_arg(lua, slot, USAGE)?;
+            let tab = index_arg(lua, tab, USAGE, IntCast::Ftol)?;
+            let slot = index_arg(lua, slot, USAGE, IntCast::Chop)?;
             let read = read_live(|l| {
                 let (item_id, count) = l.guild_bank_item(tab, slot)?;
                 let texture = l.guild_bank_texture(tab, slot);
@@ -431,7 +431,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 ]));
             };
             Ok(MultiValue::from_vec(vec![
-                str_or_nil(lua, texture.as_deref())?,
+                opt_string(lua, texture.as_deref())?,
                 Value::Integer(i64::from(count)),
                 flag(locked),
             ]))
@@ -443,8 +443,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "GetGuildBankItemLink",
         lua.create_function(|lua, (tab, slot): (Value, Value)| {
             const USAGE: &str = "Usage: GetGuildBankItemLink(tab, slot)";
-            let tab = index_arg(lua, tab, USAGE)?;
-            let slot = index_arg(lua, slot, USAGE)?;
+            let tab = index_arg(lua, tab, USAGE, IntCast::Ftol)?;
+            let slot = index_arg(lua, slot, USAGE, IntCast::Chop)?;
             match read_live(|l| l.guild_bank_slot(tab, slot))
                 .flatten()
                 .and_then(|s| s.link)
@@ -463,8 +463,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "PickupGuildBankItem",
         lua.create_function(|lua, (tab, slot): (Value, Value)| {
             const USAGE: &str = "Usage: PickupGuildBankItem(tab, slot)";
-            let tab = index_arg(lua, tab, USAGE)?;
-            let slot = index_arg(lua, slot, USAGE)?;
+            let tab = index_arg(lua, tab, USAGE, IntCast::Ftol)?;
+            let slot = index_arg(lua, slot, USAGE, IntCast::Ftol)?;
             if usize::from(tab) >= GUILD_BANK_TABS || usize::from(slot) >= GUILD_BANK_TAB_SLOTS {
                 return Ok(());
             }
@@ -523,8 +523,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "AutoStoreGuildBankItem",
         lua.create_function(|lua, (tab, slot): (Value, Value)| {
             const USAGE: &str = "Usage: AutoStoreGuildBankItem(tab, slot)";
-            let tab = index_arg(lua, tab, USAGE)?;
-            let slot = index_arg(lua, slot, USAGE)?;
+            let tab = index_arg(lua, tab, USAGE, IntCast::Ftol)?;
+            let slot = index_arg(lua, slot, USAGE, IntCast::Ftol)?;
             if !bank_open()
                 || usize::from(tab) >= GUILD_BANK_TABS
                 || usize::from(slot) >= GUILD_BANK_TAB_SLOTS
@@ -558,9 +558,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "SplitGuildBankItem",
         lua.create_function(|lua, (tab, slot, amount): (Value, Value, Value)| {
             const USAGE: &str = "Usage: SplitGuildBankItem(tab, slot, amount)";
-            let tab = index_arg(lua, tab, USAGE)?;
-            let slot = index_arg(lua, slot, USAGE)?;
-            let amount = number_arg(lua, amount, USAGE)?;
+            let tab = index_arg(lua, tab, USAGE, IntCast::Ftol)?;
+            let slot = index_arg(lua, slot, USAGE, IntCast::Ftol)?;
+            let amount = ftol_arg(lua, amount, USAGE)?;
             if !crate::script::live::has_control()
                 || usize::from(tab) >= GUILD_BANK_TABS
                 || usize::from(slot) >= GUILD_BANK_TAB_SLOTS
@@ -592,7 +592,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "GetGuildBankTabInfo",
         lua.create_function(|lua, tab: Value| {
-            let tab = index_arg(lua, tab, "Usage: GetGuildBankTabInfo(tab)")?;
+            let tab = index_arg(lua, tab, "Usage: GetGuildBankTabInfo(tab)", IntCast::Ftol)?;
             let row = (usize::from(tab) < GUILD_BANK_TABS && tab < num_tabs())
                 .then(|| read_live(|l| l.guild_bank_tab(tab)).flatten())
                 .flatten();
@@ -630,7 +630,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "CanEditGuildTabInfo",
         lua.create_function(|lua, tab: Value| {
-            let tab = index_arg(lua, tab, "Usage: CanEditGuildTabInfo(tab)")?;
+            let tab = index_arg(lua, tab, "Usage: CanEditGuildTabInfo(tab)", IntCast::Ftol)?;
             let model = read!(lua);
             let rights = if usize::from(tab) < GUILD_BANK_TABS {
                 tab_rights(&model, tab).0
@@ -677,7 +677,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "DepositGuildBankMoney",
         lua.create_function(|lua, money: Value| {
-            let money = number_arg(lua, money, "Usage: DepositGuildBankMoney(money)")? as u32;
+            let money = chop_arg(lua, money, "Usage: DepositGuildBankMoney(money)")? as u32;
             let mut model = crate::script::model_mut_of(lua);
             if crate::script::live::money(&model) >= u64::from(money) {
                 model.call(super::ScriptCall::GuildBank(
@@ -693,7 +693,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // WithdrawGuildBankMoney(money) (`0x5a5ef0`): sent as asked; the server referees the limit.
+    // WithdrawGuildBankMoney(money) (`0x5a5ef0`): sent as asked, chopped to a qword and its low
+    // dword kept (`0x5a5f38`); the server referees the limit.
     g.set(
         "WithdrawGuildBankMoney",
         lua.create_function(|lua, money: Value| {
@@ -702,7 +703,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 .ok_or_else(|| mlua::Error::runtime("Usage: WithdrawGuildBankMoney(money)"))?;
             let mut model = crate::script::model_mut_of(lua);
             model.call(super::ScriptCall::GuildBank(
-                GuildBankRequest::WithdrawMoney(money as i64 as u32),
+                GuildBankRequest::WithdrawMoney(chop(money) as u32),
             ));
             Ok(())
         })?,
@@ -728,7 +729,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "PickupGuildBankMoney",
         lua.create_function(|lua, amount: Value| {
-            let amount = number_arg(lua, amount, "Usage: PickupGuildBankMoney(amount)")? as u32;
+            let amount = chop_arg(lua, amount, "Usage: PickupGuildBankMoney(amount)")? as u32;
             if amount == 0
                 || u64::from(amount) > bank_money()
                 || !crate::script::live::has_control()
@@ -792,7 +793,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "QueryGuildBankLog",
         lua.create_function(|lua, tab: Value| {
-            let tab = index_arg(lua, tab, "Usage: QueryGuildBankLog(tab)")?;
+            let tab = index_arg(lua, tab, "Usage: QueryGuildBankLog(tab)", IntCast::Ftol)?;
             let mut model = crate::script::model_mut_of(lua);
             model.call(super::ScriptCall::GuildBank(GuildBankRequest::QueryLog(
                 tab,
@@ -805,7 +806,12 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "GetNumGuildBankTransactions",
         lua.create_function(|lua, tab: Value| {
-            let tab = index_arg(lua, tab, "Usage: GetNumGuildBankTransactions(tab)")?;
+            let tab = index_arg(
+                lua,
+                tab,
+                "Usage: GetNumGuildBankTransactions(tab)",
+                IntCast::Ftol,
+            )?;
             Ok(read_live(|l| l.guild_bank_log_len(tab)).unwrap_or(0) as i64)
         })?,
     )?;
@@ -817,8 +823,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "GetGuildBankTransaction",
         lua.create_function(|lua, (tab, index): (Value, Value)| {
             const USAGE: &str = "Usage: GetGuildBankTransaction(tab, index)";
-            let tab = index_arg(lua, tab, USAGE)?;
-            let index = index_arg(lua, index, USAGE)?;
+            let tab = index_arg(lua, tab, USAGE, IntCast::Ftol)?;
+            let index = index_arg(lua, index, USAGE, IntCast::Ftol)?;
             let Some(row) = (usize::from(index) < GUILD_BANK_LOG_ROWS)
                 .then(|| read_live(|l| l.guild_bank_log(tab, index)).flatten())
                 .flatten()
@@ -840,7 +846,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             };
             let mut out = vec![
                 Value::String(lua.create_string(kind)?),
-                str_or_nil(lua, row.player.as_deref())?,
+                opt_string(lua, row.player.as_deref())?,
                 Value::String(lua.create_string(&row.link)?),
                 Value::Integer(i64::from(row.count)),
                 tab1,
@@ -864,7 +870,12 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "GetGuildBankMoneyTransaction",
         lua.create_function(|lua, index: Value| {
-            let index = index_arg(lua, index, "Usage: GetGuildBankMoneyTransaction(index)")?;
+            let index = index_arg(
+                lua,
+                index,
+                "Usage: GetGuildBankMoneyTransaction(index)",
+                IntCast::Ftol,
+            )?;
             let Some(row) =
                 read_live(|l| l.guild_bank_log(GUILD_BANK_MONEY_LOG as u8, index)).flatten()
             else {
@@ -879,7 +890,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             };
             let mut out = vec![
                 Value::String(lua.create_string(kind)?),
-                str_or_nil(lua, row.player.as_deref())?,
+                opt_string(lua, row.player.as_deref())?,
                 Value::Integer(i64::from(row.money)),
             ];
             out.extend(age_parts(row.written_at, unix_now()).map(Value::Integer));
@@ -892,7 +903,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "QueryGuildBankText",
         lua.create_function(|lua, tab: Value| {
-            let tab = index_arg(lua, tab, "Usage: QueryGuildBankLog(tab)")?;
+            let tab = index_arg(lua, tab, "Usage: QueryGuildBankLog(tab)", IntCast::Ftol)?;
             if write_live(|l| l.guild_bank_query_text(tab)).unwrap_or(true) {
                 super::tick::fire_event_into(
                     lua,
@@ -908,12 +919,12 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "GetGuildBankText",
         lua.create_function(|lua, tab: Value| {
-            let tab = index_arg(lua, tab, "Usage: GetGuildBankText(tab)")?;
+            let tab = index_arg(lua, tab, "Usage: GetGuildBankText(tab)", IntCast::Ftol)?;
             let text = (usize::from(tab) < GUILD_BANK_TABS && tab < num_tabs())
                 .then(|| read_live(|l| l.guild_bank_tab(tab)).flatten())
                 .flatten()
                 .map(|t| t.text);
-            str_or_nil(lua, text.as_deref())
+            opt_string(lua, text.as_deref())
         })?,
     )?;
 
@@ -922,7 +933,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "SetGuildBankText",
         lua.create_function(|lua, (tab, text): (Value, Value)| {
             const USAGE: &str = "Usage: SetGuildBankText(tab, text)";
-            let tab = index_arg(lua, tab, USAGE)?;
+            let tab = index_arg(lua, tab, USAGE, IntCast::Ftol)?;
             let text = match text {
                 Value::String(s) => s.to_string_lossy(),
                 Value::Integer(n) => n.to_string(),
@@ -946,14 +957,14 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "SetGuildBankTabInfo",
         lua.create_function(|lua, (tab, name, icon): (Value, Value, Value)| {
             const USAGE: &str = "Usage: SetGuildBankTabInfo(tab, name, iconIndex)";
-            let tab = index_arg(lua, tab, USAGE)?;
+            let tab = index_arg(lua, tab, USAGE, IntCast::Ftol)?;
             let name = match name {
                 Value::String(s) => s.to_string_lossy(),
                 Value::Integer(n) => n.to_string(),
                 Value::Number(n) => n.to_string(),
                 _ => return Err(mlua::Error::runtime(USAGE)),
             };
-            let icon = number_arg(lua, icon, USAGE)?;
+            let icon = chop_arg(lua, icon, USAGE)?;
             let mut model = crate::script::model_mut_of(lua);
             build_item_icons(&mut model);
             let Some(icon) = usize::try_from(icon)
@@ -993,7 +1004,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "GetMacroItemIconInfo",
         lua.create_function(|lua, index: Value| {
-            let index = number_arg(lua, index, "Usage: GetMacroItemIconInfo(index)")?;
+            let index = chop_arg(lua, index, "Usage: GetMacroItemIconInfo(index)")?;
             let mut model = crate::script::model_mut_of(lua);
             build_item_icons(&mut model);
             let path = (index as u32)
@@ -1278,6 +1289,31 @@ mod tests {
         });
     }
 
+    /// 12340 chops the withdrawal to a qword and sends its low dword (`0x5a5f38`): 2^32 + 7 is 7,
+    /// -1 is 0xFFFF_FFFF, and 2^63 or NaN is 0.
+    #[test]
+    fn the_withdrawal_takes_12340s_chop() {
+        let (mut s, mut bank_v) = vm();
+        crate::script::live::lending(&mut bank_v, || {
+            s.run(
+                "WithdrawGuildBankMoney(4294967303) WithdrawGuildBankMoney(-1) \
+                 WithdrawGuildBankMoney(2^63) WithdrawGuildBankMoney(0/0) \
+                 WithdrawGuildBankMoney('0x10')",
+            )
+            .unwrap();
+            assert_eq!(
+                s.take_guild_bank_requests(),
+                vec![
+                    GuildBankRequest::WithdrawMoney(7),
+                    GuildBankRequest::WithdrawMoney(u32::MAX),
+                    GuildBankRequest::WithdrawMoney(0),
+                    GuildBankRequest::WithdrawMoney(0),
+                    GuildBankRequest::WithdrawMoney(16),
+                ]
+            );
+        });
+    }
+
     #[test]
     fn money_and_tab_sends_queue_their_requests() {
         let (mut s, mut bank_v) = vm();
@@ -1548,7 +1584,7 @@ mod tests {
             let refused = Some(HostAnswer::GuildBank(GuildBankVerdict::Refused(
                 "ERR_GUILD_BANK_BOUND_ITEM",
             )));
-            in_call::run(&mut s, refused, "PickupGuildBankItem(1, 10)");
+            in_call::run(&mut s, refused.clone(), "PickupGuildBankItem(1, 10)");
             // The line's sound ahead of its event (`0x52172d`, `0x52188a`).
             assert_eq!(
                 crate::script::tick::fired::names(),
@@ -1562,7 +1598,7 @@ mod tests {
 
             // The bank-to-bag swap: the line with the item still held, then the clear.
             s.run("HELD_AT_LINE = nil").unwrap();
-            in_call::run(&mut s, refused, "PickupContainerItem(0, 1)");
+            in_call::run(&mut s, refused.clone(), "PickupContainerItem(0, 1)");
             let fired = crate::script::tick::fired::names();
             assert_eq!(fired[1], "UI_ERROR_MESSAGE", "{fired:?}");
             assert!(

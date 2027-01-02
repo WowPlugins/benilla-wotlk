@@ -6,6 +6,7 @@
 //! the pet's usability predicate first: on an unusable pet the drop writes nothing and refills
 //! nothing, and the pickup holds its action with the slot left as it was.
 
+use crate::script::binding_abi::NumArg;
 use mlua::Lua;
 
 use super::{CursorPayload, CursorPetAction};
@@ -237,8 +238,8 @@ fn apply_write(lua: &Lua, entries: &[(u32, u32)]) {
     crate::script::tick::fire_event_into(lua, "PET_BAR_UPDATE", Vec::new());
 }
 
-/// `TogglePetAutocast`'s cursor fork (`0x5d6763`-`0x5d6781`): the cursor clears whatever it held, and a pet action held before drops on `slot` with no pickup gate; whether one was held.
-pub(crate) fn toggle_cursor_fork(lua: &Lua, slot: u32) -> bool {
+/// The cursor fork of `TogglePetAutocast` (`0x5d6763`-`0x5d6781`) and `CastPetAction` (`0x5d6867`-`0x5d687f`): the cursor clears whatever it held, and a pet action held before drops on `slot` with no pickup gate; whether one was held.
+pub(crate) fn drop_held_on(lua: &Lua, slot: u32) -> bool {
     let held = held_pet_action(lua);
     super::clear_cursor(&mut crate::script::model_mut_of(lua));
     let Some(held) = held else {
@@ -253,7 +254,15 @@ pub(crate) fn toggle_cursor_fork(lua: &Lua, slot: u32) -> bool {
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     lua.globals().set(
         "PickupPetAction",
-        lua.create_function(|lua, slot: u32| {
+        lua.create_function(|lua, slot: NumArg| {
+            // `is-number` or the usage error, then the inline cast, its low dword handed on (`0x5d660c`);
+            // `slot - 1` past 10, unsigned, raises before anything else (`0x5d6615`).
+            let slot =
+                crate::script::binding_abi::chop_arg(lua, slot, "Usage: PickupPetAction(index)")?
+                    as u32;
+            if slot.wrapping_sub(1) > 10 {
+                return Err(mlua::Error::runtime("Invalid slot in PickupPetAction"));
+            }
             let mut read = bar_read(lua);
             Ok(pickup_pet_action(lua, &mut read, slot))
         })?,
@@ -381,6 +390,33 @@ mod tests {
                 "one pair, 0-based, the id zeroed and everything else kept"
             );
         });
+    }
+
+    /// `CastPetAction` with a pet action held drops it on the slot and presses nothing (`0x5d6854`-`0x5d688c`), unless the pet is possessed or missing.
+    #[test]
+    fn a_press_with_a_pet_action_held_drops_it() {
+        for allowed in [true, false] {
+            let s = UiScript::new().unwrap();
+            let mut pets_v = crate::script::live::lend_pets(true, true, true, hunter_bar());
+            crate::script::live::lending(&mut pets_v, || {
+                s.run("PickupPetAction(4)").unwrap();
+            });
+            crate::script::live::take_test_pet_writes();
+            // The pickup blanked slot 4.
+            let mut bar = hunter_bar();
+            bar[3] = view(CLAW & 0xFFFF_0000, "");
+            let mut pets_v = crate::script::live::lend_pets(true, true, allowed, bar);
+            crate::script::live::lending(&mut pets_v, || {
+                s.run("CastPetAction(5)").unwrap();
+            });
+            let wrote = crate::script::live::take_test_pet_writes();
+            assert_eq!(!wrote.is_empty(), allowed, "{wrote:?}");
+            let held = match s.cursor_payload() {
+                Some(CursorPayload::PetAction(held)) => held.packed,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(held, if allowed { GROWL } else { CLAW });
+        }
     }
 
     #[test]
@@ -553,9 +589,25 @@ mod tests {
         let (s, mut pets_v) = bar_script();
         crate::script::live::lending(&mut pets_v, || {
             assert!(!s.eval::<bool>("return PickupPetAction(11)").unwrap());
-            assert!(!s.eval::<bool>("return PickupPetAction(0)").unwrap());
+            for bad in ["0", "-1", "12", "0/0", "2^31"] {
+                let err = s
+                    .eval::<bool>(&format!("return PickupPetAction({bad})"))
+                    .unwrap_err();
+                assert!(
+                    err.to_string().contains("Invalid slot in PickupPetAction"),
+                    "slot {bad} raises before the cursor is touched (`0x5d6615`): {err}"
+                );
+            }
             assert!(crate::script::live::take_test_pet_writes().is_empty());
             assert!(s.cursor_payload().is_none());
+            // The inline cast keeps the low dword: 2^32 + 1 is slot 1, where `_ftol2` would give
+            // 0x80000000 and raise.
+            assert!(s.eval::<bool>("return PickupPetAction(2^32 + 1)").unwrap());
+            assert!(
+                matches!(s.cursor_payload(), Some(crate::script::CursorPayload::PetAction(c)) if c.src_slot == 1),
+                "{:?}",
+                s.cursor_payload()
+            );
         });
     }
 

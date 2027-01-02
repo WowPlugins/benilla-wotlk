@@ -12,6 +12,7 @@ use benilla_movement::link;
 use benilla_movement::math::{Bounds, Vec3};
 use benilla_movement::object::{object_bounds, object_matrix, Collision, Entity, ObjectLayer};
 use benilla_movement::terrain;
+use benilla_movement::wmo;
 use bevy::prelude::*;
 
 use super::FacetMap;
@@ -188,6 +189,30 @@ impl FacetMap {
         }
     }
 
+    /// Makes the door `guid` solid or passable where it stands, as its state change does
+    /// (`0x70d8ec`); nothing for an object of another type.
+    pub fn set_door_solid(&mut self, guid: u64, solid: bool) {
+        let Some(&i) = self.objects.by_guid.get(&guid) else {
+            return;
+        };
+        let l = &mut self.objects.list[i];
+        if l.input.go_type == 0 {
+            l.input.solid = solid;
+            l.collision = collision_of(&l.input, l.model.as_ref());
+        }
+    }
+
+    /// Whether the game object `guid` stops a body now; `None` for one the map does not hold, or
+    /// whose model has no hull.
+    pub fn object_solid(&self, guid: u64) -> Option<bool> {
+        if self.holds_wmo_object(guid) {
+            return Some(true);
+        }
+        let l = &self.objects.list[*self.objects.by_guid.get(&guid)?];
+        let hull = l.model.as_ref().is_some_and(|m| !m.normals.is_empty());
+        hull.then(|| l.doodad.is_some() || l.collision.is_some())
+    }
+
     /// Links every object afresh, in the order they came.
     pub(super) fn relink_all(&mut self) {
         self.objects.stale = false;
@@ -196,6 +221,22 @@ impl FacetMap {
             self.unlink(*g);
         }
         for i in 0..self.objects.list.len() {
+            self.link(i);
+        }
+    }
+
+    /// Links afresh the objects linked into the def `uid`, as showing or hiding one does
+    /// (`0x783ac0`-`0x783ade`): off a def now hidden, and into what else they reach.
+    pub(super) fn relink_on(&mut self, uid: u32) {
+        let on = |l: &Linked| {
+            let into = |k: &Link| matches!(k, Link::Group(u, _) if *u == uid);
+            l.links.iter().any(into)
+        };
+        let linked: Vec<usize> = (0..self.objects.list.len())
+            .filter(|&i| on(&self.objects.list[i]))
+            .collect();
+        for i in linked {
+            self.unlink(self.objects.list[i].input.guid);
             self.link(i);
         }
     }
@@ -236,7 +277,7 @@ impl FacetMap {
                     let Some(def) = self
                         .def_slots
                         .get(&uid)
-                        .and_then(|&at| self.defs.get_mut(at))
+                        .and_then(|&at| self.defs.edit().get_mut(at))
                     else {
                         continue;
                     };
@@ -268,7 +309,7 @@ impl FacetMap {
             if let Some(def) = self
                 .def_slots
                 .get(&uid)
-                .and_then(|&at| self.defs.get_mut(at))
+                .and_then(|&at| self.defs.edit().get_mut(at))
             {
                 let groups = link::interior_groups(def, hit, &bounds);
                 let def = Arc::make_mut(def);
@@ -283,7 +324,7 @@ impl FacetMap {
             self.objects.list[i].links = links;
             return;
         }
-        for def in &mut self.defs {
+        for def in self.defs.edit().iter_mut() {
             let groups = link::outdoor_groups(def, &bounds);
             if groups.is_empty() {
                 continue;
@@ -323,6 +364,93 @@ impl FacetMap {
             }
         }
         self.objects.list[i].links = links;
+    }
+}
+
+/// The GameObject type of a lift (`TRANSPORT`), the one type whose own M2 the map marks for the
+/// decals (`0x711a5b` -> `0x77fe00`, def flag `0x1000`).
+const LIFT: u32 = 11;
+/// How many lifts the decal projector takes (`0x7e365f`).
+const DECAL_LIFTS: usize = 10;
+
+#[cfg(test)]
+std::thread_local! {
+    /// How often [`FacetMap::decal_lifts`] ran on this thread.
+    static DECAL_LIFT_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl FacetMap {
+    /// The lifts that a decal with bit 0 of its mode is drawn on again (`0x7e35f6` -> `0x7a2aa0`,
+    /// kinds `0x2000000`), by guid: each def not [`wmo::DEF_NOT_SOLID`] whose box meets `query`,
+    /// each of its groups read whose box meets it, each lift's own M2 in that group's doodads
+    /// that is read and whose box meets it, in that order, once for each group that holds it and
+    /// at most [`DECAL_LIFTS`]. A lift whose box reaches no building's group links into the
+    /// chunks alone, which the walk does not visit.
+    pub fn decal_lifts(&self, query: &Bounds) -> Vec<u64> {
+        #[cfg(test)]
+        DECAL_LIFT_WALKS.set(DECAL_LIFT_WALKS.get() + 1);
+        let mut out = Vec::new();
+        for def in self.defs.iter() {
+            if def.flags & wmo::DEF_NOT_SOLID != 0 || !doodad::overlaps(query, &def.bounds) {
+                continue;
+            }
+            let Some(model) = &def.model else { continue };
+            for g in &def.groups {
+                // `0x7ae4c0`: the group's file is read.
+                let read = model.loaded
+                    && model
+                        .groups
+                        .get(g.index as usize)
+                        .is_some_and(Option::is_some);
+                if !read || !doodad::overlaps(query, &g.bounds) {
+                    continue;
+                }
+                for d in &g.doodads {
+                    // Def flag `0x80`: its model is read.
+                    if d.pending.is_some() || !doodad::overlaps(query, &d.extent) {
+                        continue;
+                    }
+                    if !self.is_lift(d.id) {
+                        continue;
+                    }
+                    out.push(d.id);
+                    if out.len() == DECAL_LIFTS {
+                        return out;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// How often [`Self::decal_lifts`] ran on this thread.
+    #[cfg(test)]
+    pub(crate) fn decal_lift_walks() -> usize {
+        DECAL_LIFT_WALKS.get()
+    }
+
+    /// Marks every doodad linked into a building as not read yet (def flag `0x80` clear), its own
+    /// box as the one it was opened with: a map's doodad is linked before its model is read, which
+    /// a test of a GameObject's own M2, linked once read, can't reach otherwise.
+    #[cfg(test)]
+    pub(crate) fn unread_building_doodads(&mut self) {
+        for def in self.defs.edit().iter_mut() {
+            for g in &mut Arc::make_mut(def).groups {
+                for d in &mut g.doodads {
+                    let d = Arc::make_mut(d);
+                    d.pending = Some(d.extent);
+                }
+            }
+        }
+    }
+
+    /// Whether the doodad id names a lift's own M2: a map's doodads carry none.
+    fn is_lift(&self, id: u64) -> bool {
+        self.objects
+            .by_guid
+            .get(&id)
+            .and_then(|&i| self.objects.list.get(i))
+            .is_some_and(|l| l.input.doodad && l.input.go_type == LIFT && l.doodad.is_some())
     }
 }
 

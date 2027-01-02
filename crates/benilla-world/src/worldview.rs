@@ -44,14 +44,20 @@ fn view_start() -> [f32; 3] {
 /// The look-at height when `WOW_WORLDVIEW_AT` names no `z`, clear of the Northshire valley floor.
 const VIEW_OPEN_Z: f32 = 100.0;
 
-/// Near plane in yards: the `nearclip` CVar's default, since the viewer has no CVar table.
-const NEAR: f32 = crate::view::NEARCLIP_DEFAULT;
+/// Near plane in yards, the client camera's.
+const NEAR: f32 = crate::view::NEAR_CLIP;
 
 /// Vertical FOV in radians (70°), wider than the client camera's [`crate::view::CAM_FOVY`].
 const FOVY: f32 = 1.221_730_5;
 
 /// Builds and runs the world viewer; `build` is the launcher shim's compile-time git stamp.
 pub fn run(build: BuildId) -> AppExit {
+    run_with(build, |_| {})
+}
+
+/// Builds and runs the world viewer with `extra` plugins registered right after [`WorldPlugins`]
+/// (used by `benilla-worldview` to add `benilla-scene` without `benilla-world` depending on it).
+pub fn run_with(build: BuildId, extra: impl FnOnce(&mut App)) -> AppExit {
     // The install resolves from the launcher's folder when its stamp names one, as the client's
     // does; this shim has no `dev` feature, so it stamps none and the viewer keeps benilla's.
     benilla_formats::set_project_folder(build.project_dir);
@@ -125,6 +131,7 @@ pub fn run(build: BuildId) -> AppExit {
 
     // The cut line: the engine's whole plugin group, the same one the client adds.
     app.add_plugins(crate::world_plugins::WorldPlugins);
+    extra(&mut app);
     #[cfg(feature = "dev")]
     app.add_plugins(crate::instruments::InstrumentsPlugin::default());
     crate::schedule::order_stages(&mut app);
@@ -271,7 +278,15 @@ fn spawn_view_camera(mut commands: Commands, msaa: Res<crate::view::MsaaSetting>
     let far = crate::view::CAM_FAR;
     commands.spawn((
         Camera3d::default(),
+        // `FfxGlow` decodes straight into the swapchain instead of quantizing linear values into
+        // the 8-bit `ViewTarget` and running an upscaling blit.
+        Camera {
+            output_mode: bevy::camera::CameraOutputMode::Skip,
+            ..default()
+        },
         crate::view::WorldCamera,
+        // The viewer draws its world straight into the window.
+        crate::camera_step::FullWindowView,
         msaa.level(),
         Projection::from(PerspectiveProjection {
             far,

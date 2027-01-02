@@ -38,8 +38,13 @@ impl ClassNames {
 impl super::UiScript {
     /// Push `ChrClasses.dbc`'s rows in record order, which `FillLocalizedClassList` walks. The app
     /// seeds each VM before its first file runs, since `Constants.lua` asks at load.
-    pub fn set_class_names(&mut self, rows: Vec<ClassNames>) {
+    pub fn set_class_names(&self, rows: Vec<ClassNames>) {
         set_field!(self, class_names, rows);
+    }
+
+    /// Whether the VM holds class rows ([`Self::set_class_names`]).
+    pub fn has_class_names(&self) -> bool {
+        !self.model_ref().class_names.is_empty()
     }
 }
 
@@ -53,7 +58,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                     "Usage: FillLocalizedClassList(classTable[, isFemale])",
                 ));
             };
-            let female = !matches!(female, Value::Nil | Value::Boolean(false));
+            // The boolean argument (`0x815500`, an absent one off, `0x60a53f`).
+            let female = super::binding_abi::bool_or_default(Some(&female), false);
             let rows = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data")
@@ -85,7 +91,7 @@ mod tests {
     /// the asked gender, then the other, then the plain name.
     #[test]
     fn the_class_tables_fill_by_token_and_gender() {
-        let mut s = UiScript::new().unwrap();
+        let s = UiScript::new().unwrap();
         s.set_class_names(vec![
             row("WARRIOR", "Warrior", "", ""),
             row("MAGE", "Mage", "Magierin", "Magier"),

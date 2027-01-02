@@ -5,7 +5,7 @@
 use mlua::{Lua, MultiValue, Value};
 
 use super::action::ACTION_KIND_SPELL;
-use super::binding_abi::number_arg;
+use super::binding_abi::{bool_or_default, tointeger_arg};
 use super::Model;
 
 /// Action slot 133 in Lua (wire 132), the first of three pages of four element slots.
@@ -47,28 +47,31 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "GetMultiCastTotemSpells",
         lua.create_function(|lua, v: Value| {
-            let n = number_arg(lua, v, "Usage: GetMultiCastTotemSpells(slot)")?;
-            let list = super::live::read_live(|l| l.multicast_list(((n - 1) & 3) as usize))
-                .unwrap_or_default();
+            let n = tointeger_arg(lua, v, "Usage: GetMultiCastTotemSpells(slot)")?;
+            let list =
+                super::live::read_live(|l| l.multicast_list((n.wrapping_sub(1) & 3) as usize))
+                    .unwrap_or_default();
             Ok(MultiValue::from_vec(
                 list.iter().map(|&s| Value::Integer(i64::from(s))).collect(),
             ))
         })?,
     )?;
 
-    // Usage only when neither argument is a number; spell 0 clears, a wrong element refuses.
+    // Usage only when neither argument passes `is-number` (`0x5ab8b0`, `0x5ab8bf`); spell 0
+    // clears, a wrong element refuses. Each is `lua_tointeger` (`0x5ab8f6`, `0x5ab91e`: half to
+    // even, 0x80000000 past the i32 range, 0 for a non-number).
     g.set(
         "SetMultiCastSpell",
         lua.create_function(|lua, (action, spell): (Value, Value)| {
-            if !matches!(action, Value::Integer(_) | Value::Number(_))
-                && !matches!(spell, Value::Integer(_) | Value::Number(_))
-            {
+            use super::binding_abi::{number_of, tointeger};
+            let (action, spell) = (number_of(lua, action)?, number_of(lua, spell)?);
+            if action.is_none() && spell.is_none() {
                 return Err(mlua::Error::runtime(
                     "Usage: SetMultiCastSpell(slot, spellID)",
                 ));
             }
-            let action = super::binding_abi::coerced_number(lua, Some(action)) as i64;
-            let spell = super::binding_abi::coerced_number(lua, Some(spell)) as i64;
+            let action = action.map_or(0, tointeger);
+            let spell = spell.map_or(0, tointeger);
             let (Ok(action), Ok(spell)) = (u32::try_from(action), u32::try_from(spell)) else {
                 return Ok(());
             };
@@ -109,12 +112,13 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // The player's book (`0x53b4e0`), or the pet's book then its bar (`0x5d3560`).
+    // The player's book (`0x53b4e0`), or the pet's book then its bar (`0x5d3560`) by the
+    // boolean argument (`0x815500`, an absent one off, `0x53c3e1`).
     g.set(
         "IsSpellKnown",
-        lua.create_function(|lua, (v, is_pet): (Value, Option<Value>)| {
+        lua.create_function(|lua, (v, is_pet): (Value, Value)| {
             let usage = "Usage: IsSpellKnown(spellID[, isPet])";
-            let id = number_arg(lua, v, usage)?;
+            let id = tointeger_arg(lua, v, usage)?;
             let Ok(id) =
                 u32::try_from(id)
                     .map_err(|_| ())
@@ -122,7 +126,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             else {
                 return Err(mlua::Error::runtime(usage));
             };
-            let is_pet = is_pet.is_some_and(|v| !matches!(v, Value::Nil | Value::Boolean(false)));
+            let is_pet = bool_or_default(Some(&is_pet), false);
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");

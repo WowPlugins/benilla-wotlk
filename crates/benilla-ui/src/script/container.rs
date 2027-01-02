@@ -3,6 +3,7 @@
 //! (0 the backpack, 1-4 the worn bags, -1 the bank's own slots, 5-11 the bank bags, -2 the
 //! keyring); slots are 1-based.
 
+use crate::script::binding_abi::NumArg;
 use mlua::{Lua, Table, Value};
 
 use super::cursor::{self, CursorItem, CursorPayload};
@@ -37,8 +38,8 @@ pub struct ContainerSlot {
     /// An `|Hitem:…|h[Name]|h` link once the name is known.
     pub link: Option<String>,
     pub locked: bool,
-    /// The 1-based inventory slots the item equips into, from `inventoryType`; empty if none.
-    pub equip_slots: Vec<u8>,
+    /// The item's equip-check facts: class, subclass, `InventoryType` and template flags.
+    pub equip: super::EquipFacts,
     /// Whether the item may go on an action bar: `PlaceAction`'s only item filter, an on-use spell
     /// or equippable.
     pub bar_placeable: bool,
@@ -68,6 +69,9 @@ pub struct ContainerSlot {
     pub quest_item: bool,
     /// The template's `StartQuest` (`+0x18c`), the quest the item starts; 0 for none.
     pub start_quest: u32,
+    /// The template's first spell block has a spell, and the item's first
+    /// `ITEM_FIELD_SPELL_CHARGES` differs from its charge count, which bars a sale (`0x59d13c`).
+    pub used_charges: bool,
 }
 
 /// One enchant slot as the tooltip renders it; the app resolves the row.
@@ -92,6 +96,9 @@ pub struct EnchantView {
     pub remaining_ms: Option<u64>,
     /// The spell an enchant's use effect (7) casts, 0 for none (`0x707c60`).
     pub use_spell: u32,
+    /// The row's first effect is a use spell: the tooltip prints its "Use:" line in place of the
+    /// name (`0x629776`).
+    pub use_line: bool,
     /// The sockets a prismatic enchant (slot 6) adds, its effect 8's points (`0x708140`).
     pub prismatic_sockets: u32,
     /// A gem enchant's activation condition, a meta gem's.
@@ -213,6 +220,24 @@ pub(crate) fn live_slot(model: &super::Model, bag: i64, slot: u32) -> Option<Con
     }
 }
 
+/// The `(bag, slot)` pair of the container bindings, read by 12340's shared helper (`0x5d73a0`)
+/// after each binding's own `is-number` tests, which raise its usage error: both `_ftol2`
+/// (`0x5d73ca`, `0x5d73e2`). The bag is compared signed; the slot's 32 bits go on as they are, so a
+/// negative slot or one past the i32 range (`0x8000_0000`) names no slot.
+pub(crate) fn bag_slot_args(
+    lua: &Lua,
+    bag: impl crate::script::binding_abi::NumberArg,
+    slot: impl crate::script::binding_abi::NumberArg,
+    usage: &'static str,
+) -> mlua::Result<(i64, u32)> {
+    let bag = super::binding_abi::number_value(lua, bag, usage)?;
+    let slot = super::binding_abi::number_value(lua, slot, usage)?;
+    Ok((
+        i64::from(super::binding_abi::ftol(bag)),
+        super::binding_abi::ftol(slot) as u32,
+    ))
+}
+
 /// Container `bag` as a Lua bag index names it, read at the call (`0x5d7380` -> `0x5d6f20`): bags 1..11 through the watched-bag array, the bank's only with a banker set.
 pub(crate) fn index_bag(model: &super::Model, bag: i64) -> Option<ContainerState> {
     let (anchor, ui_now) = (model.clock_wall.get(), model.now);
@@ -234,7 +259,20 @@ pub(crate) fn index_slot(model: &super::Model, bag: i64, slot: u32) -> Option<Co
     }
 }
 
-/// A slot's cooldown as [`index_slot`] names the bag, read at the call (`0x5d7d90`).
+/// A history read's `start, duration, enable` at `GetTime` `now` (`0x8090c0`): what runs, or
+/// `0, 0, 1` with nothing running. An expired triple reads cold, so a re-feed cannot replay the
+/// finish flash.
+pub(crate) fn history_answer(cooldown: Option<(f64, f64, bool)>, now: f64) -> (f64, f64, i32) {
+    match cooldown {
+        Some((start, duration, enabled)) if start + duration > now || !enabled => {
+            (start, duration, i32::from(enabled))
+        }
+        _ => (0.0, 0.0, 1),
+    }
+}
+
+/// A slot's cooldown as [`index_slot`] names the bag, read at the call: the history read the
+/// bag's verb and the quest item's make (`0x8090c0`).
 pub(crate) fn index_cooldown(
     model: &super::Model,
     bag: i64,
@@ -242,13 +280,7 @@ pub(crate) fn index_cooldown(
 ) -> Option<(f64, f64, bool)> {
     let (anchor, ui_now) = (model.clock_wall.get(), model.now);
     match super::read_live(|l| l.indexed_container_slot(bag, slot, anchor, ui_now)).flatten() {
-        Some(live) => live?.cooldown.map(|(start_ms, duration_ms, enabled)| {
-            (
-                start_ms as f64 / 1000.0,
-                f64::from(duration_ms) / 1000.0,
-                enabled,
-            )
-        }),
+        Some(live) => live?.cooldown.map(super::clock::ms_triple),
         None => live_cooldown(model, bag, slot),
     }
 }
@@ -264,13 +296,7 @@ pub(crate) fn live_bags(model: &super::Model) -> Vec<(i64, ContainerState)> {
 pub(crate) fn live_cooldown(model: &super::Model, bag: i64, slot: u32) -> Option<(f64, f64, bool)> {
     let (anchor, ui_now) = (model.clock_wall.get(), model.now);
     match super::read_live(|l| l.container_slot(bag, slot, anchor, ui_now)).flatten() {
-        Some(live) => live?.cooldown.map(|(start_ms, duration_ms, enabled)| {
-            (
-                start_ms as f64 / 1000.0,
-                f64::from(duration_ms) / 1000.0,
-                enabled,
-            )
-        }),
+        Some(live) => live?.cooldown.map(super::clock::ms_triple),
         None => model.container_cooldowns.get(&(bag, slot)).copied(),
     }
 }
@@ -291,15 +317,12 @@ impl super::UiScript {
         match state {
             Some(s) => {
                 for (&slot, cs) in &s.slots {
-                    let Some((start_ms, duration_ms, enabled)) = cs.cooldown else {
+                    let Some(cooldown) = cs.cooldown else {
                         continue;
                     };
-                    let abs = (
-                        start_ms as f64 / 1000.0,
-                        f64::from(duration_ms) / 1000.0,
-                        enabled,
-                    );
-                    model.container_cooldowns.insert((bag, slot), abs);
+                    model
+                        .container_cooldowns
+                        .insert((bag, slot), super::clock::ms_triple(cooldown));
                 }
                 model.containers.insert(bag, s);
             }
@@ -336,13 +359,14 @@ impl super::UiScript {
         let item = CursorItem {
             bag,
             slot,
+            guid: s.guid,
             item_id: s.item_id,
             texture: s.texture.clone(),
             link: s.link.clone(),
             quality: s.quality,
             count: None,
             bar_placeable: s.bar_placeable,
-            equip_slots: s.equip_slots.clone(),
+            equip: s.equip,
         };
         cursor::set_cursor_item_silent(&mut model, item);
     }
@@ -359,8 +383,9 @@ impl super::UiScript {
     pub fn arm_gift_wrap(&mut self, bag: i64, slot: u32) {
         let mut model = self.model_mut();
         model.pending_wrap = Some(PendingWrap { bag, slot });
-        write_cursor(&mut model, Some(UiCursorMode::Cast));
+        // The paper's lock signals (`0x6d67fb`) ahead of the mode's (`0x6d6809`).
         cursor::set_item_lock(&mut model, bag, slot, true);
+        write_cursor(&mut model, Some(UiCursorMode::Cast));
     }
 
     /// The armed gift wrap, if any; the app reads it to hold the cursor's base at Cast.
@@ -393,9 +418,9 @@ pub struct CursorWrite {
 }
 
 /// Write the cursor's mode cell inside the call through the lent view (`0x616800`, `0x616920`,
-/// then the device cursor `0x6162c0`); with no view lent nothing takes the write, and a fixture
-/// records the last one.
-pub(crate) fn write_cursor(model: &mut super::Model, mode: Option<UiCursorMode>) {
+/// then the device cursor `0x6162c0`), and `CURSOR_UPDATE` where it moved the mode (`0x616824`,
+/// `0x616943`); with no view lent nothing takes the write, and a fixture records the last one.
+pub(crate) fn write_cursor(model: &mut super::ModelGuard<'_>, mode: Option<UiCursorMode>) {
     model.ui_cursor = mode;
     let write = CursorWrite {
         mode,
@@ -403,12 +428,16 @@ pub(crate) fn write_cursor(model: &mut super::Model, mode: Option<UiCursorMode>)
         wrap: model.pending_wrap.is_some(),
         payload_icon: model.cursor.as_ref().and_then(CursorPayload::icon),
     };
-    if super::live::write_live(|l| l.cursor_write(write.clone())).is_none() {
-        #[cfg(any(test, feature = "fixtures"))]
-        model
-            .unlent_calls
-            .retain(|c| !matches!(c, super::ScriptCall::Cursor(_)));
-        unlent!(model, super::ScriptCall::Cursor(write));
+    match super::live::write_live(|l| l.cursor_write(write.clone())).flatten() {
+        Some(true) => cursor::raise_cursor_update(model),
+        Some(false) => {}
+        None => {
+            #[cfg(any(test, feature = "fixtures"))]
+            model
+                .unlent_calls
+                .retain(|c| !matches!(c, super::ScriptCall::Cursor(_)));
+            unlent!(model, super::ScriptCall::Cursor(write));
+        }
     }
 }
 
@@ -495,25 +524,26 @@ fn take_slot_item(model: &mut crate::script::ModelGuard<'_>, bag: i64, slot: u32
     let item = CursorItem {
         bag,
         slot,
+        guid: s.guid,
         item_id: s.item_id,
         texture: s.texture.clone(),
         link: s.link.clone(),
         quality: s.quality,
         count: None,
         bar_placeable: s.bar_placeable,
-        equip_slots: s.equip_slots.clone(),
+        equip: s.equip,
     };
     cursor::set_cursor(model, CursorPayload::Item(item));
     cursor::set_item_lock(model, bag, slot, true);
 }
 
 /// `PickupContainerItem`'s gesture (`0x5d7ff0`):
-/// - a click on the held item's own slot cancels;
+/// - a click on the held item's own item cancels (`0x5d8240`);
 /// - a whole stack placed anywhere else locks the slot's item and runs the swap, whose send clears
 ///   the cursor with its item still locked; a swap lands the displaced item in the source slot,
 ///   never on the cursor (no cursor set);
 /// - a split carry queues its split onto whatever the slot holds and clears the same way;
-/// - a vendor row buys into the slot and a guild bank item withdraws into it; a bar slot's item only clears;
+/// - a vendor row buys into the slot and a guild bank item withdraws into it; a bar slot's item or ammo off its slot only clears;
 /// - anything else held carries no item (`0x5d80ff`, `0x5d8108`): the slot's item is taken as on an empty cursor, the setter's clear dropping what was held.
 pub(super) fn pickup_container_item(
     model: &mut crate::script::ModelGuard<'_>,
@@ -521,7 +551,7 @@ pub(super) fn pickup_container_item(
     slot: u32,
 ) {
     match model.cursor.clone() {
-        Some(CursorPayload::Item(held)) if held.bag == bag && held.slot == slot => {
+        Some(CursorPayload::Item(held)) if cursor::holds_item_at(model, &held, bag, slot) => {
             cursor::clear_cursor(model);
         }
         // A split goes out as it is and the cursor clears, its item still locked (`0x5d8278`, `0x5d8281`).
@@ -574,10 +604,11 @@ pub(super) fn pickup_container_item(
         Some(CursorPayload::GuildBankItem(held)) => {
             super::guild_bank::drop_on_bag_slot(model, held, bag, slot);
         }
-        // A bar slot's item is a virtual one no arm here takes: the cursor clears (`0x5d8477`).
+        // A bar slot's item and ammo off its slot are virtual ones no arm here takes: the cursor clears (`0x5d8477`).
         Some(CursorPayload::Action(a)) if a.kind & 0xf0 == super::action::ACTION_KIND_ITEM => {
             cursor::clear_cursor(model);
         }
+        Some(CursorPayload::Ammo(_)) => cursor::clear_cursor(model),
         _ => take_slot_item(model, bag, slot),
     }
 }
@@ -690,7 +721,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     lua.globals().set(
         "ContainerIDToInventoryID",
         lua.create_function(|lua, id: Value| {
-            let id = super::binding_abi::number_arg(
+            let id = super::binding_abi::ftol_arg(
                 lua,
                 id,
                 "Usage: ContainerIDToInventoryID(containerID)",
@@ -712,7 +743,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     lua.globals().set(
         "SetBagPortraitTexture",
         lua.create_function(|lua, (region, container): (Table, Value)| {
-            let container = super::binding_abi::number_arg(
+            let container = super::binding_abi::ftol_arg(
                 lua,
                 container,
                 "Usage: SetBagPortraitTexture(texture, slot)",
@@ -753,7 +784,13 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 
     lua.globals().set(
         "GetContainerNumSlots",
-        lua.create_function(|lua, bag: i64| {
+        lua.create_function(|lua, bag: NumArg| {
+            // `is-number` or the usage error, then the `_ftol2` (`0x5d74fa`), compared signed.
+            let bag = i64::from(super::binding_abi::ftol_arg(
+                lua,
+                bag,
+                "Usage: GetContainerNumSlots(index)",
+            )?);
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
@@ -770,7 +807,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     lua.globals().set(
         "GetContainerNumFreeSlots",
         lua.create_function(|lua, bag: Value| {
-            let bag = i64::from(super::binding_abi::number_arg(
+            let bag = i64::from(super::binding_abi::ftol_arg(
                 lua,
                 bag,
                 "Usage: GetContainerFreeSlots(index)",
@@ -811,8 +848,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "GetContainerItemQuestInfo",
         lua.create_function(|lua, (bag, slot): (Value, Value)| {
             const USAGE: &str = "Usage: GetContainerItemQuestInfo(index, slot)";
-            let bag = i64::from(super::binding_abi::number_arg(lua, bag, USAGE)?);
-            let slot = super::binding_abi::number_arg(lua, slot, USAGE)?;
+            let bag = i64::from(super::binding_abi::ftol_arg(lua, bag, USAGE)?);
+            let slot = super::binding_abi::ftol_arg(lua, slot, USAGE)?;
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
@@ -841,7 +878,10 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 
     lua.globals().set(
         "GetBagName",
-        lua.create_function(|lua, bag: i64| {
+        lua.create_function(|lua, bag: NumArg| {
+            // `is-number` or the usage error (`0x5d8c89`), then `_ftol2` (`0x5d8ccc`).
+            let bag = super::binding_abi::ftol_arg(lua, bag, "Usage: GetBagName(index)")?;
+            let bag = i64::from(bag);
             let name = {
                 let model = lua
                     .app_data_ref::<crate::script::ModelCell>()
@@ -855,28 +895,50 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // GetContainerItemCooldown(bag, slot) → start, duration, enable on the `GetTime` clock, as
-    // `GetActionCooldown`; enable 0 is a held cooldown. An expired one reads cold, so a re-feed
-    // cannot replay the finish flash.
+    // GetContainerItemCooldown(index, slot) (`0x5d7d90`) → start, duration, enable on the
+    // `GetTime` clock, as `GetActionCooldown`; enable 0 is a held cooldown. The usage line unless
+    // both arguments are numbers (`0x5d7ed8`); `0, 0, 0` for a slot the resolver refuses, the
+    // token container's among them (`0x5d7380`), an empty one, or a charged item with no charge
+    // left (`0x5d7ea0`); else the slot's history read ([`history_answer`]).
     lua.globals().set(
         "GetContainerItemCooldown",
-        lua.create_function(|lua, (bag, slot): (i64, u32)| {
+        lua.create_function(|lua, (bag, slot): (NumArg, NumArg)| {
+            let (bag, slot) = bag_slot_args(
+                lua,
+                bag,
+                slot,
+                "Usage: GetContainerItemCooldown(index, slot)",
+            )?;
+            let off = (0.0, 0.0, 0);
+            if bag == -4 {
+                return Ok(off);
+            }
             let now = crate::script::clock::now(lua);
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
-            Ok(match index_cooldown(&model, bag, slot) {
-                Some((start, duration, enabled)) if start + duration > now || !enabled => {
-                    (start, duration, i32::from(enabled))
+            let (anchor, ui_now) = (model.clock_wall.get(), model.now);
+            let live = super::read_live(|l| l.container_item_cooldown(bag, slot, anchor, ui_now))
+                .flatten();
+            Ok(match live {
+                Some(super::InventoryItemCooldown::Off) => off,
+                Some(super::InventoryItemCooldown::History(c)) => {
+                    history_answer(c.map(super::clock::ms_triple), now)
                 }
-                _ => (0.0, 0.0, 1),
+                // The stand-in: no charges are held, so only an empty slot reads off.
+                None => match index_slot(&model, bag, slot) {
+                    None => off,
+                    Some(_) => history_answer(index_cooldown(&model, bag, slot), now),
+                },
             })
         })?,
     )?;
 
     lua.globals().set(
         "GetContainerItemLink",
-        lua.create_function(|lua, (bag, slot): (i64, u32)| {
+        lua.create_function(|lua, (bag, slot): (NumArg, NumArg)| {
+            let (bag, slot) =
+                bag_slot_args(lua, bag, slot, "Usage: GetContainerItemLink(index, slot)")?;
             let link = {
                 let model = lua
                     .app_data_ref::<crate::script::ModelCell>()
@@ -896,7 +958,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     // template's `0x4`. The refund confirm reads the link (`ContainerFrame.lua:684`).
     lua.globals().set(
         "GetContainerItemInfo",
-        lua.create_function(|lua, (bag, slot): (i64, u32)| {
+        lua.create_function(|lua, (bag, slot): (NumArg, NumArg)| {
+            let (bag, slot) =
+                bag_slot_args(lua, bag, slot, "Usage: GetContainerItemInfo(index, slot)")?;
             let (info, held_here, lootable, quality) = {
                 let model = lua
                     .app_data_ref::<crate::script::ModelCell>()
@@ -951,16 +1015,12 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     lua.globals().set(
         "GetContainerItemID",
         lua.create_function(|lua, (bag, slot): (Value, Value)| {
-            let (Some(bag), Some(slot)) = (lua.coerce_number(bag)?, lua.coerce_number(slot)?)
-            else {
-                return Err(mlua::Error::runtime(
-                    "Usage: GetContainerItemID(index, slot)",
-                ));
-            };
+            let (bag, slot) =
+                bag_slot_args(lua, bag, slot, "Usage: GetContainerItemID(index, slot)")?;
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
-            let entry = index_slot(&model, bag as i64, slot as u32).map_or(0, |s| s.item_id);
+            let entry = index_slot(&model, bag, slot).map_or(0, |s| s.item_id);
             Ok(if entry == 0 {
                 mlua::MultiValue::new()
             } else {
@@ -971,62 +1031,102 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 
     lua.globals().set(
         "UseContainerItem",
-        lua.create_function(|lua, (bag, slot, _rest): (i64, u32, mlua::MultiValue)| {
-            // `0x5d8a7f`: refuses without player control (`0xbcfb8c`) off a taxi flight.
-            if !crate::script::live::has_item_control() {
-                return Ok(());
-            }
-            let mut model = crate::script::model_mut_of(lua);
-            // Every right-click clears the cursor before it reads the slot: a held payload goes
-            // back, never placed, and an armed gift wrap is cancelled.
-            cursor::clear_cursor(&mut model);
-            if super::merchant::repair_mode(&model) {
-                // Then the item in the slot is repaired, sent inside the call (`0x5d87c0`).
-                let occupied = index_slot(&model, bag, slot).is_some_and(|s| s.item_id != 0);
-                if occupied {
-                    model.call(super::ScriptCall::Bag(super::BagRequest::Repair {
-                        bag,
-                        slot,
-                    }));
+        lua.create_function(
+            |lua, (bag, slot, _rest): (NumArg, NumArg, mlua::MultiValue)| {
+                let (bag, slot) = bag_slot_args(
+                    lua,
+                    bag,
+                    slot,
+                    "Usage: UseContainerItem(index, slot[, target])",
+                )?;
+                // `0x5d8a7f`: refuses without player control (`0xbcfb8c`) off a taxi flight.
+                if !crate::script::live::has_item_control() {
+                    return Ok(());
                 }
-            } else {
-                // Past repair, the Send tab attaches the item (`0x5d88cf`), then the Auctions tab
-                // takes it for the sell slot (`0x5d88e0`), then an open guild bank stores it. A
-                // refusing arm shows its line at once and ends the click.
-                let arm = match super::mail::use_container_item(&mut model, bag, slot) {
-                    Arm::Pass => super::auction::use_container_item(&mut model, bag, slot),
-                    took => took,
+                let mut model = crate::script::model_mut_of(lua);
+                // Every right-click clears the cursor before it reads the slot: a held payload goes
+                // back, never placed, and an armed gift wrap is cancelled (`0x5d86eb`).
+                cursor::clear_cursor(&mut model);
+                // The item lookup and its lock test (`0x5d86fc`, `0x5d8713`): an empty or locked slot
+                // returns before every arm.
+                let Some(s) = index_slot(&model, bag, slot) else {
+                    return Ok(());
                 };
-                // Then an open trade takes it (`0x5d896d`), ahead of the guild bank.
-                let arm = match arm {
-                    Arm::Pass => super::trade::use_container_item(&mut model, bag, slot),
-                    took => took,
-                };
-                match arm {
-                    Arm::Refused(key) => {
-                        drop(model);
-                        crate::script::ui_errors::show_now(lua, key);
+                if bag_slot_locked(&model, bag, slot, &s) {
+                    return Ok(());
+                }
+                // The targeting cursor legs (`0x5d8728`-`0x5d875c`), ahead of every window arm: a cursor
+                // taking no item is stopped (`0x5d873a`), and one still up takes the bag item
+                // (`0x5d874c` -> `0x5210d0`) and ends the click.
+                match super::spellbook::targeting().item_leg() {
+                    super::ItemCursorLeg::Take => {
+                        model.call(super::ScriptCall::ItemPick(super::ItemPick::Slot {
+                            bag,
+                            slot,
+                        }));
+                        return Ok(());
                     }
-                    Arm::Took => {}
-                    Arm::Pass => {
-                        if !super::guild_bank::use_container_item(&mut model, bag, slot) {
+                    super::ItemCursorLeg::Stop => {
+                        model.call(super::ScriptCall::SpellStopTargeting);
+                        if super::spellbook::targeting().active {
+                            model.call(super::ScriptCall::ItemPick(super::ItemPick::Slot {
+                                bag,
+                                slot,
+                            }));
+                            return Ok(());
+                        }
+                    }
+                    super::ItemCursorLeg::None => {}
+                }
+                if super::merchant::repair_mode(&model) {
+                    // Then the item in the slot is repaired, sent inside the call (`0x5d87c0`).
+                    if s.item_id != 0 {
+                        model.call(super::ScriptCall::Bag(super::BagRequest::Repair {
+                            bag,
+                            slot,
+                        }));
+                    }
+                } else {
+                    // Past repair, the Send tab attaches the item (`0x5d88cf`), then the Auctions tab
+                    // takes it for the sell slot (`0x5d88e0`), then an open guild bank stores it. A
+                    // refusing arm shows its line at once and ends the click.
+                    let arm = match super::mail::use_container_item(&mut model, bag, slot) {
+                        Arm::Pass => super::auction::use_container_item(&mut model, bag, slot),
+                        took => took,
+                    };
+                    // Then an open trade takes it (`0x5d896d`), ahead of the guild bank.
+                    let arm = match arm {
+                        Arm::Pass => super::trade::use_container_item(&mut model, bag, slot),
+                        took => took,
+                    };
+                    match arm {
+                        Arm::Refused(key) => {
                             drop(model);
-                            super::calls::make(
-                                lua,
-                                super::ScriptCall::UseContainerItem { bag, slot },
-                            );
+                            crate::script::ui_errors::show_now(lua, key);
+                        }
+                        Arm::Took => {}
+                        Arm::Pass => {
+                            if !super::guild_bank::use_container_item(&mut model, bag, slot) {
+                                drop(model);
+                                super::calls::make(
+                                    lua,
+                                    super::ScriptCall::UseContainerItem { bag, slot },
+                                );
+                            }
                         }
                     }
                 }
-            }
-            Ok(())
-        })?,
+                Ok(())
+            },
+        )?,
     )?;
 
     // PickupContainerItem(bag, slot): pick up, or place and swap; no return value on any path.
     lua.globals().set(
         "PickupContainerItem",
-        lua.create_function(|lua, (bag, slot): (i64, u32)| {
+        lua.create_function(|lua, (bag, slot): (NumArg, NumArg)| {
+            let (bag, slot) =
+                bag_slot_args(lua, bag, slot, "Usage: PickupContainerItem(index, slot)")?;
             // `0x5d8046`: refuses without player control (`0xbcfb8c`) off a taxi flight.
             if !crate::script::live::has_item_control() {
                 return Ok(());
@@ -1036,19 +1136,27 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // ShowContainerSellCursor(bag, slot): Buy (3) over an occupied slot, with no price check, so
-    // selling never greys; an empty slot leaves the cursor alone.
+    // ShowContainerSellCursor(bag, slot) (`0x5d8bd0`): Buy (3) over an occupied slot, with no
+    // price check, so selling never greys; an empty slot leaves the cursor alone.
     lua.globals().set(
         "ShowContainerSellCursor",
-        lua.create_function(|lua, (bag, slot): (i64, u32)| {
-            let mut model = crate::script::model_mut_of(lua);
-            let occupied = index_slot(&model, bag, slot).is_some();
-            // An armed spell or repair cursor suppresses it first; each is sticky, so a Buy here
-            // would stamp out the active base cursor.
-            if occupied
-                && !super::spellbook::targeting().active
-                && !super::merchant::repair_mode(&model)
+        lua.create_function(|lua, (bag, slot): (NumArg, NumArg)| {
+            // An armed spell or repair cursor suppresses it first, before the arguments are
+            // read, so a bad one is silent then (`0x5d8bd6`, `0x5d8bdf`); each is sticky, so a Buy
+            // here would stamp out the active base cursor.
+            if super::spellbook::targeting().active
+                || super::merchant::repair_mode(&crate::script::model_mut_of(lua))
             {
+                return Ok(());
+            }
+            let (bag, slot) = bag_slot_args(
+                lua,
+                bag,
+                slot,
+                "Usage: ShowContainerSellCursor(index, slot)",
+            )?;
+            let mut model = crate::script::model_mut_of(lua);
+            if index_slot(&model, bag, slot).is_some() {
                 write_cursor(&mut model, Some(UiCursorMode::Buy));
             }
             Ok(())
@@ -1134,6 +1242,7 @@ mod tests {
                 gems: [0; 3],
                 quest_item: false,
                 start_quest: 0,
+                used_charges: false,
                 duration_ms: None,
                 petition: None,
                 already_bound: false,
@@ -1145,7 +1254,7 @@ mod tests {
                 item_id: 117,
                 link: Some("|cffffffff|Hitem:117|h[Tough Jerky]|h|r".into()),
                 locked: false,
-                equip_slots: Vec::new(),
+                equip: Default::default(),
                 cooldown: None,
                 readable: false,
                 creator: None,
@@ -1445,7 +1554,7 @@ mod tests {
                 ContainerSlot {
                     item_id,
                     count: 1,
-                    equip_slots: vec![1],
+                    equip: crate::script::EquipFacts::inventory(1),
                     ..Default::default()
                 },
             );
@@ -1463,7 +1572,7 @@ mod tests {
         worn[1] = Some(crate::script::InvSlotView {
             item_id: 77,
             count: 1,
-            equip_slots: vec![1],
+            equip: crate::script::EquipFacts::inventory(1),
             ..Default::default()
         });
         s.set_inventory_slots(worn);
@@ -1647,6 +1756,7 @@ mod tests {
                 gems: [0; 3],
                 quest_item: false,
                 start_quest: 0,
+                used_charges: false,
                 duration_ms: None,
                 petition: None,
                 already_bound: false,
@@ -1658,7 +1768,7 @@ mod tests {
                 item_id: 200, // item B, a different id
                 link: Some("|Hitem:200|h[Shiny Gem]|h".into()),
                 locked: false,
-                equip_slots: Vec::new(),
+                equip: Default::default(),
                 cooldown: None,
                 readable: false,
                 creator: None,
@@ -1866,6 +1976,82 @@ mod tests {
         s.run("PickupContainerItem(0, 1)").unwrap();
         assert!(s.cursor_item().is_none());
         assert!(s.waiting_moves().is_empty());
+    }
+
+    /// `PickupContainerItem` cancels on the held item's guid (`0x5d8240`-`0x5d8247`, `0x5d8477`):
+    /// a vault or keyring item reached through its player-array slot clears from the container
+    /// click, and the other way round, with no swap sent.
+    #[test]
+    fn pickup_container_item_cancels_for_the_same_bank_item_by_guid() {
+        fn bank_item(guid: u64) -> ContainerState {
+            let mut slots = HashMap::new();
+            slots.insert(
+                1,
+                ContainerSlot {
+                    guid,
+                    item_id: 4242,
+                    count: 1,
+                    equip: crate::script::EquipFacts::inventory(1),
+                    ..Default::default()
+                },
+            );
+            ContainerState {
+                bag_family: 0,
+                name: None,
+                num_slots: 28,
+                slots,
+            }
+        }
+        for (bag, inv) in [(-1i64, 40u32), (-2, 87)] {
+            let mut open = crate::script::live::TestView {
+                banker: Some(0x42),
+                ..Default::default()
+            };
+            crate::script::live::lending(&mut open, || {
+                // Container click first, then the player-array slot.
+                let mut s = UiScript::new().unwrap();
+                s.set_container(bag, Some(bank_item(0x77)));
+                s.set_inventory_slots(Default::default());
+                s.run(&format!("PickupContainerItem({bag}, 1)")).unwrap();
+                assert_eq!(
+                    s.cursor_item().map(|i| (i.bag, i.slot, i.guid)),
+                    Some((bag, 1, 0x77))
+                );
+                assert!(s
+                    .eval::<bool>(&format!("return PickupInventoryItem({inv})"))
+                    .unwrap());
+                assert!(
+                    s.cursor_item().is_none(),
+                    "bag {bag}: the same item clears the cursor"
+                );
+                assert!(s.waiting_moves().is_empty(), "bag {bag}: no swap goes out");
+                assert!(
+                    !s.eval::<bool>(&format!(
+                        "local _, _, locked = GetContainerItemInfo({bag}, 1) return locked"
+                    ))
+                    .unwrap(),
+                    "bag {bag}: the lock drops with the clear"
+                );
+
+                // Player-array slot first, then the container click.
+                let mut s = UiScript::new().unwrap();
+                s.set_container(bag, Some(bank_item(0x77)));
+                s.set_inventory_slots(Default::default());
+                assert!(s
+                    .eval::<bool>(&format!("return PickupInventoryItem({inv})"))
+                    .unwrap());
+                assert_eq!(
+                    s.cursor_item().map(|i| (i.bag, i.slot, i.guid)),
+                    Some((EQUIPMENT_BAG, inv, 0x77))
+                );
+                s.run(&format!("PickupContainerItem({bag}, 1)")).unwrap();
+                assert!(
+                    s.cursor_item().is_none(),
+                    "bag {bag}: the same item clears the cursor"
+                );
+                assert!(s.waiting_moves().is_empty(), "bag {bag}: no swap goes out");
+            });
+        }
     }
 
     #[test]
@@ -2084,10 +2270,18 @@ mod tests {
                  return s == 96 and d == 10 and e == 1"
             )
             .unwrap());
+        // Slot 3 holds an item with no cooldown: cold, enabled.
         assert!(s
             .eval::<bool>(
                 "local s, d, e = GetContainerItemCooldown(0, 3)\n\
                  return s == 0 and d == 0 and e == 1"
+            )
+            .unwrap());
+        // An empty slot reads off (`0x5d7ea0`).
+        assert!(s
+            .eval::<bool>(
+                "local s, d, e = GetContainerItemCooldown(0, 2)\n\
+                 return s == 0 and d == 0 and e == 0"
             )
             .unwrap());
         // Past expiry, the same stored triple reads cold.
@@ -2106,6 +2300,95 @@ mod tests {
                  return s == 0 and d == 0"
             )
             .unwrap());
+    }
+
+    /// `GetContainerItemCooldown`'s arguments (`0x5d7d9a`-`0x5d7dba`): two numbers, numeric
+    /// strings among them, else the usage line (`0x5d7ed8`); `0, 0, 0` for the token container,
+    /// which the slot resolver refuses (`0x5d748c`'s first case), and for a slot it holds nothing in.
+    #[test]
+    fn container_item_cooldown_takes_two_numbers_and_refuses_the_token_container() {
+        let mut s = UiScript::new().unwrap();
+        s.tick(100.0);
+        let mut state = backpack();
+        state.slots.get_mut(&1).unwrap().cooldown = Some((96_000, 10_000, true));
+        s.set_container(0, Some(state.clone()));
+        s.set_container(-4, Some(state));
+        let read = |s: &UiScript, call: &str| {
+            s.eval::<String>(&format!(
+                "local s, d, e = {call} return s .. ',' .. d .. ',' .. e"
+            ))
+            .unwrap()
+        };
+        assert_eq!(read(&s, "GetContainerItemCooldown(0, 1)"), "96,10,1");
+        assert_eq!(read(&s, "GetContainerItemCooldown('0', '1')"), "96,10,1");
+        assert_eq!(read(&s, "GetContainerItemCooldown(0, 1.5)"), "96,10,1");
+        assert_eq!(read(&s, "GetContainerItemCooldown(-4, 1)"), "0,0,0");
+        assert_eq!(read(&s, "GetContainerItemCooldown(0, 0)"), "0,0,0");
+        assert_eq!(read(&s, "GetContainerItemCooldown(0, -1)"), "0,0,0");
+        assert_eq!(read(&s, "GetContainerItemCooldown(5, 1)"), "0,0,0");
+        for call in [
+            "GetContainerItemCooldown()",
+            "GetContainerItemCooldown(0)",
+            "GetContainerItemCooldown(nil, 1)",
+            "GetContainerItemCooldown('bag', 1)",
+        ] {
+            let err = s
+                .eval::<mlua::Value>(&format!("return {call}"))
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("Usage: GetContainerItemCooldown(index, slot)"),
+                "{call}: {err}"
+            );
+        }
+    }
+
+    /// With a view lent, the view answers past the arguments: its off for a charged item with no
+    /// charge left (`0x5d7df5`-`0x5d7e21`) or a slot with nothing, else the slot's own triple; the
+    /// token container stays refused before the view is asked.
+    #[test]
+    fn container_item_cooldown_reads_the_lent_views_answer() {
+        use crate::script::live::TestView;
+        let mut s = UiScript::new().unwrap();
+        s.tick(100.0);
+        let slot = ContainerSlot {
+            item_id: 118,
+            cooldown: Some((96_000, 10_000, true)),
+            ..Default::default()
+        };
+        let mut view = TestView {
+            bag_slots: Some(
+                [
+                    ((0, 1), slot.clone()),
+                    ((0, 2), slot.clone()),
+                    ((-4, 1), slot),
+                ]
+                .into(),
+            ),
+            spent: [(0, 2)].into(),
+            ..Default::default()
+        };
+        let read = |s: &UiScript, call: &str| {
+            s.eval::<String>(&format!(
+                "local s, d, e = {call} return s .. ',' .. d .. ',' .. e"
+            ))
+            .unwrap()
+        };
+        s.with_live(&mut view, |s| {
+            let s = &*s;
+            assert_eq!(read(s, "GetContainerItemCooldown(0, 1)"), "96,10,1");
+            assert_eq!(
+                read(s, "GetContainerItemCooldown(0, 2)"),
+                "0,0,0",
+                "none left"
+            );
+            assert_eq!(read(s, "GetContainerItemCooldown(0, 3)"), "0,0,0", "empty");
+            assert_eq!(
+                read(s, "GetContainerItemCooldown(-4, 1)"),
+                "0,0,0",
+                "tokens"
+            );
+        });
     }
 
     // ── `ContainerIDToInventoryID` (`0x5d6f60`) ─────────────────────────────────────
@@ -2405,5 +2688,221 @@ mod tests {
             !fired[stop..].contains(&"ITEM_UNLOCKED".to_string()),
             "{fired:?}"
         );
+    }
+
+    /// The fixture host's stop clears the fixture's targeting cursor and records the call.
+    fn stop_clears_targeting(_: &mlua::Lua, call: crate::script::ScriptCall) -> bool {
+        if matches!(call, crate::script::ScriptCall::SpellStopTargeting) {
+            crate::script::live::stop_test_targeting();
+        }
+        false
+    }
+
+    /// `UseContainerItem`'s cursor legs (`0x5d8728`-`0x5d875c`): an item-taking cursor takes the
+    /// bag item (`0x5d874c` -> `0x5210d0`) and the click ends there; nothing is used or equipped.
+    #[test]
+    fn use_container_item_hands_the_bag_item_to_an_item_cursor() {
+        use crate::script::live::{lending, TestTargeting, TestView};
+        let mut s = swap_rig();
+        s.set_spell_targeting(true);
+        s.set_item_pick_armed(true);
+        lending(&mut TestView::default(), || {
+            s.run("UseContainerItem(0, 1)").unwrap();
+        });
+        assert_eq!(
+            s.take_item_pick_calls(),
+            [crate::script::ItemPick::Slot { bag: 0, slot: 1 }]
+        );
+        assert!(s.take_container_uses().is_empty(), "no use or equip intent");
+        assert!(!s.take_stop_targeting(), "the cursor wants the item");
+        assert!(s.cursor_payload().is_none(), "the clear ran first");
+    }
+
+    /// A cursor that takes no item is stopped (`0x5d8731` -> `0x5d873a`) and the click goes on to
+    /// the use.
+    #[test]
+    fn use_container_item_stops_a_cursor_that_takes_no_item_and_goes_on() {
+        use crate::script::live::{lending, TestTargeting, TestView};
+        let mut s = swap_rig();
+        s.set_spell_targeting(true);
+        crate::script::set_apply(s.lua(), stop_clears_targeting);
+        lending(&mut TestView::default(), || {
+            s.run("UseContainerItem(0, 1)").unwrap();
+        });
+        assert!(s.take_stop_targeting(), "the cursor was stopped");
+        assert!(
+            s.take_item_pick_calls().is_empty(),
+            "no cursor stands after the stop"
+        );
+        assert_eq!(s.take_container_uses(), vec![(0, 1)], "the click went on");
+    }
+
+    /// With no targeting cursor up the cursor legs do nothing (`0x5d8728`): no stop, no pick, and
+    /// the click uses the item.
+    #[test]
+    fn use_container_item_with_no_cursor_leaves_the_cursor_alone() {
+        use crate::script::live::{lending, TestView};
+        let mut s = swap_rig();
+        lending(&mut TestView::default(), || {
+            s.run("UseContainerItem(0, 1)").unwrap();
+        });
+        assert!(!s.take_stop_targeting(), "no cursor to stop");
+        assert!(s.take_item_pick_calls().is_empty(), "no item picked");
+        assert_eq!(s.take_container_uses(), vec![(0, 1)]);
+    }
+
+    /// The item lookup's lock test (`0x5d870c`-`0x5d8713`) returns before the cursor legs: a locked
+    /// bag item is neither handed over nor used.
+    #[test]
+    fn use_container_item_returns_first_for_a_locked_item() {
+        use crate::script::live::{lending, TestTargeting, TestView};
+        let mut s = swap_rig();
+        s.model_mut().item_locks.push((0, 1));
+        s.set_spell_targeting(true);
+        s.set_item_pick_armed(true);
+        lending(&mut TestView::default(), || {
+            s.run("UseContainerItem(0, 1)").unwrap();
+        });
+        assert!(s.take_item_pick_calls().is_empty());
+        assert!(!s.take_stop_targeting());
+        assert!(s.take_container_uses().is_empty());
+    }
+
+    /// The cursor legs run ahead of the repair, mail, auction, trade and guild bank arms.
+    #[test]
+    fn use_container_items_item_cursor_comes_before_the_window_arms() {
+        use crate::script::live::{lending, TestTargeting, TestView};
+        type Arm = fn(&mut UiScript) -> &'static str;
+        let arms: [Arm; 5] = [
+            |s| {
+                s.set_merchant(Some(MerchantState {
+                    can_repair: true,
+                    ..Default::default()
+                }));
+                s.model_mut().repair_mode = true;
+                "repair"
+            },
+            |s| {
+                s.model_mut().mail_mailbox = true;
+                s.model_mut().mail_send_showing = true;
+                "mail"
+            },
+            |s| {
+                s.model_mut().auction = Some(crate::script::AuctionState::default());
+                s.model_mut().auction_tab_showing = true;
+                "auction"
+            },
+            |s| {
+                s.model_mut().trade_partner = Some(0xdead_beef);
+                "trade"
+            },
+            |_| "guild bank",
+        ];
+        for arm in arms {
+            let mut s = swap_rig();
+            let mut view = TestView::default();
+            let name = arm(&mut s);
+            if name == "guild bank" {
+                view.guild_bank.open = true;
+            }
+            s.set_spell_targeting(true);
+            s.set_item_pick_armed(true);
+            lending(&mut view, || {
+                s.run("UseContainerItem(0, 1)").unwrap();
+            });
+            assert_eq!(
+                s.take_item_pick_calls(),
+                [crate::script::ItemPick::Slot { bag: 0, slot: 1 }],
+                "{name}: the cursor took the item"
+            );
+            assert!(
+                s.take_container_uses().is_empty(),
+                "{name}: the click ended at the cursor"
+            );
+            assert!(s.waiting_repairs().is_empty(), "{name}: no repair");
+            assert!(
+                s.model_ref().mail_send_items.iter().all(Option::is_none),
+                "{name}: no attachment"
+            );
+            assert!(
+                s.model_ref().auction_sell_item.is_none(),
+                "{name}: no sell item"
+            );
+            assert!(
+                s.model_ref().trade_own_items.iter().all(Option::is_none),
+                "{name}: no trade offer"
+            );
+            assert!(
+                s.take_guild_bank_requests().is_empty(),
+                "{name}: no guild bank deposit"
+            );
+            s.set_spell_targeting(false);
+        }
+    }
+
+    /// The item cursor's leg runs ahead of the vendor and bank arms (`0x5d8746` before `0x5d875d`):
+    /// the click hands the item over, and nothing is sold or banked.
+    #[test]
+    fn an_item_cursor_takes_a_bag_click_at_the_vendor_and_the_bank() {
+        use crate::script::live::{lending, TestTargeting, TestView};
+        for at_bank in [false, true] {
+            let mut s = swap_rig();
+            let mut view = TestView::default();
+            if at_bank {
+                view.banker = Some(0xF130_0000_0000_0001);
+                view.bank_interacting = true;
+            } else {
+                s.set_merchant(Some(MerchantState::default()));
+            }
+            s.set_spell_targeting(true);
+            s.set_item_pick_armed(true);
+            lending(&mut view, || s.run("UseContainerItem(0, 1)").unwrap());
+            assert_eq!(
+                s.take_item_pick_calls(),
+                [crate::script::ItemPick::Slot { bag: 0, slot: 1 }],
+                "at the bank: {at_bank}"
+            );
+            assert!(
+                s.take_container_uses().is_empty(),
+                "at the bank: {at_bank}: the use never runs"
+            );
+        }
+    }
+
+    /// An empty bag slot returns ahead of the cursor legs (`0x5d8706`): neither kind of targeting
+    /// cursor is stopped or given an item.
+    #[test]
+    fn an_empty_bag_slots_click_leaves_the_targeting_cursor_up() {
+        use crate::script::live::{lending, TestTargeting, TestView};
+        for takes_items in [false, true] {
+            let mut s = swap_rig();
+            s.set_spell_targeting(true);
+            s.set_item_pick_armed(takes_items);
+            lending(&mut TestView::default(), || {
+                s.run("UseContainerItem(0, 9)").unwrap();
+            });
+            assert!(!s.take_stop_targeting(), "takes items: {takes_items}");
+            assert!(s.take_item_pick_calls().is_empty());
+            assert!(s.take_container_uses().is_empty());
+        }
+    }
+
+    /// The cursor is asked again after the stop (`0x5d873f`): one a listener raised meanwhile takes
+    /// the item and the click ends there (`0x5d874c`).
+    #[test]
+    fn a_cursor_raised_while_the_old_one_stops_takes_the_bag_item() {
+        use crate::script::live::{lending, TestTargeting, TestView};
+        let mut s = swap_rig();
+        // The fixture's stop leaves a cursor up, as a listener that casts again does.
+        s.set_spell_targeting(true);
+        lending(&mut TestView::default(), || {
+            s.run("UseContainerItem(0, 1)").unwrap();
+        });
+        assert!(s.take_stop_targeting(), "the first cursor was stopped");
+        assert_eq!(
+            s.take_item_pick_calls(),
+            [crate::script::ItemPick::Slot { bag: 0, slot: 1 }]
+        );
+        assert!(s.take_container_uses().is_empty(), "the click ended");
     }
 }

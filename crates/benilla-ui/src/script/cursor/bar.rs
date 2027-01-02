@@ -3,10 +3,12 @@
 //! the call, which stores and sends it (one `CMSG_SET_ACTION_BUTTON`, so a drag-swap is two sends),
 //! and the verb signals `ACTIONBAR_SLOT_CHANGED` for each slot it wrote before it returns.
 
+use crate::script::binding_abi::NumArg;
 use mlua::Lua;
 
 use crate::script::action::{ACTION_KIND_ITEM, ACTION_KIND_MACRO, ACTION_KIND_SPELL};
 use crate::script::action_slots::{self, Word};
+use crate::script::binding_abi::ftol_arg;
 use crate::script::ui_errors::Line;
 
 use super::{clear_cursor, set_cursor, CursorAction, CursorPayload};
@@ -126,6 +128,8 @@ pub(crate) fn place_action(
             | CursorPayload::StablePet(_)
             | CursorPayload::Money(_)
             | CursorPayload::Merchant(_)
+            // Mode 9, ammo, is refused: it has no item guid (`0x5ab18d`).
+            | CursorPayload::Ammo(_)
             // Modes 11 and 12, guild bank items and money, are refused too.
             | CursorPayload::GuildBankItem(_)
             | CursorPayload::GuildBankMoney(_),
@@ -180,7 +184,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 
     g.set(
         "PickupAction",
-        lua.create_function(|lua, id: u32| {
+        lua.create_function(|lua, id: NumArg| {
+            // `is-number` or the usage error, `_ftol2`, its 32 bits as they are (`0x5ac0ae`).
+            let id = ftol_arg(lua, id, "Usage: PickupAction(slot)")? as u32;
             let mut changed = Vec::new();
             let placed = pickup_action(&mut crate::script::model_mut_of(lua), id, &mut changed);
             let repaint = match placed {
@@ -196,7 +202,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     g.set(
         "PlaceAction",
-        lua.create_function(|lua, id: u32| {
+        lua.create_function(|lua, id: NumArg| {
+            // `is-number` or the usage error, `_ftol2`, its 32 bits as they are (`0x5ab861`).
+            let id = ftol_arg(lua, id, "Usage: PlaceAction(slot)")? as u32;
             let mut changed = Vec::new();
             let placed = place_action(&mut crate::script::model_mut_of(lua), id, &mut changed);
             let repaint = match placed {
@@ -311,12 +319,13 @@ mod tests {
             bar_placeable: true,
             bag: 0,
             slot: 1,
+            guid: 0,
             item_id: 117,
             texture: Some("Interface\\Icons\\INV_Misc_Food_16".into()),
             link: None,
             count: None,
             quality: Some(1),
-            equip_slots: Vec::new(),
+            equip: Default::default(),
         }));
 
         assert!(s.eval::<bool>("return PlaceAction(4)").unwrap());
@@ -368,6 +377,56 @@ mod tests {
         assert_eq!(s.take_action_sets(), vec![(5, 111)]);
     }
 
+    /// A learn's placement is the spell setter then the drop: the grab and drop sounds and the events in 12340's order (`0x542ddd`, `0x542de3`); a spell with no icon sets nothing (`0x5209ff`), so the drop places what was held.
+    #[test]
+    fn a_learned_spell_goes_through_the_cursor_onto_its_slot() {
+        let mut s = UiScript::new().unwrap();
+        s.run(
+            r#"
+            Log = {}
+            local f = CreateFrame("Frame")
+            for _, e in ipairs({"CURSOR_UPDATE", "ACTIONBAR_SHOWGRID", "ACTIONBAR_HIDEGRID", "ACTIONBAR_SLOT_CHANGED"}) do
+                f:RegisterEvent(e)
+            end
+            f:SetScript("OnEvent", function()
+                Log[#Log + 1] = event .. " " .. tostring((GetCursorInfo()))
+            end)
+            "#,
+        )
+        .unwrap();
+
+        s.place_learned_spell(133, Some("Interface\\Icons\\Spell_A".into()), 4);
+
+        assert_eq!(
+            s.eval::<Vec<String>>("return Log").unwrap(),
+            [
+                "CURSOR_UPDATE nil",
+                "ACTIONBAR_SHOWGRID spell",
+                "ACTIONBAR_HIDEGRID spell",
+                "CURSOR_UPDATE nil",
+                "ACTIONBAR_SLOT_CHANGED nil",
+            ]
+        );
+        assert_eq!(
+            s.take_sounds(),
+            ["CURSORGRABOBJECT", "CURSORDROPOBJECT"]
+                .map(|k| { crate::script::SoundRequest::KitName(format!("INTERFACESOUND_{k}")) })
+        );
+        assert_eq!(s.take_action_sets(), vec![(4, 133)]);
+        assert!(s.cursor_payload().is_none());
+
+        // No icon: the cursor is left as it was, and the drop places the held spell.
+        s.set_cursor_for_test(CursorPayload::Spell(CursorSpell {
+            book_slot: 1,
+            book_type: "spell".into(),
+            spell_id: 116,
+            texture: None,
+            passive: false,
+        }));
+        s.place_learned_spell(133, None, 5);
+        assert_eq!(s.take_action_sets(), vec![(5, 116)]);
+    }
+
     /// The grid shows from the spell setter and hides from the clear, a hop's setter clearing first: hide, then show (`0x519447`-`0x51945f`, `0x520a38`).
     #[test]
     fn showgrid_hidegrid_fire_from_the_setter_and_the_clear() {
@@ -408,12 +467,13 @@ mod tests {
             bar_placeable: false, // no on-use spell, InventoryType 0
             bag: 0,
             slot: 1,
+            guid: 0,
             item_id: 2589, // Linen Cloth
             texture: Some("Interface\\Icons\\INV_Fabric_Linen_01".into()),
             link: None,
             count: None,
             quality: Some(1),
-            equip_slots: Vec::new(),
+            equip: Default::default(),
         }));
 
         assert!(!s.eval::<bool>("return PlaceAction(4)").unwrap());
@@ -494,12 +554,13 @@ mod tests {
             bar_placeable: true, // equippable (BAG), even with no on-use spell
             bag: 0,
             slot: 1,
+            guid: 0,
             item_id: 4496, // Small Brown Pouch
             texture: Some("Interface\\Icons\\INV_Misc_Bag_08".into()),
             link: None,
             count: None,
             quality: Some(1),
-            equip_slots: vec![20, 21, 22, 23],
+            equip: crate::script::EquipFacts::inventory(18),
         }));
 
         assert!(s.eval::<bool>("return PlaceAction(4)").unwrap());

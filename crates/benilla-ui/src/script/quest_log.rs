@@ -1,8 +1,9 @@
 //! The quest-log verbs the stock `QuestLogFrame.lua` calls, over the row table the app's rebuild writes ([`QuestLogRow`]) and each row's answers read through the live view at the call; the selection, abandon mark and share hold quest ids, and a header fold re-sorts the rows in the verb (`0x5e0c00`).
 
+use crate::script::binding_abi::NumArg;
 use mlua::{Lua, MultiValue, Value};
 
-use super::binding_abi::{flag, number_arg};
+use super::binding_abi::{chop, flag, ftol_arg, number_value};
 use super::quest::QuestItemView;
 use super::Model;
 
@@ -294,6 +295,8 @@ pub enum QuestRequest {
     ConfirmAccept,
     /// `QueryQuestsCompleted()`: the empty `CMSG_QUERY_QUESTS_COMPLETED` (`0x5b1be7`).
     QueryCompleted,
+    /// `SelectQuestLogEntry()`'s minimap point (`0x5dffa0`): `clear` takes the shown one down, then `quest`'s is shown, 0 for none.
+    SelectionPoint { clear: bool, quest: u32 },
     /// The tracking load's flip of the low-level quest type: every visible object's marker is refreshed inside the load (`0x57e0d4`, `0x57e0e0`).
     TrivialTracking(bool),
 }
@@ -402,9 +405,11 @@ fn leader_board_line(e: &QuestLogEntryView, index: i64) -> Option<&QuestLogObjec
 }
 
 /// The quest row at a 1-based index over every row, a header or one out of range answering none.
+/// `i64::MIN` (a caller's saturating cast of -inf) is out of range too, not an overflow.
 fn quest_row_at(model: &Model, index: i64) -> Option<&QuestLogRow> {
-    usize::try_from(index - 1)
-        .ok()
+    index
+        .checked_sub(1)
+        .and_then(|i| usize::try_from(i).ok())
         .and_then(|i| model.quest_log.get(i))
         .filter(|e| !e.is_header)
 }
@@ -536,22 +541,15 @@ impl super::UiScript {
         quest_row_of(&self.model_ref(), quest_id).map(|r| r.slot)
     }
 
-    /// The selected quest's id, 0 for none: the reference's selection (`0x5dffa0`), which the app
-    /// re-finds across a rebuild.
-    pub fn quest_log_selected_id(&self) -> u32 {
-        selected_id(&self.model_ref())
+    /// The selection word (`0xc23ad8`) as the minimap point reads it: the last quest selected,
+    /// kept when that quest leaves the log, 0 after an index out of range.
+    pub fn quest_log_point_quest(&self) -> u32 {
+        self.model_ref().quest_log_point_quest
     }
 
     /// The live `questLogCollapseFilter`: bit `i` set shows sort type `i`'s quests (`0x5e08f0`).
     pub fn quest_log_collapse_filter(&self) -> i32 {
         collapse_filter(&self.model_ref())
-    }
-
-    /// Store the collapse filter the rebuild carried (`0x5e6c0e`), in the CVar and the model.
-    pub fn set_quest_log_collapse_filter(&mut self, filter: i32) {
-        if self.quest_log_collapse_filter() != filter {
-            set_collapse_filter(&mut self.model_mut(), filter);
-        }
     }
 
     /// The `AbandonQuest()` calls made with no host lent, as quest ids.
@@ -579,11 +577,6 @@ impl super::UiScript {
             matches!(c, super::ScriptCall::Quest(QuestRequest::ConfirmAccept)).then_some(())
         })
         .len() as u32
-    }
-
-    /// Set the selection, re-pointed by the app at the same quest when a rebuild shifts the rows.
-    pub fn set_quest_log_selection(&mut self, i: u32) {
-        set_field!(self, quest_log_selection, i);
     }
 }
 
@@ -637,7 +630,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "GetQuestLogTitle",
         lua.create_function(|lua, i: Value| {
-            let n = number_arg(lua, i, "Usage: GetQuestLogTitle(index)")?;
+            let n = ftol_arg(lua, i, "Usage: GetQuestLogTitle(index)")?;
             let entry = {
                 let model = lua
                     .app_data_ref::<crate::script::ModelCell>()
@@ -737,19 +730,38 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
 
     // `SelectQuestLogEntry(index)` (`0x5e02f0` -> `0x5dffa0`): out of range clears the selection,
-    // a header leaves it where it was, as the reference's selection is a quest id.
+    // a header leaves it where it was, as the reference's selection is a quest id. Every index
+    // takes the selected quest's minimap point down first; a quest row then shows its own.
     g.set(
         "SelectQuestLogEntry",
         lua.create_function(|lua, i: Value| {
-            let i = number_arg(lua, i, "Usage: SelectQuestLogEntry(index)")?;
+            let i = ftol_arg(lua, i, "Usage: SelectQuestLogEntry(index)")?;
             let mut model = crate::script::model_mut_of(lua);
+            let clear = model.quest_log_point_quest != 0;
+            let mut shown = 0;
             match (i as usize)
                 .checked_sub(1)
                 .and_then(|n| model.quest_log.get(n))
+                .map(|e| (e.is_header, e.quest_id))
             {
-                None => model.quest_log_selection = 0,
-                Some(e) if e.is_header => {}
-                Some(_) => model.quest_log_selection = i as u32,
+                None => {
+                    model.quest_log_selection = 0;
+                    model.quest_log_point_quest = 0;
+                }
+                Some((true, _)) => {}
+                Some((false, id)) => {
+                    model.quest_log_selection = i as u32;
+                    model.quest_log_point_quest = id;
+                    shown = id;
+                }
+            }
+            drop(model);
+            if clear || shown != 0 {
+                let request = QuestRequest::SelectionPoint {
+                    clear,
+                    quest: shown,
+                };
+                super::calls::make(lua, super::ScriptCall::Quest(request));
             }
             Ok(())
         })?,
@@ -796,7 +808,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
             let row = match n {
-                Some(n) => quest_row(lua, &model, n as i64),
+                // Chopped to a qword, its low dword the row (`0x5e41fc`): 2^32 + 1 is row 1.
+                Some(n) => quest_row(lua, &model, i64::from(super::binding_abi::chop(n))),
                 None => quest_row(lua, &model, i64::from(model.quest_log_selection)),
             };
             Ok(row.as_ref().map_or(0, leader_board_count))
@@ -808,7 +821,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "GetQuestLogLeaderBoard",
         lua.create_function(|lua, (i, quest): (Value, Value)| {
-            let i = number_arg(lua, i, "Usage: GetQuestLogLeaderBoard(index)")?;
+            let i = ftol_arg(lua, i, "Usage: GetQuestLogLeaderBoard(index)")?;
             let quest = super::binding_abi::coerced_number(lua, Some(quest)) as i64;
             let line = {
                 let model = lua
@@ -911,13 +924,14 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     lua.globals().set(
         "GetQuestLogRewardFactionInfo",
         lua.create_function(|lua, i: Value| {
-            let n = number_arg(lua, i, "Usage: GetQuestLogRewardFactionInfo(index)")?;
+            // The double less one, cast inline (`0x5df977`): 0.5 is the first row.
+            let n = number_value(lua, i, "Usage: GetQuestLogRewardFactionInfo(index)")?;
+            let row = chop(n - 1.0);
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
-            let (id, amount) = usize::try_from(n)
+            let (id, amount) = usize::try_from(row)
                 .ok()
-                .and_then(|n| n.checked_sub(1))
                 .and_then(|n| model.quest_reward_factions.get(n).copied())
                 .unwrap_or((0, 0));
             Ok((i64::from(id), i64::from(amount)))
@@ -995,7 +1009,13 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     // unknown type, an index out of range or a template not yet arrived answers nil.
     g.set(
         "GetQuestLogItemLink",
-        lua.create_function(|lua, (kind, index): (String, usize)| {
+        lua.create_function(|lua, (kind, index): (Value, NumArg)| {
+            // `is-string` and `is-number`, else the usage error (a number passes as the type);
+            // the index `_ftol2` (`0x5df29b`), its 32 bits as they are.
+            const USAGE: &str = r#"Usage: GetQuestLogItemLink("type", index)"#;
+            let kind = super::binding_abi::optional_string(lua, &kind)
+                .ok_or_else(|| mlua::Error::runtime(USAGE))?;
+            let index = super::binding_abi::ftol_arg(lua, index, USAGE)? as u32 as usize;
             let link = {
                 let model = lua
                     .app_data_ref::<crate::script::ModelCell>()
@@ -1041,7 +1061,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "CollapseQuestHeader",
         lua.create_function(|lua, i: Value| {
-            let i = number_arg(lua, i, "Usage: CollapseQuestHeader(index)")?;
+            let i = ftol_arg(lua, i, "Usage: CollapseQuestHeader(index)")?;
             collapse_header(
                 &mut crate::script::model_mut_of(lua),
                 i64::from(i) - 1,
@@ -1053,7 +1073,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "ExpandQuestHeader",
         lua.create_function(|lua, i: Value| {
-            let i = number_arg(lua, i, "Usage: ExpandQuestHeader(index)")?;
+            let i = ftol_arg(lua, i, "Usage: ExpandQuestHeader(index)")?;
             collapse_header(
                 &mut crate::script::model_mut_of(lua),
                 i64::from(i) - 1,
@@ -1188,7 +1208,10 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     // (`QuestTimerFrame.lua:43`, `QuestTimerFrame.xml:20`).
     g.set(
         "GetQuestIndexForTimer",
-        lua.create_function(|lua, t: usize| {
+        lua.create_function(|lua, t: NumArg| {
+            // `is-number` or the usage error, `_ftol2` (`0x5e4fe8`) less 1, 32 bits.
+            let t = super::binding_abi::ftol_arg(lua, t, "Usage: GetQuestIndexForTimer(index)")?
+                as u32 as usize;
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
@@ -1278,7 +1301,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "IsUnitOnQuest",
         lua.create_function(|lua, (index, unit): (Value, Value)| {
             const USAGE: &str = "Usage: IsUnitOnQuest(index, \"unit\")";
-            let index = number_arg(lua, index, USAGE)?;
+            let index = ftol_arg(lua, index, USAGE)?;
             let token = super::binding_abi::string_arg(lua, unit, USAGE)?;
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
@@ -1307,8 +1330,12 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     // ── The party share ──────────────────────────────────────────────────────
     /// The row the share verbs read: the 1-based `index` given, else the selection (`0x5df520`,
     /// `0x5e4ed0`); the tracker passes its own quest's row (`WatchFrame.lua:1010`, `:1089`).
+    /// A bare `lua_tonumber` chopped to a qword, its low dword the row (`0x5df547`, `0x5e4ef8`):
+    /// 2^32 is 0, the selection, and 2^32 + 1 row 1.
     fn share_row(lua: &Lua, model: &Model, index: Option<Value>) -> Option<QuestLogEntryView> {
-        let index = super::binding_abi::coerced_number(lua, index) as i64;
+        let index = i64::from(super::binding_abi::chop(
+            super::binding_abi::coerced_number(lua, index),
+        ));
         let row = if index != 0 {
             index
         } else {
@@ -2281,6 +2308,26 @@ mod tests {
     }
 
     /// The tracker shares by row (`0x5df520`, `0x5e4ed0`); no row means the selection, and an
+    /// `GetQuestLogRewardFactionInfo` takes 1 from the double and casts inline (`0x5df977`): 0.5
+    /// and 1.5 are the first row, 2 the second, 2^32 + 1 the first again; NaN and -1e300 are past
+    /// the 64-bit range, whose indefinite keeps a low dword of 0: the first row too.
+    #[test]
+    fn the_reward_faction_row_is_the_double_less_one() {
+        let s = UiScript::new().unwrap();
+        s.model_mut().quest_reward_factions = vec![(72, 250), (69, -25)];
+        let info = |s: &UiScript, i: &str| {
+            s.eval::<(i64, i64)>(&format!("return GetQuestLogRewardFactionInfo({i})"))
+                .unwrap()
+        };
+        assert_eq!(info(&s, "0.5"), (72, 250));
+        assert_eq!(info(&s, "1.5"), (72, 250));
+        assert_eq!(info(&s, "2"), (69, -25));
+        assert_eq!(info(&s, "4294967297"), (72, 250));
+        assert_eq!(info(&s, "0/0"), (72, 250));
+        assert_eq!(info(&s, "-1e300"), (72, 250));
+        assert_eq!(info(&s, "3"), (0, 0));
+    }
+
     /// unshareable quest answers no value at all.
     #[test]
     fn the_share_verbs_take_a_row_before_the_selection() {

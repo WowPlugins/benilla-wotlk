@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use super::{axe, lines_of, right_color, script};
+use super::{axe, lines_of, right_color, script, with_chr_tables};
 use crate::script::*;
 
 #[test]
@@ -69,8 +69,9 @@ fn item_line_law_and_red_requirements() {
         skills: HashMap::new(),
         ..Default::default()
     });
-    s.run(
-        r#"
+    with_chr_tables(|| {
+        s.run(
+            r#"
         local a = CreateFrame("Button", "Slot"); a:SetPoint("CENTER", 0, 0); a:SetWidth(10); a:SetHeight(10)
         local tt = CreateFrame("GameTooltip", "TT")
         tt:SetOwner(a, "ANCHOR_RIGHT")
@@ -79,6 +80,7 @@ fn item_line_law_and_red_requirements() {
     "#,
     )
     .unwrap();
+    });
     let lines = lines_of(&mut s);
     let texts: Vec<&str> = lines.iter().map(|(t, _)| t.as_str()).collect();
     assert_eq!(
@@ -105,7 +107,11 @@ fn item_line_law_and_red_requirements() {
         ],
         "the reference's line order"
     );
-    assert_eq!(lines[0].1, [0.0, 0.439, 0.867, 1.0], "rare-blue name");
+    assert_eq!(
+        lines[0].1,
+        [0.0, 112.0 / 255.0, 221.0 / 255.0, 1.0],
+        "rare-blue name (0070dd)"
+    );
     let class_line = &lines[10];
     assert_eq!(
         class_line.1,
@@ -137,8 +143,9 @@ fn red_lines_track_player_state() {
         skills: HashMap::new(),
         ..Default::default()
     });
-    s.run(
-        r#"
+    with_chr_tables(|| {
+        s.run(
+            r#"
         local a = CreateFrame("Button", "Slot2"); a:SetPoint("CENTER", 0, 0); a:SetWidth(10); a:SetHeight(10)
         local tt = CreateFrame("GameTooltip", "TT")
         tt:SetOwner(a, "ANCHOR_RIGHT")
@@ -146,6 +153,7 @@ fn red_lines_track_player_state() {
     "#,
     )
     .unwrap();
+    });
     let lines = lines_of(&mut s);
     let find = |needle: &str| {
         lines
@@ -182,7 +190,12 @@ fn verified_families_signable_locked_resists_known() {
                 start_quest: 42,
                 lock_id: 7,
                 resistances: [5, 5, 5, 5, 5, 5],
-                spell_triggers: vec![(6, 2020, "Recipe: Stew".into())],
+                spell_lines: vec![ItemSpellLine {
+                    trigger: 6,
+                    spell: 2020,
+                    text: "Recipe: Stew".into(),
+                    ..Default::default()
+                }],
                 taught: Some((2020, false)),
                 description: "Sign here.".into(),
                 ..Default::default()
@@ -727,8 +740,8 @@ fn instance_tail_creator_and_readable() {
         .unwrap();
     let texts: Vec<String> = lines_of(&mut s).into_iter().map(|(t, _)| t).collect();
     assert_eq!(texts, vec!["Small Barnacled Clam", "[ITEM_OPENABLE]"]);
-    // Mid-cooldown the clam takes `SetBagItem`'s other leg (p6 = 1), which skips the openable tree;
-    // the reference prints `ITEM_COOLDOWN_TIME` there, unfed here.
+    // Mid-cooldown the clam takes `SetBagItem`'s other leg (p6 = 1), which skips the openable tree
+    // and prints the cooldown line.
     let has_cd: bool = s
         .eval(r#"TT:SetOwner(getglobal("SlotL"), "ANCHOR_RIGHT"); return TT:SetBagItem(0, 6)"#)
         .unwrap();
@@ -736,7 +749,7 @@ fn instance_tail_creator_and_readable() {
     let texts: Vec<String> = lines_of(&mut s).into_iter().map(|(t, _)| t).collect();
     assert_eq!(
         texts,
-        vec!["Small Barnacled Clam"],
+        vec!["Small Barnacled Clam", "[COOLDOWN 31 sc]"],
         "a running cooldown suppresses ITEM_OPENABLE — the two lines are exclusive here"
     );
     assert!(s.take_errors().is_empty());

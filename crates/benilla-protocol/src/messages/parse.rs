@@ -2094,7 +2094,7 @@ fn parse_server_body(
                 let rank = read_u32_le(&mut r)?;
                 let kill_credits = [read_u32_le(&mut r)?, read_u32_le(&mut r)?];
                 let display_id = read_u32_le(&mut r)?;
-                let _other_display_ids = [
+                let other_display_ids = [
                     read_u32_le(&mut r)?,
                     read_u32_le(&mut r)?,
                     read_u32_le(&mut r)?,
@@ -2118,6 +2118,7 @@ fn parse_server_body(
                         rank,
                         type_flags,
                         display_id,
+                        other_display_ids,
                         health_modifier,
                         power_modifier,
                         // The 3.3.5a record has no civilian byte.
@@ -2131,10 +2132,12 @@ fn parse_server_body(
             }
         }
         opcode::SMSG_PET_NAME_QUERY_RESPONSE => {
-            let (pet_number, name, declensions) = pet::read_pet_name_query_response(&mut r)?;
+            let (pet_number, name, name_timestamp, declensions) =
+                pet::read_pet_name_query_response(&mut r)?;
             ServerPacket::PetNameQueryResponse {
                 pet_number,
                 name,
+                name_timestamp,
                 declensions,
             }
         }

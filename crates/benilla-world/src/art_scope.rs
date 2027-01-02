@@ -202,13 +202,17 @@ fn track_art_scope(
     camera: Query<&Transform, With<crate::view::WorldCamera>>,
 ) {
     let cam = camera.single().ok().map(|c| c.translation);
-    state.focus = (focus.body_pos().is_some() || cam.is_some()).then(|| focus.resolve(cam));
+    let next_focus = (focus.body_pos().is_some() || cam.is_some()).then(|| focus.resolve(cam));
     let now = time.elapsed_secs();
-    state.now = now;
-    state.due = now - state.last_sweep >= SWEEP_SECS;
-    if state.due {
-        state.last_sweep = now;
-        state.floor = view.map_or(0.0, |v| live_floor(v.farclip));
+    let due = now - state.last_sweep >= SWEEP_SECS;
+    if state.focus != next_focus || state.due != due || due {
+        state.focus = next_focus;
+        state.due = due;
+        if due {
+            state.now = now;
+            state.last_sweep = now;
+            state.floor = view.map_or(0.0, |v| live_floor(v.farclip));
+        }
     }
 }
 
@@ -226,7 +230,7 @@ impl Plugin for ArtScopePlugin {
                 // publishes, ahead of every cache it sweeps and of the stream's own chain.
                 track_art_scope
                     .in_set(crate::schedule::WorldStage::Stream)
-                    .before(crate::terrain_stream::finish_colliders),
+                    .before(crate::terrain_stream::stream_terrain),
             );
     }
 }

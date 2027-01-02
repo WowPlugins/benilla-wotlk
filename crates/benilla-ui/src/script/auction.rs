@@ -6,7 +6,7 @@
 
 use mlua::{Lua, MultiValue, Value};
 
-use super::binding_abi::flag;
+use super::binding_abi::{chop, flag, number_of};
 use super::container::Arm;
 use super::cursor::{self, CursorItem, CursorPayload};
 use super::{Model, ScriptValue};
@@ -79,6 +79,8 @@ fn sort_column(name: &str) -> Option<u8> {
 /// One auction row, resolved by the app from a wire record.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AuctionItemRow {
+    /// The listing's spell charges (`0x62fe6f`).
+    pub spell_charges: i32,
     /// The wire auction id a bid or a cancel addresses; never shown.
     pub auction_id: u32,
     pub item_id: u32,
@@ -685,14 +687,23 @@ impl super::UiScript {
     }
 }
 
-/// A Lua number, or a numeric string as `lua_isnumber` accepts it.
-fn number(v: Option<&Value>) -> Option<f64> {
-    match v {
-        Some(Value::Integer(n)) => Some(*n as f64),
-        Some(Value::Number(n)) => Some(*n),
-        Some(Value::String(s)) => s.to_str().ok()?.trim().parse::<f64>().ok(),
-        _ => None,
-    }
+/// `lua_tonumber` of an argument, `None` where `lua_isnumber` fails: a numeric string is read by
+/// Lua's own conversion (`"0x10"` is 16, as `0x84e030` reads it), not by a Rust parse.
+fn number(lua: &Lua, v: Option<&Value>) -> Option<f64> {
+    number_of(lua, v?.clone()).ok().flatten()
+}
+
+/// A list row argument as the auction verbs take it (`0x59c895` and the rest): chopped to a qword,
+/// its low dword less one compared unsigned with the row count, so 2^32 + 1 is row 1 and 0 or a
+/// negative none. Answered 1-based for [`row`], whose 0 is no row.
+fn row_number(n: f64) -> usize {
+    chop(n) as u32 as usize
+}
+
+/// A class or subclass position less one, as `GetAuctionItemSubClasses` and `GetAuctionInvTypes`
+/// take it (`0x59c4cc`, `0x59c5df`, `0x59c605`): the chopped low dword less one.
+fn position(n: f64) -> i32 {
+    chop(n).wrapping_sub(1)
 }
 
 /// The x87 truncation the reference's number-to-integer casts use.
@@ -713,6 +724,9 @@ fn sell_refusal(model: &Model, bag: i64, slot: u32, item_id: u32) -> Option<&'st
     {
         return Some("ERR_AUCTION_REPAIR_ITEM");
     }
+    if s.is_some_and(|s| s.used_charges) {
+        return Some("ERR_AUCTION_USED_CHARGES");
+    }
     if s.is_some_and(|s| s.already_bound) {
         return Some(if t.bonding == 4 {
             "ERR_AUCTION_QUEST_ITEM"
@@ -724,8 +738,16 @@ fn sell_refusal(model: &Model, bag: i64, slot: u32, item_id: u32) -> Option<&'st
     if t.flags & 0x2 != 0 {
         return Some("ERR_AUCTION_CONJURED_ITEM");
     }
-    if s.is_some_and(|s| s.duration_ms.is_some()) {
+    // Flag `0x10000` counts only beside a template lifetime (`0x59d19f`-`0x59d1ad`).
+    if (t.flags & 0x1_0000 != 0 && t.duration > 0)
+        || t.holiday != 0
+        || s.is_some_and(|s| s.duration_ms.is_some())
+    {
         return Some("ERR_AUCTION_LIMITED_DURATION_ITEM");
+    }
+    // A zone- or map-bound template reads as conjured (`0x59d1da`, `0x59d1e5`).
+    if t.area != 0 || t.map != 0 {
+        return Some("ERR_AUCTION_CONJURED_ITEM");
     }
     // An equipped bag that still holds items.
     if t.container_slots > 0 && bag == cursor::EQUIPMENT_BAG {
@@ -883,10 +905,10 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "GetAuctionItemInfo",
         lua.create_function(|lua, args: MultiValue| {
             let a: Vec<Value> = args.into_iter().collect();
-            let (Some(kind), Some(index)) = (string_arg(a.first()), number(a.get(1))) else {
+            let (Some(kind), Some(index)) = (string_arg(a.first()), number(lua, a.get(1))) else {
                 return Err(usage("Usage: GetAuctionItemInfo(\"type\", index)"));
             };
-            let index = usize::try_from(trunc_i64(index)).unwrap_or(0);
+            let index = row_number(index);
             let (row, can_use) = {
                 let model = lua
                     .app_data_ref::<crate::script::ModelCell>()
@@ -949,11 +971,11 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "GetAuctionItemTimeLeft",
         lua.create_function(|lua, args: MultiValue| {
             let a: Vec<Value> = args.into_iter().collect();
-            let (Some(kind), Some(index)) = (string_arg(a.first()), number(a.get(1))) else {
+            let (Some(kind), Some(index)) = (string_arg(a.first()), number(lua, a.get(1))) else {
                 return Err(usage("Usage: GetAuctionItemTimeLeft(\"type\", index)"));
             };
             let mut model = crate::script::model_mut_of(lua);
-            let index = usize::try_from(trunc_i64(index)).unwrap_or(0);
+            let index = row_number(index);
             let Some(r) = row(&model, &kind, index, false) else {
                 return Ok(0i64);
             };
@@ -984,15 +1006,14 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "GetAuctionItemLink",
         lua.create_function(|lua, args: MultiValue| {
             let a: Vec<Value> = args.into_iter().collect();
-            let (Some(kind), Some(index)) = (string_arg(a.first()), number(a.get(1))) else {
+            let (Some(kind), Some(index)) = (string_arg(a.first()), number(lua, a.get(1))) else {
                 return Err(usage("Usage: GetAuctionItemLink(\"type\", index)"));
             };
             let link = {
                 let model = lua
                     .app_data_ref::<crate::script::ModelCell>()
                     .expect("model app_data");
-                let index = usize::try_from(trunc_i64(index)).unwrap_or(0);
-                row(&model, &kind, index, false).and_then(|r| r.link)
+                row(&model, &kind, row_number(index), false).and_then(|r| r.link)
             };
             Ok(match link {
                 Some(l) => MultiValue::from_vec(vec![Value::String(lua.create_string(&l)?)]),
@@ -1029,17 +1050,14 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "SetSelectedAuctionItem",
         lua.create_function(|lua, args: MultiValue| {
             let a: Vec<Value> = args.into_iter().collect();
-            let (Some(kind), Some(index)) = (string_arg(a.first()), number(a.get(1))) else {
+            let (Some(kind), Some(index)) = (string_arg(a.first()), number(lua, a.get(1))) else {
                 return Err(usage("Usage: SetSelectedAuctionItem(\"type\", index)"));
             };
             let mut model = crate::script::model_mut_of(lua);
             let Some(i) = list_index(&kind) else {
                 return Ok(());
             };
-            let id = usize::try_from(trunc_i64(index))
-                .ok()
-                .and_then(|index| row(&model, &kind, index, false))
-                .map_or(0, |r| r.auction_id);
+            let id = row(&model, &kind, row_number(index), false).map_or(0, |r| r.auction_id);
             model.auction_selected[i] = id;
             Ok(())
         })?,
@@ -1104,17 +1122,21 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "GetAuctionSort",
         lua.create_function(|lua, args: MultiValue| {
             let a: Vec<Value> = args.into_iter().collect();
-            let (Some(kind), Some(index)) = (string_arg(a.first()), number(a.get(1))) else {
+            // `is-number` (`0x59ad5d`), then `lua_tointeger` (`0x59ad7e`): half to even, and
+            // 0x80000000 past the i32 range; 1 off, an unsigned test against the 12 criteria.
+            let index = match a.get(1) {
+                Some(v) => crate::script::binding_abi::number_of(lua, v.clone())?,
+                None => None,
+            };
+            let (Some(kind), Some(index)) = (string_arg(a.first()), index) else {
                 return Err(usage("Usage: GetAuctionSort(\"type\", \"index\")"));
             };
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
-            let found = list_index(&kind).and_then(|i| {
-                usize::try_from(trunc_i64(index) - 1)
-                    .ok()
-                    .and_then(|n| criteria(&model, i).get(n).copied())
-            });
+            let n = crate::script::binding_abi::tointeger(index).wrapping_sub(1) as u32;
+            let found =
+                list_index(&kind).and_then(|i| criteria(&model, i).get(n as usize).copied());
             Ok(MultiValue::from_vec(match found {
                 Some((column, rev)) => vec![
                     Value::String(lua.create_string(SORT_COLUMNS[usize::from(column)])?),
@@ -1236,15 +1258,15 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "GetAuctionItemSubClasses",
         lua.create_function(|lua, args: MultiValue| {
             let a: Vec<Value> = args.into_iter().collect();
-            let index =
-                number(a.first()).ok_or_else(|| usage("Usage: GetAuctionItemSubClasses(index)"))?;
+            let index = number(lua, a.first())
+                .ok_or_else(|| usage("Usage: GetAuctionItemSubClasses(index)"))?;
             let names: Vec<String> = {
                 let model = lua
                     .app_data_ref::<crate::script::ModelCell>()
                     .expect("model app_data");
-                usize::try_from(trunc_i64(index) - 1)
-                    .ok()
-                    .and_then(|i| model.auction_item_classes.get(i))
+                model
+                    .auction_item_classes
+                    .get(position(index) as u32 as usize)
                     .filter(|c| c.has_subclass_filter)
                     .map_or_else(Vec::new, |c| {
                         c.subclasses.iter().map(|s| s.name.clone()).collect()
@@ -1266,19 +1288,21 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "GetAuctionInvTypes",
         lua.create_function(|lua, args: MultiValue| {
             let a: Vec<Value> = args.into_iter().collect();
-            let (Some(class_index), Some(sub_index)) = (number(a.first()), number(a.get(1))) else {
+            let (Some(class_index), Some(sub_index)) =
+                (number(lua, a.first()), number(lua, a.get(1)))
+            else {
                 return Err(usage(
                     "Usage: GetAuctionInvTypes(classIndex, subClassIndex)",
                 ));
             };
-            let sub = trunc_i64(sub_index) - 1;
+            let sub = position(sub_index);
             let class = {
                 let model = lua
                     .app_data_ref::<crate::script::ModelCell>()
                     .expect("model app_data");
-                usize::try_from(trunc_i64(class_index) - 1)
-                    .ok()
-                    .and_then(|i| model.auction_item_classes.get(i))
+                model
+                    .auction_item_classes
+                    .get(position(class_index) as u32 as usize)
                     .filter(|c| c.has_subclass_filter)
                     .filter(|c| {
                         // An index the scan runs past skips the flag test.
@@ -1323,9 +1347,10 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 return Ok(());
             }
             let name = string_arg(a.first()).unwrap_or_default();
-            let byte = |i: usize| number(a.get(i)).map_or(0, |n| trunc_i64(n) as u8);
-            let position =
-                |i: usize| number(a.get(i)).and_then(|n| usize::try_from(trunc_i64(n) - 1).ok());
+            let byte = |i: usize| number(lua, a.get(i)).map_or(0, |n| trunc_i64(n) as u8);
+            let position = |i: usize| {
+                number(lua, a.get(i)).and_then(|n| usize::try_from(trunc_i64(n) - 1).ok())
+            };
             let inv_type = position(3)
                 .and_then(|i| AUCTION_INV_TYPES.get(i))
                 .map_or(u32::MAX, |t| t.0);
@@ -1335,8 +1360,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let sub_class = category
                 .and_then(|c| position(5).and_then(|i| c.subclasses.get(i)))
                 .map_or(u32::MAX, |s| s.sub_id);
-            let page = number(a.get(6)).map_or(0, trunc_i64);
-            let quality = number(a.get(8)).map_or(u32::MAX, |n| trunc_i64(n) as u32);
+            let page = number(lua, a.get(6)).map_or(0, trunc_i64);
+            let quality = number(lua, a.get(8)).map_or(u32::MAX, |n| trunc_i64(n) as u32);
             let query = AuctionQuery {
                 name,
                 min_level: byte(1),
@@ -1380,7 +1405,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let a: Vec<Value> = args.into_iter().collect();
             let mut model = crate::script::model_mut_of(lua);
             if house_open(&model) {
-                let page = number(a.first()).map_or(0, trunc_i64);
+                let page = number(lua, a.first()).map_or(0, trunc_i64);
                 send(&mut model, AuctionPacket::BidderList((page * 50) as u32));
             }
             Ok(())
@@ -1394,22 +1419,21 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "PlaceAuctionBid",
         lua.create_function(|lua, args: MultiValue| {
             let a: Vec<Value> = args.into_iter().collect();
-            let (Some(kind), Some(index), Some(bid)) =
-                (string_arg(a.first()), number(a.get(1)), number(a.get(2)))
-            else {
+            let (Some(kind), Some(index), Some(bid)) = (
+                string_arg(a.first()),
+                number(lua, a.get(1)),
+                number(lua, a.get(2)),
+            ) else {
                 return Err(usage("Usage: PlaceAuctionBid(\"type\", index, bid)"));
             };
             let mut model = crate::script::model_mut_of(lua);
-            let Some(r) = usize::try_from(trunc_i64(index))
-                .ok()
-                .and_then(|i| row(&model, &kind, i, false))
-            else {
+            let Some(r) = row(&model, &kind, row_number(index), false) else {
                 return Ok(());
             };
             if !house_open(&model) {
                 return Ok(());
             }
-            let mut bid = trunc_i64(bid) as u32;
+            let mut bid = chop(bid) as u32;
             if r.buyout_price != 0 && bid > r.buyout_price {
                 bid = r.buyout_price;
             }
@@ -1471,9 +1495,11 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "StartAuction",
         lua.create_function(|lua, args: MultiValue| {
             let a: Vec<Value> = args.into_iter().collect();
-            let (Some(min_bid), Some(buyout), Some(duration)) =
-                (number(a.first()), number(a.get(1)), number(a.get(2)))
-            else {
+            let (Some(min_bid), Some(buyout), Some(duration)) = (
+                number(lua, a.first()),
+                number(lua, a.get(1)),
+                number(lua, a.get(2)),
+            ) else {
                 return Err(usage(
                     "Usage: StartAuction(minBid, buyoutPrice, runTime, stackSize, numStacks)",
                 ));
@@ -1488,11 +1514,18 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             if !super::item_stats::item_record_cached(&model, it.item_id) {
                 return Ok(());
             }
-            let worn = super::container::live_slot(&model, it.bag, it.slot)
+            let slot = super::container::live_slot(&model, it.bag, it.slot);
+            let worn = slot
+                .as_ref()
                 .and_then(|s| s.durability)
                 .is_some_and(|(cur, max)| cur < max);
             if worn {
                 model.show("ERR_AUCTION_REPAIR_ITEM");
+                return Ok(());
+            }
+            // The sale check's charge test again, after the durability one (`0x59fa98`).
+            if slot.is_some_and(|s| s.used_charges) {
+                model.show("ERR_AUCTION_USED_CHARGES");
                 return Ok(());
             }
             let min_bid = trunc_i64(min_bid) as u32;
@@ -1501,8 +1534,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 buyout = min_bid;
             }
             let minutes = run_time(duration);
-            let stack_size = number(a.get(3)).map_or(0, |n| trunc_i64(n) as u32);
-            let num_stacks = number(a.get(4)).map_or(1, |n| trunc_i64(n) as u32);
+            let stack_size = number(lua, a.get(3)).map_or(0, |n| trunc_i64(n) as u32);
+            let num_stacks = number(lua, a.get(4)).map_or(1, |n| trunc_i64(n) as u32);
             let guid = |model: &Model, bag: i64, slot: u32| {
                 super::container::live_slot(model, bag, slot).map_or(0, |s| s.guid)
             };
@@ -1588,16 +1621,13 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "CancelAuction",
         lua.create_function(|lua, args: MultiValue| {
             let a: Vec<Value> = args.into_iter().collect();
-            let index = number(a.first()).ok_or_else(|| usage("Usage: CancelAuction(index)"))?;
+            let index =
+                number(lua, a.first()).ok_or_else(|| usage("Usage: CancelAuction(index)"))?;
             let mut model = crate::script::model_mut_of(lua);
             if !house_open(&model) {
                 return Ok(());
             }
-            let Some(r) = usize::try_from(trunc_i64(index))
-                .ok()
-                .and_then(|i| row(&model, "owner", i, false))
-                .filter(|r| !r.sold)
-            else {
+            let Some(r) = row(&model, "owner", row_number(index), false).filter(|r| !r.sold) else {
                 return Ok(());
             };
             if r.bid_amount != 0 {
@@ -1624,17 +1654,15 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "CanCancelAuction",
         lua.create_function(|lua, args: MultiValue| {
             let a: Vec<Value> = args.into_iter().collect();
-            let index = number(a.first()).ok_or_else(|| usage("Usage: CanCancelAuction(index)"))?;
+            let index =
+                number(lua, a.first()).ok_or_else(|| usage("Usage: CanCancelAuction(index)"))?;
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
             if !house_open(&model) {
                 return Ok(MultiValue::new());
             }
-            let can = usize::try_from(trunc_i64(index))
-                .ok()
-                .and_then(|i| row(&model, "owner", i, false))
-                .is_some_and(|r| !r.sold);
+            let can = row(&model, "owner", row_number(index), false).is_some_and(|r| !r.sold);
             Ok(MultiValue::from_vec(vec![flag(can)]))
         })?,
     )?;
@@ -1655,7 +1683,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "CalculateAuctionDeposit",
         lua.create_function(|lua, args: MultiValue| {
             let a: Vec<Value> = args.into_iter().collect();
-            let duration = number(a.first())
+            let duration = number(lua, a.first())
                 .ok_or_else(|| usage("Usage: CalculateAuctionDeposit(runTime)"))?;
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
@@ -1667,8 +1695,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let Some(t) = super::item_stats::item_record(&model, it.item_id) else {
                 return Ok(0);
             };
-            let count =
-                number(a.get(1)).map_or_else(|| sell_count(&model, it), |n| trunc_i64(n) as u32);
+            let count = number(lua, a.get(1))
+                .map_or_else(|| sell_count(&model, it), |n| trunc_i64(n) as u32);
             Ok(i64::from(deposit_for(
                 rate,
                 count.wrapping_mul(t.sell_price),
@@ -1813,12 +1841,13 @@ pub(super) fn use_container_item(
     model.auction_sell_item = Some(CursorItem {
         bag,
         slot,
+        guid: s.guid,
         item_id: s.item_id,
         texture: s.texture.clone(),
         link: s.link.clone(),
         count: None,
         quality: s.quality,
-        equip_slots: s.equip_slots.clone(),
+        equip: s.equip,
         bar_placeable: s.bar_placeable,
     });
     cursor::set_item_lock(model, bag, slot, true);
@@ -1869,7 +1898,7 @@ fn click_auction_sell_item(model: &mut crate::script::ModelGuard<'_>) -> Click {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::script::UiScript;
+    use crate::script::{ContainerSlot, ContainerState, ItemTemplateView, UiScript};
 
     /// A session holding one browse page of the given auction ids, named and unbid.
     fn page(ids: &[u32]) -> AuctionState {
@@ -1908,6 +1937,97 @@ mod tests {
             auction_sort_order(&rows, &[(5, false), (9, false)]),
             vec![1, 0],
             "the quantity decides, not the suffix"
+        );
+    }
+
+    /// 12340 chops every row, class and bid argument to a qword and keeps its low dword
+    /// (`0x59c895`, `0x59d658`, `0x59c4cc`, `0x59c605`, `0x59daf7`, `0x59de65`, `0x59ca48`), the
+    /// rows compared unsigned less one: 2^32 + 1 is row 1, 2^63 and NaN are 0, no row; a numeric
+    /// string is read by Lua's own conversion.
+    #[test]
+    fn the_rows_and_bids_take_12340s_chop() {
+        let mut s = UiScript::new().unwrap();
+        s.run(r#"SortAuctionClearSort("list")"#).unwrap();
+        let mut state = page(&[11, 22]);
+        state.lists[OWNER] = page(&[33]).lists[LIST].clone();
+        s.set_auction(Some(state));
+        let name = |s: &UiScript, index: &str| {
+            s.eval::<Option<String>>(&format!(r#"return (GetAuctionItemInfo("list", {index}))"#))
+                .unwrap()
+        };
+        for (index, want) in [
+            ("4294967297", Some("Item 11")),
+            ("8589934594", Some("Item 22")),
+            ("-4294967294", Some("Item 22")),
+            ("'0x2'", Some("Item 22")),
+            ("2^63", None),
+            ("0/0", None),
+            ("0", None),
+            ("-1", None),
+        ] {
+            assert_eq!(
+                name(&s, index).as_deref(),
+                want,
+                "GetAuctionItemInfo {index}"
+            );
+        }
+        s.run(r#"SetSelectedAuctionItem("list", 4294967298)"#)
+            .unwrap();
+        assert_eq!(
+            s.eval::<i64>(r#"return GetSelectedAuctionItem("list")"#)
+                .unwrap(),
+            2
+        );
+        s.run(r#"SetSelectedAuctionItem("list", 2^63)"#).unwrap();
+        assert_eq!(
+            s.eval::<i64>(r#"return GetSelectedAuctionItem("list")"#)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            s.eval::<Option<i64>>("return CanCancelAuction(4294967297)")
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            s.eval::<Option<i64>>("return CanCancelAuction(0/0)")
+                .unwrap(),
+            None
+        );
+        // The bid keeps its low dword too: 2^32 + 1100 bids 1100, and 2^63 bids 0, under the
+        // opening price, where the old saturating read bid 0xFFFF_FFFF, clamped to the buyout.
+        let mut state = page(&[5]);
+        state.lists[LIST].rows[0].bid_amount = 1_000;
+        state.lists[LIST].rows[0].min_increment = 50;
+        state.lists[LIST].rows[0].buyout_price = 5_000;
+        s.set_auction(Some(state));
+        s.model_mut().money = 10_000;
+        s.run(r#"PlaceAuctionBid("list", 4294967297, 4294968396)"#)
+            .unwrap();
+        assert_eq!(
+            s.take_auction_sent(),
+            vec![AuctionPacket::Bid {
+                auction_id: 5,
+                amount: 1_100
+            }]
+        );
+        s.run(r#"PlaceAuctionBid("list", 1, 2^63)"#).unwrap();
+        assert_eq!(s.take_shown(), vec!["ERR_AUCTION_MIN_BID"]);
+        assert!(s.take_auction_sent().is_empty());
+        // The class and subclass positions: 2^32 + 1 is the first class.
+        s.set_auction_item_classes(tree());
+        assert_eq!(s.arity("GetAuctionItemSubClasses(4294967297)").unwrap(), 2);
+        assert_eq!(s.arity("GetAuctionItemSubClasses(2^63)").unwrap(), 0);
+        assert_eq!(
+            s.arity("GetAuctionInvTypes(4294967298, 4294967297)")
+                .unwrap(),
+            28
+        );
+        assert_eq!(
+            s.arity("GetAuctionInvTypes(4294967298, 4294967299)")
+                .unwrap(),
+            0,
+            "Shield"
         );
     }
 
@@ -2294,5 +2414,166 @@ mod tests {
         };
         assert_eq!((left(1), left(2), left(3)), (2, 4, 1));
         assert_eq!(left(9), 0);
+    }
+
+    /// An item with a first spell, as the charge test's feed sees it.
+    const WAND: u32 = 4_376;
+
+    /// An open house, the Auctions tab showing, and the backpack holding these `WAND`s from slot 1.
+    fn wands(slots: &[ContainerSlot]) -> UiScript {
+        let mut s = UiScript::new().unwrap();
+        open(&mut s);
+        s.set_item_template(
+            WAND,
+            ItemTemplateView {
+                name: "Wand".into(),
+                ..Default::default()
+            },
+        );
+        seat_wands(&mut s, slots);
+        s.run("SetAuctionsTabShowing(true)").unwrap();
+        s
+    }
+
+    fn seat_wands(s: &mut UiScript, slots: &[ContainerSlot]) {
+        s.set_container(
+            0,
+            Some(ContainerState {
+                num_slots: 16,
+                slots: (1..).zip(slots.iter().cloned()).collect(),
+                ..Default::default()
+            }),
+        );
+    }
+
+    fn wand(used_charges: bool) -> ContainerSlot {
+        ContainerSlot {
+            item_id: WAND,
+            count: 1,
+            used_charges,
+            ..Default::default()
+        }
+    }
+
+    /// The sale check's order (`0x59d0b0`): the durability line, the charge line, the bound line.
+    #[test]
+    fn a_used_item_is_refused_after_the_durability_line_and_before_the_bound_line() {
+        let refusal = |slot: ContainerSlot| {
+            let s = wands(&[slot]);
+            let model = s.model_mut();
+            sell_refusal(&model, 0, 1, WAND)
+        };
+        assert_eq!(refusal(wand(true)), Some("ERR_AUCTION_USED_CHARGES"));
+        let bound = ContainerSlot {
+            already_bound: true,
+            ..wand(true)
+        };
+        assert_eq!(refusal(bound.clone()), Some("ERR_AUCTION_USED_CHARGES"));
+        let worn = ContainerSlot {
+            durability: Some((1, 2)),
+            ..bound
+        };
+        assert_eq!(refusal(worn), Some("ERR_AUCTION_REPAIR_ITEM"));
+        assert_eq!(refusal(wand(false)), None);
+    }
+
+    /// The limited-duration leg (`0x59d19f`-`0x59d1c8`) and then the zone and map leg
+    /// (`0x59d1da`, `0x59d1e5`), after the conjured leg and before the openable one.
+    #[test]
+    fn a_holiday_timed_or_place_bound_item_is_refused_in_order() {
+        const LIMITED: Option<&str> = Some("ERR_AUCTION_LIMITED_DURATION_ITEM");
+        const CONJURED: Option<&str> = Some("ERR_AUCTION_CONJURED_ITEM");
+        let refusal = |set: fn(&mut ItemTemplateView)| {
+            let mut s = wands(&[wand(false)]);
+            let mut t = ItemTemplateView::default();
+            set(&mut t);
+            s.set_item_template(WAND, t);
+            let model = s.model_mut();
+            sell_refusal(&model, 0, 1, WAND)
+        };
+        assert_eq!(refusal(|t| t.holiday = 372), LIMITED);
+        assert_eq!(refusal(|t| t.area = 1519), CONJURED);
+        assert_eq!(refusal(|t| t.map = 533), CONJURED);
+        assert_eq!(refusal(|t| t.flags = 0x1_0000), None);
+        assert_eq!(refusal(|t| t.duration = 60), None);
+        assert_eq!(refusal(|t| (t.flags, t.duration) = (0x1_0000, 60)), LIMITED);
+        assert_eq!(refusal(|t| (t.holiday, t.area) = (372, 1519)), LIMITED);
+        assert_eq!(refusal(|t| (t.flags, t.holiday) = (0x2, 372)), CONJURED);
+        assert_eq!(refusal(|t| (t.flags, t.map) = (0x4, 533)), CONJURED);
+    }
+
+    #[test]
+    fn a_holiday_item_counts_in_no_sellable_stack() {
+        let mut s = wands(&[wand(false), wand(false)]);
+        assert_eq!(sellable_total(&s.model_mut(), WAND), 2);
+        s.set_item_template(
+            WAND,
+            ItemTemplateView {
+                holiday: 372,
+                ..Default::default()
+            },
+        );
+        assert_eq!(sellable_total(&s.model_mut(), WAND), 0);
+    }
+
+    /// Both ways into the sell slot, the click (`0x59d44a`) and the bag right-click (`0x5d8901`),
+    /// refuse a used item with the line and take a full one.
+    #[test]
+    fn the_sell_slot_takes_no_used_item() {
+        for take in [
+            "PickupContainerItem(0, 1) ClickAuctionSellItemButton()",
+            "UseContainerItem(0, 1)",
+        ] {
+            let mut s = wands(&[wand(true)]);
+            s.run(take).unwrap();
+            assert_eq!(s.take_shown(), vec!["ERR_AUCTION_USED_CHARGES"], "{take}");
+            assert!(s.model_mut().auction_sell_item.is_none(), "{take}");
+
+            let mut s = wands(&[wand(false)]);
+            s.run(take).unwrap();
+            assert!(s.take_shown().is_empty(), "{take}");
+            assert!(s.model_mut().auction_sell_item.is_some(), "{take}");
+        }
+    }
+
+    /// `StartAuction` repeats the test on the slot's item (`0x59fa98`), after its durability test.
+    #[test]
+    fn start_auction_refuses_an_item_used_since_it_was_put_in() {
+        let mut s = wands(&[wand(false)]);
+        s.run("UseContainerItem(0, 1)").unwrap();
+        seat_wands(&mut s, &[wand(true)]);
+        s.run("StartAuction(100, 0, 1, 1, 1)").unwrap();
+        assert_eq!(s.take_shown(), vec!["ERR_AUCTION_USED_CHARGES"]);
+        assert!(s.take_auction_sent().is_empty());
+
+        seat_wands(
+            &mut s,
+            &[ContainerSlot {
+                durability: Some((1, 2)),
+                ..wand(true)
+            }],
+        );
+        s.run("StartAuction(100, 0, 1, 1, 1)").unwrap();
+        assert_eq!(s.take_shown(), vec!["ERR_AUCTION_REPAIR_ITEM"]);
+        assert!(s.take_auction_sent().is_empty());
+
+        seat_wands(&mut s, &[wand(false)]);
+        s.run("StartAuction(100, 0, 1, 1, 1)").unwrap();
+        assert!(s.take_shown().is_empty());
+        assert_eq!(s.take_auction_sent().len(), 1);
+    }
+
+    /// The count and the gather ask the sale check of every stack (`0x59f5b8`).
+    #[test]
+    fn used_items_are_neither_counted_nor_gathered() {
+        let s = wands(&[wand(false), wand(true), wand(false)]);
+        s.run("UseContainerItem(0, 1)").unwrap();
+        let total: i64 = s
+            .eval("return select(9, GetAuctionSellItemInfo())")
+            .unwrap();
+        assert_eq!(total, 2);
+        let model = s.model_mut();
+        assert_eq!(gather_for_sale(&model, WAND, 2), vec![(0, 1, 1), (0, 3, 1)]);
+        assert!(gather_for_sale(&model, WAND, 3).is_empty());
     }
 }

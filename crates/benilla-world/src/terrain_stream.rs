@@ -1,5 +1,5 @@
 //! The terrain streamer, the world's one terrain owner: it loads every ADT tile in range through
-//! the `AssetServer`, spawns its cells, collider, placements, MCLQ water and ground clutter, and
+//! the `AssetServer`, spawns its cells, placements, MCLQ water and ground clutter, and
 //! publishes the residency the loading screen reads.
 
 use std::collections::HashMap;
@@ -7,13 +7,13 @@ use std::time::{Duration, Instant};
 
 use benilla_assets::coords::{bevy_to_wow, placement_rotation, wow_to_bevy};
 use benilla_assets::{AdtTile, M2Model, WdtIndex, WmoModel};
-use benilla_formats::{Doodad, WmoInstance};
+use benilla_formats::{Doodad, SoundEmitter, WmoInstance};
+use benilla_movement::map::MapData;
 use bevy::pbr::ExtendedMaterial;
 use bevy::prelude::*;
 use bevy::render::render_resource::Face;
 
-use crate::clutter::{scatter_tile_clutter, ClutterConfig, GroundClutter};
-use crate::collision::{walk_layers, GroundDecalSurface, PickOccluder, WalkGround};
+use crate::clutter::{scatter_tile_clutter, ClutterChunk, ClutterConfig, GroundClutter};
 use crate::interior::WmoResidency;
 use crate::lighting::SharedLightBuffer;
 use crate::liquid::{spawn_liquids, LiquidAssets};
@@ -27,33 +27,28 @@ use benilla_assets::MapCatalogRes;
 use benilla_assets::RenderConfig;
 use benilla_assets::{m2_url, wmo_url};
 
-mod collider;
 mod facets;
 mod furnish;
 pub mod merge;
 mod queries;
 mod spawn;
-mod weld;
 pub(crate) mod window;
 
-pub(crate) use collider::finish_colliders;
-use collider::{impassable_wall_data, terrain_collider_data};
 use furnish::furnish_tile_cells;
 use merge::{flush_static_merge, StaticMerge};
 use spawn::prop_light::WmoDoodadInst;
 use spawn::spawn_loaded_placements;
-use weld::{flush_hull_welds, HullWelds};
 pub use window::StreamWindow;
 // The WMO prop-light items, for the interior classifier and the app's WMO props.
 pub(crate) use spawn::prop_light::INTERIOR_TO_LIGHT;
 pub use spawn::prop_light::{fold_interior_probe, hex_word, interior_light_up};
-// The placed-model assembler and off-thread collider build, shared with WMO gameobject props.
-pub use collider::{build_collider_task, placement_collider_data, PendingCollider};
+// The placed-model assembler, shared with WMO gameobject props.
 pub use spawn::{
-    m2_anim_bound, m2_fade, point_light, spawn_model_entities, SpawnMode, SpawnedModel,
+    emitter_fade, m2_anim_bound, m2_fade, point_light, spawn_model_entities, SpawnMode,
+    SpawnedModel,
 };
 // The position queries and the area authority.
-pub(crate) use facets::TileChunks;
+pub use facets::TileChunks;
 pub use facets::{
     answer_hash, chunk_add_order, AreaOrder, DoodadChunkRef, FacetMap, FacetModels, FacetObject,
     FacetObjects, FacetTile, FacetWmoObject, FacetWmoObjects, WorldFacets,
@@ -69,10 +64,19 @@ pub use queries::{
 /// uncapped, a cold start spawns the whole ring at once and blocks the main thread for seconds.
 const SPAWN_BUDGET: Duration = Duration::from_millis(4);
 
-/// Wall-clock per frame behind the loading cover (`!ViewFocus::paced`) for spawning tiles,
-/// placements, and attaching finished colliders. Large enough to saturate CPU instead of idling
-/// between 60 Hz VSync intervals while keeping the loading screen responsive (~20 Hz).
+/// Wall-clock per frame behind the loading cover (`!ViewFocus::paced`) for spawning tiles
+/// and placements. Large enough to saturate CPU instead of idling between 60 Hz VSync intervals
+/// while keeping the loading screen responsive (~20 Hz).
 const COVER_SPAWN_BUDGET: Duration = Duration::from_millis(50);
+
+/// The sounds the map places in a tile's chunks, on the tile's root until it unloads.
+#[derive(Component)]
+pub struct TileSounds(pub Vec<SoundEmitter>);
+
+/// On the root of a tile with a sliding ground layer: while one is resident, the shared light blob
+/// carries the slides' offsets ([`crate::lighting`]'s `GroundSlide`).
+#[derive(Component)]
+pub(crate) struct SlidingGround;
 
 /// The streamer's residency state: the loaded tiles and the entity each spawned as.
 /// The Effects page's two terrain switches, read by the shared light blob's row 19 every frame, so
@@ -141,6 +145,28 @@ impl TerrainStreamer {
     }
 }
 
+#[cfg(test)]
+impl TerrainStreamer {
+    /// One spawned tile, with nothing on it yet.
+    pub(crate) fn with_tile(handle: Handle<AdtTile>) -> Self {
+        let tile = TileState {
+            handle,
+            entity: Some(Entity::PLACEHOLDER),
+            material: None,
+            next_cell: 0,
+            furnished: true,
+            placements: Vec::new(),
+            liquid: Vec::new(),
+            clutter: Vec::new(),
+            merged: Vec::new(),
+        };
+        Self {
+            tiles: HashMap::from([((33, 27), tile)]),
+            ..default()
+        }
+    }
+}
+
 /// One loaded tile and everything it owns.
 struct TileState {
     handle: Handle<AdtTile>,
@@ -155,13 +181,10 @@ struct TileState {
     /// The uniqueIds of the placements this tile references, released when it unloads.
     placements: Vec<u32>,
     liquid: Vec<Entity>,
-    /// The impassable-chunk wall collider, a body of its own since its audience differs.
-    wall: Option<Entity>,
     /// The per-chunk `ClutterChunk`s, whose meshes are children and despawn with them.
     clutter: Vec<Entity>,
-    /// The welded doodad hull colliders of the placements that registered here first.
-    welds: Vec<Entity>,
-    /// Those placements' merged static-render blobs, per cell and material (`WOW_STATIC_MERGE`).
+    /// The merged static-render blobs of the placements that registered here first, per cell and
+    /// material (`WOW_STATIC_MERGE`).
     merged: Vec<Entity>,
 }
 
@@ -178,6 +201,8 @@ pub struct Placements {
     /// Bumped wherever a placement spawns, is handed off or is released: the resident-WMO set's
     /// one input ([`sync_interior_volumes`]). The resource's own change mark moves every frame.
     spawn_epoch: u64,
+    /// Bumped wherever a GameObject's WMO joins or leaves the placements.
+    object_epoch: u64,
     /// Bumped wherever a placement or prop gains its [`spawn::Sleeper`]: with
     /// [`Self::spawn_epoch`], the dormant table's inputs. A prop's spawn moves no spawn epoch.
     sleeper_epoch: u64,
@@ -194,9 +219,21 @@ impl Placements {
             .collect()
     }
 
-    /// The placement spawn/handoff/release epoch: moves wherever a placement spawns or leaves.
-    pub fn spawn_epoch(&self) -> u64 {
-        self.spawn_epoch
+    /// Moves wherever a placement spawns or leaves, a tile's or a GameObject's WMO.
+    pub fn change_epoch(&self) -> u64 {
+        self.spawn_epoch.wrapping_add(self.object_epoch)
+    }
+
+    /// The next place in the map object defs' order, for a def that joins their tail now.
+    pub(crate) fn take_placement_order(&mut self) -> u32 {
+        let order = self.next_placement_order;
+        self.next_placement_order += 1;
+        order
+    }
+
+    /// A GameObject's WMO joined or left the placements.
+    pub(crate) fn note_object_change(&mut self) {
+        self.object_epoch += 1;
     }
 }
 
@@ -229,8 +266,7 @@ struct Placement {
     portal_instance: Option<Entity>,
     /// How many loaded tiles reference this placement; despawned when it hits zero.
     refs: u32,
-    /// The tile owning an M2 doodad's hull weld and merged blobs, first the registering tile;
-    /// WMOs never read it.
+    /// The tile owning an M2 doodad's merged blobs, first the registering tile; WMOs never read it.
     owner: (i32, i32),
     /// An M2 doodad's wake record when it can sleep ([`spawn::Sleeper`]).
     sleeper: Option<spawn::Sleeper>,
@@ -252,8 +288,9 @@ pub struct WorldLoadProgress {
     /// The focus tile and its 8 neighbours are up with every placement they reference; consumers
     /// read [`Self::presentable`], which adds the backlogs.
     pub scene_ready: bool,
-    /// Outstanding collider attaches, from `finish_colliders`.
-    pub colliders_pending: usize,
+    /// Focus-neighbourhood tiles, or the map's one building, whose ground has not joined the
+    /// [`FacetMap`]: a tile joins once every model it places is read.
+    pub facets_pending: usize,
     /// Unflushed static-merge accumulators (`WOW_STATIC_MERGE`), holes the reveal must not show.
     pub merge_pending: usize,
     /// Focus-neighbourhood placements not yet spawned.
@@ -283,11 +320,11 @@ impl WorldLoadProgress {
         self.total > 0 && self.ready >= self.total
     }
 
-    /// The scene term with no collider, merge or retained-pass backlog: what the loading cover and
-    /// the settle release key on.
+    /// The scene term with its ground in and no merge or retained-pass backlog: what the loading
+    /// cover and the settle release key on.
     pub fn presentable(&self) -> bool {
         self.scene_ready
-            && self.colliders_pending == 0
+            && self.facets_pending == 0
             && self.merge_pending == 0
             && self.gx_pending == 0
     }
@@ -297,7 +334,7 @@ impl WorldLoadProgress {
 /// lane. The ladder: a live attached avatar, else the picked character's entry row, else the
 /// camera, else [`SPAWN_XY`]. A detached eye streams from the camera but keeps the body, which the
 /// zone authority follows.
-#[derive(Resource, Default, Clone, Copy)]
+#[derive(Resource, Default, Clone, Copy, PartialEq)]
 pub struct ViewFocus {
     /// The avatar's position in wow coords when one is live, even while detached.
     body: Option<[f32; 3]>,
@@ -349,7 +386,7 @@ impl ViewFocus {
     }
 
     /// The point to stream around, wow coords.
-    pub(crate) fn resolve(&self, camera: Option<Vec3>) -> [f32; 3] {
+    pub fn resolve(&self, camera: Option<Vec3>) -> [f32; 3] {
         if let (Some(pos), true) = (self.body, self.attached) {
             return pos;
         }
@@ -416,14 +453,12 @@ pub struct StreamActivity {
     pub model_meshes_built: u32,
     /// Placements (or WMO props) whose model landed and spawned.
     pub placements_spawned: u32,
-    pub colliders_attached: u32,
     /// Self-times in ms, in order: `stream_terrain`, `furnish_tile_cells`, `furnish_model_forms`,
-    /// `spawn_loaded_placements`, `finish_colliders`.
+    /// `spawn_loaded_placements`.
     pub stream_ms: f32,
     pub furnish_ms: f32,
     pub mfurnish_ms: f32,
     pub spawn_ms: f32,
-    pub collider_ms: f32,
 }
 
 impl StreamActivity {
@@ -436,7 +471,6 @@ impl StreamActivity {
             + self.cells_spawned
             + self.model_meshes_built
             + self.placements_spawned
-            + self.colliders_attached
             > 0
     }
 }
@@ -451,26 +485,26 @@ impl Plugin for TerrainPlugin {
             .init_resource::<TerrainStreamer>()
             .init_resource::<StreamActivity>()
             .init_resource::<Placements>()
-            .init_resource::<HullWelds>()
             .init_resource::<StaticMerge>()
             .init_resource::<crate::model_forms::ModelForms>()
             .init_resource::<CurrentArea>()
             .init_resource::<FacetMap>()
             .init_resource::<facets::FacetFeed>()
             // In `WorldStage::Stream`, between the teleport snap (Input) and the loading cover
-            // (Present), so a swap never renders uncovered. `finish_colliders` heads the chain so
-            // the collider queue read downstream is this frame's; the facet map follows the tiles
-            // the stream left, in the area of interest (`0x780860` at `0x783209`).
+            // (Present), so a swap never renders uncovered. The facet map follows the tiles the
+            // stream left, in the area of interest (`0x780860` at `0x783209`).
             .add_systems(
                 Update,
                 (
-                    finish_colliders,
                     stream_terrain,
                     facets::feed_facet_map,
                     furnish_tile_cells,
                     spawn_loaded_placements,
-                    flush_hull_welds,
                     flush_static_merge,
+                    // After the transports' tick, which ran ahead of the stage, and the facet map,
+                    // whose defs it names.
+                    crate::wmo_portal::place_wmo_objects,
+                    crate::wmo_portal::pool_wmo_objects,
                     sync_interior_volumes,
                 )
                     .chain()
@@ -484,18 +518,9 @@ impl Plugin for TerrainPlugin {
                 Update,
                 crate::model_forms::furnish_model_forms
                     .in_set(WorldStage::Stream)
-                    // benilla's own stream, no 12340 call: after the exclusive collider take.
-                    .after(finish_colliders)
+                    // benilla's own stream, no 12340 call.
+                    .after(stream_terrain)
                     .before(spawn_loaded_placements),
-            )
-            // Leaving the world releases it; the gate above only stops it being maintained.
-            .add_systems(
-                Update,
-                release_world
-                    .run_if(crate::schedule::world_left)
-                    // On the frame the world went away: the session publishes its edge before
-                    // `Net`, and the release lands before the stream stage.
-                    .in_set(crate::schedule::WorldWork::Net),
             )
             // Ungated, so the last world's art drains at character select too.
             .add_systems(
@@ -530,7 +555,7 @@ impl Plugin for TerrainPlugin {
 /// Stream `AdtTile`s around the view focus: drop tiles out of range, request the tiles in range
 /// that the WDT `MAIN` grid authors, spawn each as it loads, and publish residency.
 #[allow(clippy::type_complexity)] // the bundled asset_stores tuple
-fn stream_terrain(
+pub(crate) fn stream_terrain(
     mut commands: Commands,
     mut state: ResMut<TerrainStreamer>,
     placements: ResMut<Placements>,
@@ -551,24 +576,25 @@ fn stream_terrain(
     camera: Query<&Transform, With<WorldCamera>>,
     shared_light: Option<Res<SharedLightBuffer>>,
     cfg: Option<Res<RenderConfig>>,
-    // The server's map, the catalog naming its directory, and the view distance the window uses.
+    // The server's map, the catalog naming its directory, the view distance the window uses, and
+    // the ground read so far.
     location: (
         Option<Res<CurrentMap>>,
         Option<Res<MapCatalogRes>>,
         Res<crate::view::ViewDistance>,
+        Res<FacetMap>,
     ),
     mut load_progress: Option<ResMut<WorldLoadProgress>>,
     // The stream-batch accumulators the map-change drop must clear.
     batchers: (
-        ResMut<HullWelds>,
         ResMut<StaticMerge>,
         // `None` only under `WOW_STATIC_GX=0`.
-        Option<ResMut<crate::static_gx::StaticGx>>,
+        Option<ResMut<crate::static_gx::StaticGxHandle>>,
     ),
 ) {
-    let (mut welds, mut static_merge, mut staticgx) = batchers;
+    let (mut static_merge, mut staticgx) = batchers;
     let (mut materials, mut meshes, wdts, _time, mut activity) = asset_stores;
-    let (current_map, map_catalog, view) = location;
+    let (current_map, map_catalog, view, facets) = location;
     // Idle until other plugins' startup has made the light buffer and the map catalog.
     let (Some(shared_light), Some(map_catalog)) = (shared_light, map_catalog) else {
         return;
@@ -591,7 +617,6 @@ fn stream_terrain(
             &mut commands,
             &mut state,
             placements,
-            &mut welds,
             &mut static_merge,
             staticgx.as_deref_mut(),
             &mut activity,
@@ -659,7 +684,7 @@ fn stream_terrain(
             .is_none_or(|p| p.complete && p.presentable())
     {
         if let (Some(p), Some(gx)) = (load_progress.as_mut(), staticgx.as_deref()) {
-            p.gx_pending = crate::static_gx::StaticGx::undrawn_regions(gx);
+            p.gx_pending = crate::static_gx::StaticGxHandle::undrawn_regions(gx);
         }
         return;
     }
@@ -775,9 +800,7 @@ fn stream_terrain(
                     furnished: false,
                     placements: Vec::new(),
                     liquid: Vec::new(),
-                    wall: None,
                     clutter: Vec::new(),
-                    welds: Vec::new(),
                     merged: Vec::new(),
                 },
             );
@@ -806,45 +829,23 @@ fn stream_terrain(
                 alpha_array: adt.alpha_array.clone(),
                 shadow_array: adt.shadow_array.clone(),
                 env_cubes: adt.env_cubes.clone(),
-                params: Vec4::new(
-                    benilla_formats::TERRAIN_LAYER_TILES,
-                    f32::from(u8::from(adt.big_alpha)),
-                    f32::from(u8::from(adt.has_env_cubes)),
-                    0.0,
-                ),
+                params: tile_params(adt),
                 light_buf: shared_light.0.clone(),
+                no_far_wall: false,
             },
         });
-        // One static trimesh per tile from the drawn chunks, built off-thread, riding the root.
-        let collider_data = terrain_collider_data(&adt.chunks);
-        // The impassable-chunk fences are a second collider, on the walk layer only: the reference
-        // emits them into the movement box gather alone, never its segment and ray path.
-        let wall_data = impassable_wall_data(&adt.chunks);
-        // The root draws nothing: it carries the collider and surface roles, and its cells of
-        // 4×4 chunks are children, a unit small enough for the exterior and frustum culls.
+        // The root draws nothing: it carries the surface roles, and its cells of 4×4 chunks are
+        // children, a unit small enough for the exterior and frustum culls.
         // `furnish_tile_cells` spawns them a few per frame; the root keeps the visibility chain.
         let mut tile_ent = commands.spawn((Transform::IDENTITY, Visibility::default()));
         tile_ent.vis_chain_only();
-        if let Some((verts, tris)) = collider_data {
-            // Terrain takes the selection ring, clamps the pick (the reference's world trace) and
-            // is the body's ground.
-            tile_ent.insert((
-                PendingCollider::new(build_collider_task(verts, tris), None, true),
-                GroundDecalSurface,
-                PickOccluder,
-                WalkGround,
-            ));
+        if adt.has_sliding_layers {
+            tile_ent.insert(SlidingGround);
+        }
+        if !adt.sound_emitters.is_empty() {
+            tile_ent.insert(TileSounds(adt.sound_emitters.clone()));
         }
         tile.entity = Some(tile_ent.id());
-        tile.wall = wall_data.map(|(verts, tris)| {
-            commands
-                .spawn(PendingCollider::new(
-                    build_collider_task(verts, tris),
-                    Some(walk_layers()),
-                    true,
-                ))
-                .id()
-        });
         tile.material = Some(material);
         activity.tiles_spawned += 1;
 
@@ -989,16 +990,22 @@ fn stream_terrain(
             }
             p.complete = p.scene_ready && p.is_ready();
         }
+        // Ground a body would find still loading; published every frame.
+        p.facets_pending = usize::from(state.global_wmo && facets.building_pending())
+            + (-1..=1)
+                .flat_map(|dx| (-1..=1).map(move |dy| (cx + dx, cy + dy)))
+                .filter(|c| desired.contains(c) && !facets.has_tile(c.0 as u32, c.1 as u32))
+                .count();
         // Spawned geometry that cannot draw yet is a hole in the reveal; published every frame.
         p.gx_pending = staticgx
             .as_deref()
-            .map_or(0, crate::static_gx::StaticGx::undrawn_regions);
+            .map_or(0, crate::static_gx::StaticGxHandle::undrawn_regions);
         // During a load, once nothing else is outstanding, flush the pass rather than wait out
         // its quiet window.
         if !focus.paced
             && p.gx_pending > 0
             && p.scene_ready
-            && p.colliders_pending == 0
+            && p.facets_pending == 0
             && p.merge_pending == 0
         {
             if let Some(gx) = staticgx.as_deref_mut() {
@@ -1065,8 +1072,7 @@ fn register_wmo(placements: &mut Placements, asset_server: &AssetServer, w: &Wmo
         return;
     }
     let handle: Handle<WmoModel> = asset_server.load(wmo_url(&w.model));
-    let placement_order = placements.next_placement_order;
-    placements.next_placement_order += 1;
+    let placement_order = placements.take_placement_order();
     placements.by_id.insert(
         w.unique_id,
         Placement {
@@ -1085,7 +1091,7 @@ fn register_wmo(placements: &mut Placements, asset_server: &AssetServer, w: &Wmo
             doodads: Vec::new(),
             portal_instance: None,
             refs: 1,
-            owner: (0, 0), // unread for WMOs: their prop hulls weld per placement
+            owner: (0, 0), // unread for WMOs
             sleeper: None,
             probe_slots: Vec::new(),
         },
@@ -1099,9 +1105,8 @@ fn drop_streamed_world(
     commands: &mut Commands,
     state: &mut TerrainStreamer,
     placements: &mut Placements,
-    welds: &mut HullWelds,
     merge: &mut StaticMerge,
-    staticgx: Option<&mut crate::static_gx::StaticGx>,
+    staticgx: Option<&mut crate::static_gx::StaticGxHandle>,
     activity: &mut StreamActivity,
 ) {
     for ((_tx, _ty), t) in state.tiles.drain() {
@@ -1116,9 +1121,8 @@ fn drop_streamed_world(
     }
     placements.materials.clear();
     // Cleared here, not by the flush's dead-key discard: tile keys repeat across maps, and the
-    // new map's tiles are inserted this same frame. The same holds for the merge accumulators,
-    // the census tallies and the retained cells.
-    welds.clear();
+    // new map's tiles are inserted this same frame. The same holds for the census tallies and the
+    // retained cells.
     merge.clear();
     if let Some(gx) = staticgx {
         gx.clear();
@@ -1135,9 +1139,19 @@ fn scope_placement_art(mut scope: crate::art_scope::ArtScope, mut placements: Re
     );
 }
 
+/// The map's unload as the world is left ([`crate::schedule::leave_world`]).
+pub(crate) fn release_world(world: &mut World) {
+    if !world.contains_resource::<TerrainStreamer>() {
+        return;
+    }
+    if let Err(e) = world.run_system_cached(release_map) {
+        error!("terrain: the left world was not released: {e}");
+    }
+}
+
 /// Release the world on leaving it; `map_dir` and `wdt` clear too, so re-entering the same map
 /// streams afresh.
-fn release_world(
+fn release_map(
     mut commands: Commands,
     mut state: ResMut<TerrainStreamer>,
     mut placements: ResMut<Placements>,
@@ -1146,12 +1160,11 @@ fn release_world(
     mut activity: ResMut<StreamActivity>,
     // The stream-batch accumulators the drop must clear, bundled under clippy's argument count.
     batchers: (
-        ResMut<HullWelds>,
         ResMut<StaticMerge>,
-        Option<ResMut<crate::static_gx::StaticGx>>,
+        Option<ResMut<crate::static_gx::StaticGxHandle>>,
     ),
 ) {
-    let (mut welds, mut static_merge, mut staticgx) = batchers;
+    let (mut static_merge, mut staticgx) = batchers;
     if state.tiles.is_empty() && state.map_dir.is_none() {
         return;
     }
@@ -1165,7 +1178,6 @@ fn release_world(
         &mut commands,
         &mut state,
         &mut placements,
-        &mut welds,
         &mut static_merge,
         staticgx.as_deref_mut(),
         &mut activity,
@@ -1180,14 +1192,11 @@ fn release_world(
 }
 
 fn despawn_tile_owned(commands: &mut Commands, t: &TileState) {
-    for e in t.entity.into_iter().chain(t.wall) {
-        commands.entity(e).try_despawn();
-    }
     for &e in t
-        .liquid
+        .entity
         .iter()
+        .chain(&t.liquid)
         .chain(&t.clutter)
-        .chain(&t.welds)
         .chain(&t.merged)
     {
         commands.entity(e).try_despawn();
@@ -1195,14 +1204,18 @@ fn despawn_tile_owned(commands: &mut Commands, t: &TileState) {
 }
 
 /// Re-scatter the loaded tiles when `groundEffectDensity` changes, as the reference's setter
-/// dirties the detail-doodad pools (`0x780710`). It watches the density value, since
-/// `ClutterConfig` also holds the detail-doodad cutout; the first sight only arms.
-fn rescatter_clutter(
+/// dirties the detail-doodad pools (`0x780710`). The reference drops the tufts and fills every
+/// chunk in view again within one frame (`0x79a946`, then `0x7d3fe0` at `0x799e97`); here the old
+/// tufts stay until `stream_chunk_clutter` fills every chunk in reach, in the next frame. It
+/// watches the density value, since `ClutterConfig` also holds the detail-doodad cutout; the first
+/// sight only arms.
+pub(crate) fn rescatter_clutter(
     mut commands: Commands,
     mut streamer: ResMut<TerrainStreamer>,
     adts: Res<Assets<AdtTile>>,
     clutter: Option<Res<GroundClutter>>,
     cfg: Res<ClutterConfig>,
+    mut chunks: Query<&mut ClutterChunk>,
     mut last: Local<Option<f32>>,
 ) {
     let prev = last.replace(cfg.density);
@@ -1217,22 +1230,27 @@ fn rescatter_clutter(
         if tile.entity.is_none() {
             continue;
         }
-        let Some(adt) = adts.get(&tile.handle) else {
-            continue;
-        };
-        for e in tile.clutter.drain(..) {
-            commands.entity(e).try_despawn();
+        for &e in &tile.clutter {
+            if let Ok(mut chunk) = chunks.get_mut(e) {
+                chunk.rescatter(cfg.density);
+            }
         }
-        scatter_tile_clutter(
-            &mut commands,
-            tile.handle.id(),
-            &adt.chunks,
-            tx as u32,
-            ty as u32,
-            &clutter.catalog,
-            cfg.density,
-            &mut tile.clutter,
-        );
+        // A tile that came in at density 0 has no chunks registered yet.
+        if tile.clutter.is_empty() {
+            let Some(adt) = adts.get(&tile.handle) else {
+                continue;
+            };
+            scatter_tile_clutter(
+                &mut commands,
+                tile.handle.id(),
+                &adt.chunks,
+                tx as u32,
+                ty as u32,
+                &clutter.catalog,
+                cfg.density,
+                &mut tile.clutter,
+            );
+        }
         n += 1;
     }
     if n > 0 {
@@ -1250,23 +1268,27 @@ fn sync_interior_volumes(
     placements: Res<Placements>,
     mut vols: ResMut<WmoResidency>,
     mut seen: Local<Option<u64>>,
+    mut seen_objects: Local<u64>,
 ) {
+    if std::mem::replace(&mut *seen_objects, placements.object_epoch) != placements.object_epoch {
+        vols.objects_changed();
+    }
     if seen.replace(placements.spawn_epoch) == Some(placements.spawn_epoch) {
         return;
     }
     vols.update(
         placements
             .by_id
-            .values()
-            .filter_map(|p| match (&p.model, p.spawned) {
-                (ModelHandle::Wmo(h), true) => Some(h.id()),
+            .iter()
+            .filter_map(|(&uid, p)| match (&p.model, p.spawned) {
+                (ModelHandle::Wmo(h), true) => Some((uid, h.id())),
                 _ => None,
             }),
     );
 }
 
 /// Hand the dead tile's surviving M2 placements to a still-loaded referrer and queue a respawn:
-/// their merged batches and welded hulls live with the owner tile and died with it. Only with the
+/// their merged batches live with the owner tile and died with it. Only with the
 /// merge on; a WMO's prop blobs ride its own entity list.
 fn handoff_straddlers(
     commands: &mut Commands,
@@ -1357,7 +1379,7 @@ fn handoff_straddlers(
     }
 }
 
-/// Drop one ref of a placement, despawning its entities, collider included, at zero.
+/// Drop one ref of a placement, despawning its entities at zero.
 fn release_placement(
     commands: &mut Commands,
     placements: &mut Placements,
@@ -1398,6 +1420,17 @@ fn release_probe_slots(commands: &mut Commands, slots: Vec<u16>) {
             probes.release(slot);
         }
     });
+}
+
+/// A tile's `TerrainExtension::params`: its layers' tiling, then its switches.
+fn tile_params(adt: &AdtTile) -> Vec4 {
+    let on = |switch: bool| f32::from(u8::from(switch));
+    Vec4::new(
+        benilla_formats::TERRAIN_LAYER_TILES,
+        on(adt.big_alpha),
+        on(adt.has_env_cubes),
+        on(adt.has_flagged_layers),
+    )
 }
 
 /// The terrain base material, backface-culled so the ground is see-through from below, as in the
@@ -1467,6 +1500,20 @@ mod focus_tests {
 mod residency_tests {
     use super::*;
 
+    /// `terrain.wgsl` reads each switch of a tile in a lane of its own: `y` the weighted blend, `z`
+    /// the reflection cubes, `w` the flags above the layers' indices.
+    #[test]
+    fn a_tiles_switches_reach_their_params() {
+        let mut adt = AdtTile::from_chunks(Vec::new());
+        assert_eq!(tile_params(&adt), Vec4::new(8.0, 0.0, 0.0, 0.0));
+        adt.has_flagged_layers = true;
+        assert_eq!(tile_params(&adt), Vec4::new(8.0, 0.0, 0.0, 1.0));
+        adt.has_env_cubes = true;
+        assert_eq!(tile_params(&adt), Vec4::new(8.0, 0.0, 1.0, 1.0));
+        adt.big_alpha = true;
+        assert_eq!(tile_params(&adt), Vec4::new(8.0, 1.0, 1.0, 1.0));
+    }
+
     /// A frame with no placement spawned or released leaves the residency unwritten, even when
     /// another system wrote `Placements` (the art scope touches its material cache every frame).
     #[test]
@@ -1510,9 +1557,7 @@ mod straddler_tests {
             furnished: false,
             placements: uids.to_vec(),
             liquid: Vec::new(),
-            wall: None,
             clutter: Vec::new(),
-            welds: Vec::new(),
             merged: Vec::new(),
         }
     }

@@ -47,8 +47,13 @@ pub enum MusicRequest {
 }
 
 /// Play `sound` at this step, inside the call over the host's lent state; with nothing lent it is
-/// a lost verb. The caller holds no model borrow.
+/// a lost verb. A kit with no place in the world is dropped while the UI loads (`0x4c6c11`); a file
+/// is not (`0x4c9110`). The caller holds no model borrow.
 pub(crate) fn play(lua: &Lua, sound: SoundRequest) {
+    let file = matches!(sound, SoundRequest::File(_));
+    if !file && super::model_mut_of(lua).sound_suppression != 0 {
+        return;
+    }
     calls::make(lua, ScriptCall::Sound(sound));
 }
 
@@ -120,10 +125,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 return Ok(());
             }
             let name = super::binding_abi::string_arg(lua, arg, "Usage: PlaySound(\"sound\")")?;
-            // During the UI load a by-name play is dropped before any other gate.
-            if crate::script::model_mut_of(lua).sound_suppression == 0 {
-                play(lua, SoundRequest::KitName(name));
-            }
+            play(lua, SoundRequest::KitName(name));
             Ok(())
         })?,
     )?;
@@ -183,18 +185,20 @@ fn install_drivers(lua: &Lua) -> mlua::Result<()> {
             Ok(output_drivers(lua).map_or(0.0, |d| (d.len() + 1) as f64))
         })?,
     )?;
-    // `Sound_GameSystem_GetOutputDriverNameByIndex` (`0x985ca0`): a number or the usage error, then
-    // the sound interface's cached driver name (`0x8792b0`): 0 is `SYSTEM_DEFAULT`'s text, `i` the
-    // host's device `i - 1`. Deviation: an index past the cache reads "" where the reference reads
-    // past its array.
+    // `Sound_GameSystem_GetOutputDriverNameByIndex` (`0x985ca0`): a number or the usage error, its
+    // `lua_tointeger` (`0x985cd5`), then `0x4c5af0`, which clamps a negative index to 0 (`0x4c5af6`),
+    // and the sound interface's cached driver name (`0x8792b0`): 0 is `SYSTEM_DEFAULT`'s text, `i`
+    // the host's device `i - 1`. Deviation: an index past the cache reads "" where the reference
+    // reads past its array.
     g.set(
         "Sound_GameSystem_GetOutputDriverNameByIndex",
         lua.create_function(|lua, index: Value| {
-            let index = super::binding_abi::number_arg(
+            let index = super::binding_abi::tointeger_arg(
                 lua,
                 index,
                 "Usage: Sound_GetOutputDriverNameByIndex(OutputDriverIndex)",
-            )?;
+            )?
+            .max(0);
             let name = match (output_drivers(lua), index) {
                 (None, _) => Some(String::new()),
                 (Some(_), 0) => None,
@@ -357,6 +361,25 @@ mod tests {
     use super::{MusicRequest, SoundRequest};
     use crate::script::UiScript;
 
+    /// The UI load drops a kit by name and by id alike, and plays a file (`0x4c6c11`, `0x4c9110`);
+    /// scopes nest.
+    #[test]
+    fn the_ui_load_drops_a_kit_by_name_and_by_id() {
+        let mut s = UiScript::new().unwrap();
+        let calls = r#"PlaySound(1234) PlaySound("igMainMenuOpen") PlaySoundFile("a.wav")"#;
+        let file = SoundRequest::File("a.wav".into());
+        s.push_sound_suppression();
+        s.push_sound_suppression();
+        s.run(calls).unwrap();
+        assert_eq!(s.take_sounds(), std::slice::from_ref(&file));
+        s.pop_sound_suppression();
+        s.run(calls).unwrap();
+        assert_eq!(s.take_sounds(), std::slice::from_ref(&file), "still inside");
+        s.pop_sound_suppression();
+        s.run(calls).unwrap();
+        assert_eq!(s.take_sounds().len(), 3, "the outermost exit plays again");
+    }
+
     /// `PlaySound` answers nothing: a number, or a numeric string, plays its kit id truncated
     /// (`0x9858c0`-`0x9858da`), a string its kit by name (`0x98591b`). `PlaySoundFile` answers 1
     /// (`0x9859f4`). Where no host is lent each waits in call order.
@@ -507,9 +530,21 @@ mod tests {
                 ("0", "System Default"),
                 ("1", "Speakers"),
                 ("'2'", "Headphones"),
-                ("2.9", "Headphones"),
+                // `lua_tointeger` (`0x985cd5`) rounds half to even: 1.5 is 2, 2.5 is 2 and 2.9
+                // is 3, past the cache.
+                ("1.5", "Headphones"),
+                ("2.5", "Headphones"),
+                ("2.9", ""),
                 ("3", ""),
-                ("-1", ""),
+                // Outside 32 bits it is -2147483648, and `0x4c5af0` clamps every negative index
+                // to 0 (`0x4c5af6`): "System Default".
+                ("0/0", "System Default"),
+                ("1/0", "System Default"),
+                ("-1/0", "System Default"),
+                ("2147483648", "System Default"),
+                ("-2147483648", "System Default"),
+                ("-1", "System Default"),
+                ("-1.5", "System Default"),
             ] {
                 assert_eq!(
                     s.eval::<String>(&format!(

@@ -290,7 +290,7 @@ pub fn parse_m2_render_submeshes(
     // A split card turns rigidly about its pivot, while the reference skins every vertex through
     // the palette, a billboard bone's camera-replaced matrix one more weight. The two agree only
     // for a rigidly separable bone; the rest stay whole, skinned on a rigged spawn
-    // (`billboard_joint_palette`).
+    // (the animate, `0x82f0f0`).
     let separable = separable_billboard_bones(model, tris, lookup);
 
     // Every sequence's (anim id, absolute band, loops). The loop flag is the baked loop's clock
@@ -501,12 +501,13 @@ pub fn parse_m2_render_submeshes(
         // Per sequence only when the slots disagree: the shared registry cannot key on one.
         let uv_seq = tex_anim::bake_uv_seqs(model, batch.texture_transform_combo_index, &seq_slots)
             .filter(|set| set.uniform().is_none());
-        // Rotation and scaling per slot, for lanes owning a material per instance (UI model tiles).
+        // Rotation and scaling per slot, for every lane: slot 0 on a shared material.
         let uv_rot_seq =
             tex_anim::bake_uv_rot_seqs(model, batch.texture_transform_combo_index, &seq_slots);
         let uv_scale_seq =
             tex_anim::bake_uv_scale_seqs(model, batch.texture_transform_combo_index, &seq_slots);
-        // The animated M2Color tint: only a time-varying track bakes, replacing the vertex tint.
+        // The M2Color tint of a track with more than one colour, in time or between sequences: it
+        // bakes slot 0's loop or constant, replacing the vertex tint.
         let rgb_track = model.color_rgb_tracks.get(batch.color_index as usize);
         let rgb_anim =
             rgb_track.and_then(|t| mat_anim::bake_rgb_anim(t, &model.global_sequences, seq0_slot));

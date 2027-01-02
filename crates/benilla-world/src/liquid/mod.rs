@@ -32,21 +32,23 @@ use benilla_assets::AssetSet;
 mod drift;
 mod query;
 #[cfg(test)]
+pub(crate) use query::detect_submersion;
+#[cfg(test)]
 mod real_data;
 mod spatial;
 mod surface;
 
 // The submodules are private: this list is everything the rest of the client may name.
 pub use query::{
-    camera_claim, describe_at, liquid_at, player_claim, surfaces_at, unit_claim, water_surface_at,
-    EyeLiquid, FoamPatch, LiquidClaim, LiquidHit, LiquidSource, RoomPlacements, SubmergedEye,
-    Underwater, WaterChunkInfo, WmoPool,
+    camera_claim, describe_at, liquid_at, player_claim, surfaces_at, unit_claim, EyeLiquid,
+    FoamPatch, LiquidClaim, LiquidHit, LiquidSource, RoomPlacements, SubmergedEye, Underwater,
+    WaterChunkInfo, WmoPool,
 };
-pub(crate) use spatial::{maintain_water_index, WaterIndex};
-pub use surface::LiquidBounds;
-pub(crate) use surface::{
-    spawn_liquids, spawn_wmo_liquids, LiquidAssets, LiquidSoundSource, LiquidSurface,
-};
+pub(crate) use query::{claim_in_doubt, liquid_from, room_claim};
+pub(crate) use spatial::maintain_water_index;
+pub use spatial::WaterIndex;
+pub(crate) use surface::{spawn_liquids, spawn_wmo_liquids, LiquidAssets, LiquidSoundSource};
+pub use surface::{LiquidBounds, LiquidOwnerChunk, LiquidSurface};
 
 /// Spawn a flat wet 10 yd square centred on raw WoW `wow` with `liquid_type`, an ADT-chunk
 /// surface carrying the sound source the water sounds read: a headless rig's stand-in for a
@@ -69,15 +71,6 @@ pub fn spawn_test_liquid_sound(world: &mut World, wow: [f32; 3], liquid_type: u3
     );
     world
         .spawn((info, surface::LiquidSoundSource { liquid_type }))
-        .id()
-}
-
-/// Spawn one liquid face at world corners `face`, a surface decals land on
-/// ([`LiquidDecal`](crate::decal::LiquidDecal)), for dependent-crate tests.
-pub fn spawn_test_liquid_face(world: &mut World, face: [Vec3; 3]) -> Entity {
-    let shape = avian3d::prelude::Collider::trimesh(face.to_vec(), vec![[0, 1, 2]]);
-    world
-        .spawn((LiquidSurface, Transform::IDENTITY, shape))
         .id()
 }
 
@@ -132,34 +125,20 @@ impl Plugin for LiquidPlugin {
                         .after(crate::wmo_portal::WmoPvsSet)
                         .in_set(SubmersionVerdict),
                 ),
-            )
-            .init_resource::<crate::occlusion::OcclusionQueries>()
-            // The sort-table cull's ADT liquid layers (`0x7935a0`), after the frame's queries are
-            // built, before the views' fill reads them.
-            .add_systems(
-                PostUpdate,
-                surface::cull_liquid_surfaces
-                    .in_set(crate::schedule::WorldWork::Scene)
-                    .after(crate::schedule::SceneQueries)
-                    // The camera's propagated frame, which the pose's hides come ahead of too.
-                    .after(bevy::transform::TransformSystems::Propagate)
-                    // The scene's draws (`0x821a20` at `0x79ac13`) come after its culls.
-                    .before(crate::billboard::BillboardPlace)
-                    .before(surface::hide_liquid_surfaces)
-                    .before(crate::scene_draw::ViewFill),
-            )
-            // The `WOW_NO_LIQUID` override: after both per-frame `Visibility` owners of a surface
-            // (the liquid cull, the model-visibility authority) and before the views' fill reads it.
-            .add_systems(
+            );
+        // Added only when `WOW_NO_LIQUID` is set: an ordinary run carries no system for it.
+        if std::env::var_os("WOW_NO_LIQUID").is_some() {
+            app.add_systems(
                 PostUpdate,
                 surface::hide_liquid_surfaces
                     // A dev override after the scene render's cull (`0x79a790` at `0x79aa56`).
                     .in_set(crate::schedule::WorldWork::Scene)
-                    .after(bevy::transform::TransformSystems::Propagate)
+                    .after(crate::schedule::LiquidCullSet)
+                    .after(crate::model_render::ModelVisSet)
                     .before(crate::billboard::BillboardPlace)
-                    .before(crate::scene_draw::ViewFill)
-                    .run_if(|| std::env::var_os("WOW_NO_LIQUID").is_some()),
+                    .before(crate::scene_draw::ViewFill),
             );
+        }
         // Added only when `WOW_FORCE_SUB` names a hold: an ordinary run carries no system for it.
         if forced_submersion_frames() > 0 {
             app.add_systems(

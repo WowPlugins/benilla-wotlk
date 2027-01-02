@@ -984,8 +984,6 @@ fn decodes_azeroth_wdl_against_apitrace_ground_truth() {
     assert!((ymax - (-1066.7)).abs() < 0.5, "tile origin Y, got {ymax}");
 }
 
-/// Magma and slime submersion read the fixed global `LightParams` rows 7 and 6, which no
-/// `Light.dbc` row references; they decode to the dense orange and green views.
 /// Outland takes the rate law and the old world does not: at the Dark Portal in Hellfire Peninsula
 /// the fog end is the far clip and the curve's rate is the zone span's, in Elwynn both stand.
 #[test]
@@ -995,7 +993,7 @@ fn outland_fog_takes_the_rate_law_and_the_old_world_stays_linear() {
     let cat = benilla_formats::LightCatalog::load(&mut chain).expect("load Light DBCs");
     let dry = benilla_formats::Submersion::Dry;
     let portal = [-248.0_f32, 922.0, 84.0];
-    let hellfire = cat.sample_blended(530, portal, 1440, false, dry, false, 1277.0);
+    let hellfire = cat.sample_blended(530, portal, 1440, false, dry, None, 1277.0);
     assert_eq!(
         hellfire.fog_end, 1277.0,
         "the zone end moves to the far clip"
@@ -1006,136 +1004,80 @@ fn outland_fog_takes_the_rate_law_and_the_old_world_stays_linear() {
         hellfire.fog_rate
     );
     assert!(hellfire.fog_start_frac >= 0.0);
-    let elwynn = cat.sample_blended(0, [-9449.0, 64.0, 56.0], 1440, false, dry, false, 1277.0);
+    let elwynn = cat.sample_blended(0, [-9449.0, 64.0, 56.0], 1440, false, dry, None, 1277.0);
     assert_eq!(elwynn.fog_rate, 1.0, "mode 0 keeps the linear curve");
     assert!(elwynn.fog_end < 1277.0, "and the zone's own end");
 }
 
+/// Magma and slime rows name `LightParams` 7 and 6 by `LightID`, the green lava (15) the slime one,
+/// and that row lights the eye alone, at any place, weather and slot override.
 #[test]
-fn magma_and_slime_submersion_read_the_fixed_global_light_params() {
+fn a_liquid_light_id_lights_the_eye_alone() {
+    let data = benilla_formats::wow_data_or_skip!();
+    let mut chain = open_chain(&data).expect("open vanilla patch chain");
+    let types = benilla_formats::load_liquid_types(&chain).expect("load LiquidType");
+    let cat = benilla_formats::LightCatalog::load(&mut chain).expect("load Light DBCs");
+    let light = |id| types.get(id).expect("a shipped liquid").light_id;
+    assert_eq!([3, 4, 15, 1, 2].map(light), [7, 6, 6, 0, 0]);
+
+    let sample = |map, pos, stormy, slot, id| {
+        let kind = benilla_formats::Submersion::Magma;
+        cat.sample_blended_with(map, pos, 1440, stormy, kind, slot, 777.0, &[], light(id))
+    };
+    let elsewhere = [-5075.53, -2063.09, -50.10]; // Thousand Needles
+    let blackrock = [-7531.21, -1123.64, 172.58];
+    let to255 = |c: [f32; 3]| c.map(|v| (v * 255.0).round() as i32);
+    for (id, fog, ambient, end) in [
+        (3, [200, 52, 0], [255, 55, 0], 27.0),
+        (15, [0, 255, 0], [0, 60, 0], 50.0),
+    ] {
+        let a = sample(0, blackrock, false, None, id);
+        assert_eq!(to255(a.fog_color), fog, "LiquidType {id}");
+        assert_eq!(to255(a.ambient), ambient, "LiquidType {id}");
+        assert!((a.fog_end - end).abs() < 0.01, "{}", a.fog_end);
+        for (map, pos) in [(0, blackrock), (1, elsewhere)] {
+            for (stormy, slot) in [(false, None), (true, None), (false, Some(4))] {
+                let b = sample(map, pos, stormy, slot, id);
+                assert_eq!(a.ambient, b.ambient, "{id} {map} {stormy} {slot:?}");
+                assert_eq!(a.fog_color, b.fog_color, "{id} {map} {stormy} {slot:?}");
+                assert_eq!(a.fog_end, b.fog_end, "{id} {map} {stormy} {slot:?}");
+            }
+        }
+    }
+}
+
+/// A slot override reads the map's global light alone (`0x7f346c`): over Ebon Hold slot 5 lights the
+/// world by `LightParams` 775 under `DeathKnightFireSkyBox.mdx`, with the blend's own glow; in
+/// Northrend the global leaves it unset, so the blend stands even inside a light that sets it.
+#[test]
+fn slot_five_lights_ebon_hold_and_not_northrend() {
     let data = benilla_formats::wow_data_or_skip!();
     let mut chain = open_chain(&data).expect("open vanilla patch chain");
     let cat = benilla_formats::LightCatalog::load(&mut chain).expect("load Light DBCs");
-    let to255 = |c: [f32; 3]| {
-        [
-            (c[0] * 255.0).round() as i32,
-            (c[1] * 255.0).round() as i32,
-            (c[2] * 255.0).round() as i32,
-        ]
-    };
+    let dry = benilla_formats::Submersion::Dry;
+    let at = |map, pos, slot| cat.sample_blended(map, pos, 1440, false, dry, slot, 777.0);
 
-    // Two continents with different clear atmospheres: a fixed row reads the same at both.
-    let pins = [
-        (0u32, [-7531.21f32, -1123.64, 172.58]), // Blackrock Mountain, in lava
-        (1u32, [-5075.53f32, -2063.09, -50.10]), // Thousand Needles, in water
-    ];
-    for kind in [
-        benilla_formats::Submersion::Magma,
-        benilla_formats::Submersion::Slime,
-    ] {
-        let sampled: Vec<_> = pins
-            .iter()
-            .map(|(map, pos)| cat.sample_blended(*map, *pos, 1440, false, kind, false, 777.0))
-            .collect();
-        assert_eq!(
-            to255(sampled[0].fog_color),
-            to255(sampled[1].fog_color),
-            "{kind:?} is zone-INDEPENDENT: the fixed row must not vary by position"
-        );
-        assert_eq!(
-            sampled[0].fog_end, sampled[1].fog_end,
-            "{kind:?} fog end must not vary by position"
-        );
-    }
+    let acherus = [2348.0, -5669.0, 426.0];
+    let (plain, over) = (at(609, acherus, None), at(609, acherus, Some(5)));
+    let mut row = cat.sample_params_id(775, 1440).expect("LightParams 775");
+    benilla_formats::FogLaw::for_map(609, 777.0).apply(&mut row);
+    assert_eq!(over.ambient, row.ambient);
+    assert_eq!(over.fog_color, row.fog_color);
+    assert_eq!(over.sky, row.sky);
+    assert_eq!(over.cloud_density, row.cloud_density);
+    assert_ne!(over.ambient, plain.ambient);
+    assert_eq!(over.glow, plain.glow, "the blend's glow");
+    let sky = cat.slot_skybox(609, 5, 0).expect("the slot's sky").path;
+    assert_eq!(sky, "environments\\stars\\deathknightfireskybox.m2");
+    // Magma's own light: no override.
+    assert_eq!(cat.slot_skybox(609, 5, 7), None);
 
-    // Row 7, the client's shortest fog: end 972/36 = 27 yd, start -2.0, so 67% at the eye.
-    let magma = cat.sample_blended(
-        0,
-        pins[0].1,
-        1440,
-        false,
-        benilla_formats::Submersion::Magma,
-        false,
-        777.0,
-    );
-    assert_eq!(
-        to255(magma.fog_color),
-        [200, 52, 0],
-        "magma fog (row 7 int 7)"
-    );
-    assert_eq!(to255(magma.ambient), [255, 55, 0], "magma ambient");
-    assert!(
-        (magma.fog_end - 27.0).abs() < 0.01,
-        "magma fog end 972/36 = 27 yd, got {}",
-        magma.fog_end
-    );
-    assert!(
-        (magma.fog_start_frac + 2.0).abs() < 1e-6,
-        "magma start fraction −2.0, got {}",
-        magma.fog_start_frac
-    );
-
-    // Row 6: end 1800/36 = 50 yd, start -1.0, so 50% at the eye.
-    let slime = cat.sample_blended(
-        0,
-        pins[0].1,
-        1440,
-        false,
-        benilla_formats::Submersion::Slime,
-        false,
-        777.0,
-    );
-    assert_eq!(
-        to255(slime.fog_color),
-        [0, 255, 0],
-        "slime fog (row 6 int 7)"
-    );
-    assert_eq!(to255(slime.ambient), [0, 60, 0], "slime ambient");
-    assert!(
-        (slime.fog_end - 50.0).abs() < 0.01,
-        "slime fog end 1800/36 = 50 yd, got {}",
-        slime.fog_end
-    );
-    assert!(
-        (slime.fog_start_frac + 1.0).abs() < 1e-6,
-        "slime start fraction −1.0, got {}",
-        slime.fog_start_frac
-    );
-
-    // Neither is the zone's water murk, LightParams 203 at the Thousand Needles pin.
-    let water = cat.sample_blended(
-        1,
-        pins[1].1,
-        1440,
-        false,
-        benilla_formats::Submersion::Water,
-        false,
-        777.0,
-    );
-    assert_ne!(
-        to255(water.fog_color),
-        to255(magma.fog_color),
-        "lava must not inherit the zone's water murk"
-    );
-    assert_ne!(
-        to255(water.fog_color),
-        to255(slime.fog_color),
-        "slime must not inherit the zone's water murk"
-    );
-    let dry = cat.sample_blended(
-        1,
-        pins[1].1,
-        1440,
-        false,
-        benilla_formats::Submersion::Dry,
-        false,
-        777.0,
-    );
-    assert_ne!(
-        to255(dry.fog_color),
-        to255(water.fog_color),
-        "the water pin's underwater slot must differ from its clear slot"
-    );
+    // The centre of Light 1818, whose own slot 5 is 810.
+    let storm_peaks = [7708.7, -475.6, 848.5];
+    let (plain, over) = (at(571, storm_peaks, None), at(571, storm_peaks, Some(5)));
+    assert_eq!(over.ambient, plain.ambient);
+    assert_eq!(over.fog_color, plain.fog_color);
+    assert_eq!(cat.slot_skybox(571, 5, 0), None);
 }
 
 /// The far band's tile window contains the camera's own tile: below the default view distance that
@@ -1350,10 +1292,9 @@ fn wmo_ground_type_is_a_terrain_type_id() {
     assert_eq!(multi, 121, "roots authoring more than one surface");
 }
 
-/// The ghost sky: `LightParams.lightSkyboxID` -> `LightSkybox.dbc` -> a readable model. 5875 reads
-/// it only through the ghost override. In 12340 the death slot of 713 of the 715 `Light` rows names
-/// params 2 to 5, each `DeathSkybox.mdx`, so it resolves the same at both capitals and at Deeprun
-/// Tram's fallback row.
+/// The death slot's sky: `LightParams.lightSkyboxID` -> `LightSkybox.dbc` -> a readable model. In
+/// 12340 every map's global light names `DeathSkybox.mdx` there, and so does Deeprun Tram's fallback
+/// row.
 #[test]
 fn resolves_the_ghost_skybox_everywhere() {
     let data = benilla_formats::wow_data_or_skip!();
@@ -1361,17 +1302,15 @@ fn resolves_the_ghost_skybox_everywhere() {
     let cat = benilla_formats::LightCatalog::load(&mut chain).expect("load Light DBCs");
 
     const DEATH_SKYBOX: &str = "environments\\stars\\deathskybox.m2";
-    for (map, pos, what) in [
-        (0u32, [-8949.95f32, -132.49, 83.5], "Northshire, Azeroth"),
-        (1, [1629.0, -4373.0, 31.0], "Orgrimmar, Kalimdor"),
-        (
-            369,
-            [0.0, 0.0, 0.0],
-            "Deeprun Tram — no Light row of its own",
-        ),
+    for (map, what) in [
+        (0u32, "the Eastern Kingdoms"),
+        (1, "Kalimdor"),
+        (571, "Northrend"),
+        (369, "Deeprun Tram, no Light row of its own"),
     ] {
+        let sky = cat.slot_skybox(map, 4, 0);
         assert_eq!(
-            cat.ghost_skybox(map, pos),
+            sky.as_ref().map(|s| s.path.as_str()),
             Some(DEATH_SKYBOX),
             "the ghost sky must resolve at {what}"
         );

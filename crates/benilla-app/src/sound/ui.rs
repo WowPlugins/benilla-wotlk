@@ -6,7 +6,7 @@
 //! - The cursor's setters and clear play their gesture kits inside the call (`0x520770`,
 //!   `0x519280`): an item resolves `ItemGroupSounds[ItemDisplayInfo[displayId].group_sounds]
 //!   .kit[gesture]`, the other payloads the generic grab and drop or the coin.
-//! - Taking a loot row plays that item's pickup kit at the click, before the send.
+//! - Taking a loot row plays that item's pickup kit inside the take.
 
 use bevy::ecs::system::RunSystemOnce;
 use bevy::prelude::*;
@@ -14,10 +14,10 @@ use bevy::prelude::*;
 use benilla_formats::{ItemGesture, ItemGroupSoundsCatalog};
 use benilla_ui::script::SoundRequest;
 
-use crate::entities::ItemDisplays;
 use crate::items::Items;
-use crate::net::NetCommands;
+use crate::units::entities::ItemDisplays;
 use benilla_assets::{AssetSet, LockRecover, WorldAssets};
+use benilla_session::net::NetCommands;
 
 use super::kit::{self, KitRef, SoundKits};
 use super::{SoundConfig, SoundOutput};
@@ -100,7 +100,11 @@ fn play_now(
             return;
         }
     };
-    if let Err(e) = kit::play_kit(
+    let extras = kit::PlayExtras {
+        bus: ui_bus(kits.catalog(), &kit_ref),
+        ..default()
+    };
+    if let Err(e) = kit::play_kit_ext(
         &mut kits,
         &assets,
         &mut out,
@@ -109,14 +113,36 @@ fn play_now(
         kit_ref,
         None,
         kit::SoundCategory::Sfx,
+        extras,
     ) {
         debug!("sound(ui): {req:?} — {e:#}");
     }
 }
 
+/// The bus of a UI sound: the voice chat chimes' own (`0x4c901b`, `0x4c9023`), else the effects'.
+fn ui_bus(kits: &benilla_formats::SoundKitCatalog, kit: &KitRef) -> kit::Bus {
+    let id = match *kit {
+        KitRef::Id(id) => Some(id),
+        KitRef::Name(name) => kits.by_name(name).map(|k| k.id),
+    };
+    let chime = |name| kits.by_name(name).is_some_and(|k| Some(k.id) == id);
+    if ["VoiceChatOn", "VoiceChatOff"].into_iter().any(chime) {
+        kit::Bus::CINEMATIC
+    } else {
+        kit::Bus::DEFAULT
+    }
+}
+
 /// The `ItemGroupSounds.dbc` catalog: the pickup, put-down and use kits per item sound group.
 #[derive(Resource)]
-struct ItemSounds(ItemGroupSoundsCatalog);
+pub(crate) struct ItemSounds(ItemGroupSoundsCatalog);
+
+#[cfg(test)]
+impl ItemSounds {
+    pub(crate) fn for_tests(catalog: ItemGroupSoundsCatalog) -> Self {
+        Self(catalog)
+    }
+}
 
 fn load_item_sounds(mut commands: Commands, assets: Option<Res<WorldAssets>>) {
     let Some(assets) = assets else { return };
@@ -133,6 +159,20 @@ fn load_item_sounds(mut commands: Commands, assets: Option<Res<WorldAssets>>) {
     }
 }
 
+/// The kit of a display's sound group for `gesture`, none for a missing link.
+fn item_gesture_kit(
+    display_id: u32,
+    gesture: ItemGesture,
+    displays: &ItemDisplays,
+    sounds: &ItemSounds,
+) -> Option<u32> {
+    let group = displays
+        .catalog
+        .get(display_id)
+        .map_or(0, |d| d.group_sounds);
+    sounds.0.kit(group, gesture)
+}
+
 /// Resolve an item's gesture kit through `ItemDisplayInfo` and `ItemGroupSounds` and play it 2D;
 /// a missing link is silent, as in the client.
 fn play_item_gesture(
@@ -145,11 +185,7 @@ fn play_item_gesture(
     out: &mut SoundOutput,
     config: &SoundConfig,
 ) {
-    let group = displays
-        .catalog
-        .get(display_id)
-        .map_or(0, |d| d.group_sounds);
-    let Some(kit) = sounds.0.kit(group, gesture) else {
+    let Some(kit) = item_gesture_kit(display_id, gesture, displays, sounds) else {
         return;
     };
     if let Err(e) = kit::play_kit(
@@ -166,7 +202,7 @@ fn play_item_gesture(
     }
 }
 
-/// The item sound play at its caller's step (`0x4d0090`): `gesture`'s kit of the display's sound
+/// The item sound play at its caller's step (`0x4d0090`, `0x4d0020`): `gesture`'s kit of the display's sound
 /// group, 2D on SFX; a missing link is silent.
 pub(crate) fn play_item_sound(world: &mut World, display_id: u32, gesture: ItemGesture) {
     debug!("sound(ui): item {gesture:?} sound for display {display_id}");
@@ -178,14 +214,15 @@ pub(crate) fn play_item_sound(world: &mut World, display_id: u32, gesture: ItemG
          assets: Option<Res<WorldAssets>>,
          out: Option<NonSendMut<SoundOutput>>,
          config: Option<Res<SoundConfig>>| {
-            let (
-                Some(displays),
-                Some(sounds),
-                Some(mut kits),
-                Some(assets),
-                Some(mut out),
-                Some(config),
-            ) = (displays, sounds, kits, assets, out, config)
+            let (Some(displays), Some(sounds)) = (displays, sounds) else {
+                return;
+            };
+            #[cfg(test)]
+            if let Some(kit) = item_gesture_kit(display_id, gesture, &displays, &sounds) {
+                played::note(format!("item {gesture:?} kit {kit}"));
+            }
+            let (Some(mut kits), Some(assets), Some(mut out), Some(config)) =
+                (kits, assets, out, config)
             else {
                 return;
             };
@@ -197,57 +234,14 @@ pub(crate) fn play_item_sound(world: &mut World, display_id: u32, gesture: ItemG
     );
 }
 
-/// A looted row's pickup sound, written by [`crate::ui_loot::drain_loot`]: the client plays it at
-/// the loot-slot click.
-#[derive(Message, Clone, Copy)]
-pub(crate) struct LootPickupSound {
-    pub(crate) display_id: u32,
-}
-
-/// Play the per-item pickup kit for each looted row; with a catalog missing the queue is dropped.
-fn play_loot_pickup_sounds(
-    mut reqs: MessageReader<LootPickupSound>,
-    displays: Option<Res<ItemDisplays>>,
-    sounds: Option<Res<ItemSounds>>,
-    kits: Option<ResMut<SoundKits>>,
-    assets: Option<Res<WorldAssets>>,
-    mut out: NonSendMut<SoundOutput>,
-    config: Res<SoundConfig>,
-) {
-    if reqs.is_empty() {
-        return;
-    }
-    let (Some(displays), Some(sounds), Some(mut kits), Some(assets)) =
-        (displays, sounds, kits, assets)
-    else {
-        reqs.clear();
-        return;
-    };
-    for req in reqs.read() {
-        play_item_gesture(
-            req.display_id,
-            ItemGesture::Pickup,
-            &displays,
-            &sounds,
-            &mut kits,
-            &assets,
-            &mut out,
-            &config,
-        );
-    }
+/// A taken loot row's pickup sound inside the take (`0x5892df`, `0x58936c`, `0x58907f`).
+pub(crate) fn play_item_pickup(world: &mut World, display_id: u32) {
+    play_item_sound(world, display_id, ItemGesture::Pickup);
 }
 
 /// Registration hook for [`super::SoundPlugin`].
 pub(super) fn plugin(app: &mut App) {
-    app.add_message::<LootPickupSound>()
-        .add_systems(Startup, load_item_sounds.after(AssetSet::Open))
-        .add_systems(
-            Update,
-            // After the drain that writes them, the takes' sounds the same frame (`0x58907f`).
-            play_loot_pickup_sounds
-                .in_set(crate::game_loop::LayerDrain::Idle)
-                .after(crate::ui_loot::drain_loot),
-        );
+    app.add_systems(Startup, load_item_sounds.after(AssetSet::Open));
 }
 
 /// The UI sounds, music verbs and restarts in the order the engine took them, for the tests; per
@@ -256,15 +250,50 @@ pub(super) fn plugin(app: &mut App) {
 pub(crate) mod played {
     thread_local! {
         static LOG: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+        static WIRE: std::cell::RefCell<Option<Wire>> = const { std::cell::RefCell::new(None) };
+    }
+
+    type Wire = crossbeam_channel::Receiver<benilla_session::net::ClientCommand>;
+
+    /// From now on each take also notes how many packets wait on `wire`.
+    pub(crate) fn watch(wire: &Wire) {
+        WIRE.with(|w| *w.borrow_mut() = Some(wire.clone()));
     }
 
     /// Note one take.
     pub(crate) fn note(what: String) {
+        let what = WIRE.with(|w| match w.borrow().as_ref() {
+            Some(wire) => format!("{what} after {}", wire.len()),
+            None => what,
+        });
         LOG.with(|l| l.borrow_mut().push(what));
     }
 
     /// Everything noted since the last take.
     pub(crate) fn take() -> Vec<String> {
         LOG.with(|l| std::mem::take(&mut *l.borrow_mut()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The voice chat chimes play on the cinematics' bus, by name or id, and no other sound does.
+    #[test]
+    fn the_voice_chat_chimes_have_their_own_bus() {
+        let kit = |id, name: &str| benilla_formats::SoundKit {
+            name: name.into(),
+            ..super::super::test_rig::kit(id, 0.0)
+        };
+        let kits = benilla_formats::SoundKitCatalog::from_rows([
+            kit(1, "VoiceChatOn"),
+            kit(2, "VoiceChatOff"),
+            kit(3, "igMainMenuOpen"),
+        ]);
+        let bus = |kit| ui_bus(&kits, &kit).0;
+        assert_eq!([1, 2, 3, 4].map(|id| bus(KitRef::Id(id))), [3, 3, 0, 0]);
+        assert_eq!(bus(KitRef::Name("VoiceChatOff")), 3);
+        assert_eq!(bus(KitRef::Name("missing")), 0);
     }
 }

@@ -5,14 +5,13 @@
 //! The reference projects a decal for an area spell: the picked ground point ± r horizontally and ±
 //! 2.0 vertically, axis-aligned, through the selection ring's ground-decal projector
 //! ([`benilla_world::decal`]). The texture carries the colour, `Spell-Shadow-Acceptable.blp` in
-//! range and `Spell-Shadow-Unacceptable.blp` out of it, under a white vertex colour. The reference
-//! also rotates a GameObject preview model for an object-placement spell (effect `0x51`); that
-//! model is not built.
+//! range and `Spell-Shadow-Unacceptable.blp` out of it, under a white vertex colour.
 //!
 //! The radius is `ground_cast_radius` (the current cast radius, clamped to 20.0), after spell-mod
 //! op 6. Out of range forces it to 0.0, and 0.0 draws at the 1.3888889 default. With no world hit
 //! nothing is drawn: the reference resets its draw state every hover pass ([`ReticleCell`]), and
-//! a point past four times the max range leaves it reset. Over a unit the decal
+//! a point past four times the max range leaves it reset. While a placement preview stands, the
+//! in-range decal gives way to it (`0x4f8a72`-`0x4f8a82`). Over a unit the decal
 //! lands on the ground behind it, since a dest-only word's pick skips the object trace.
 //!
 //! The reference's second pass also projects onto liquid (flags `0x0f0000`); the decal surfaces
@@ -20,10 +19,11 @@
 
 use bevy::prelude::*;
 
-use crate::net::{ObjectStore, SelfPlayer};
 use crate::spell::{ground_cast_radius, SpellTargeting, TargetingWants};
 use crate::target::PickOcclusion;
-use crate::ui_action::Spells;
+use crate::units::entities::PlacementPreview;
+use crate::windows::action::Spells;
+use benilla_session::net::{ObjectStore, SelfPlayer};
 use benilla_world::decal::{DecalFrame, ReceiverStamp, WorldDecal};
 use benilla_world::particles::buffer::EffectVertex;
 use benilla_world::view::WorldCamera;
@@ -147,19 +147,7 @@ pub(super) fn update_reticle(
     } else {
         RETICLE_DEFAULT_RADIUS
     };
-    let frame = DecalFrame {
-        center: point,
-        sin: 0.0,
-        cos: 1.0,
-        min_x: -radius,
-        max_x: radius,
-        min_z: -radius,
-        max_z: radius,
-        min_y: -RETICLE_VERT,
-        max_y: RETICLE_VERT,
-        // Mode 5 (`0x4f8cd3`).
-        down_faces: true,
-    };
+    let frame = reticle_frame(point, radius);
     let key = ReticleKey {
         center: point,
         radius,
@@ -181,9 +169,11 @@ pub(super) fn update_reticle(
     state.shown = !state.verts.is_empty();
 }
 
-/// Whether the draw runs: a projection from this frame's pass, and a cell under 2 (`0x4f9122`).
-fn drawn(state: &ReticleState, cell: ReticleCell) -> bool {
-    cell.draws() && state.shown && !state.verts.is_empty()
+/// Whether the draw runs: a projection from this frame's pass, a cell under 2 (`0x4f9122`), and no
+/// placement preview standing in for the in-range decal (`0x4f8a72`-`0x4f8a82`).
+fn drawn(state: &ReticleState, cell: ReticleCell, preview: bool) -> bool {
+    let replaced = preview && cell == ReticleCell::InRange;
+    cell.draws() && !replaced && state.shown && !state.verts.is_empty()
 }
 
 /// Whether the reticle would be drawn now, as [`push_reticle`] asks it.
@@ -192,6 +182,9 @@ pub(crate) fn drawn_in(world: &World) -> bool {
     drawn(
         world.resource::<ReticleState>(),
         *world.resource::<ReticleCell>(),
+        world
+            .get_resource::<PlacementPreview>()
+            .is_some_and(PlacementPreview::made),
     )
 }
 
@@ -201,6 +194,7 @@ pub(super) fn push_reticle(
     assets: Option<Res<ReticleAssets>>,
     state: Option<Res<ReticleState>>,
     cell: Option<Res<ReticleCell>>,
+    preview: Option<Res<PlacementPreview>>,
     cam: Query<Entity, With<WorldCamera>>,
     mut draw: benilla_world::particles::buffer::WorldEffectDraw,
 ) {
@@ -210,7 +204,12 @@ pub(super) fn push_reticle(
     let Ok(cam) = cam.single() else { return };
     // The cell is read at the draw (`0x4f9122`): the exit's store behind this frame's pass
     // (`0x4f5c67`) draws nothing.
-    if !drawn(&state, cell.as_deref().copied().unwrap_or_default()) {
+    let preview = preview.is_some_and(|p| p.made());
+    if !drawn(
+        &state,
+        cell.as_deref().copied().unwrap_or_default(),
+        preview,
+    ) {
         return;
     }
     let texture = if state.acceptable {
@@ -234,16 +233,42 @@ pub(super) fn push_reticle(
     batch.tris();
 }
 
+/// The reticle's box about `point`, `radius` to each side and [`RETICLE_VERT`] up and down.
+fn reticle_frame(point: Vec3, radius: f32) -> DecalFrame {
+    DecalFrame {
+        center: point,
+        sin: 0.0,
+        cos: 1.0,
+        min_x: -radius,
+        max_x: radius,
+        min_z: -radius,
+        max_z: radius,
+        min_y: -RETICLE_VERT,
+        max_y: RETICLE_VERT,
+        // Mode 5 (`0x4f8cd3`).
+        down_faces: true,
+        // And bit 0: the lifts in a building take it too.
+        lifts: true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::spell::CastCommit;
-    use avian3d::prelude::Collider;
-    use benilla_world::collision::GroundDecalSurface;
-    use benilla_world::decal::PosedDecalSurface;
+    use benilla_world::terrain_stream::FacetMap;
     use bevy::ecs::system::RunSystemOnce;
 
-    /// The reference's second guard, the wants-location test. The ground is a real trimesh, so a
+    /// The reticle's mode is 5 (`0x4f8cd3`), bit 0 with it: it lands on the lifts in a building
+    /// (`0x7e35f6`) and on faces that point down.
+    #[test]
+    fn the_reticle_lands_on_lifts() {
+        let frame = reticle_frame(Vec3::ZERO, 2.0);
+        assert!(frame.lifts);
+        assert!(frame.down_faces);
+    }
+
+    /// The reference's second guard, the wants-location test. The ground is there, so a
     /// DEST word draws and "nothing drawn" is a verdict, not an empty scene.
     #[test]
     fn only_a_location_word_draws_a_decal() {
@@ -277,6 +302,37 @@ mod tests {
         );
     }
 
+    /// A made placement preview takes the in-range decal's place and leaves the out-of-range one
+    /// (`0x4f8a72`-`0x4f8a82`).
+    #[test]
+    fn a_placement_preview_replaces_the_in_range_decal_alone() {
+        let state = ReticleState {
+            verts: vec![EffectVertex {
+                pos: [0.0; 3],
+                uv: [0.0; 2],
+                color: [1.0; 4],
+            }],
+            shown: true,
+            ..Default::default()
+        };
+        assert!(super::drawn(&state, ReticleCell::InRange, false));
+        assert!(!super::drawn(&state, ReticleCell::InRange, true));
+        assert!(super::drawn(&state, ReticleCell::OutOfRange, true));
+    }
+
+    /// The terrain track leaves the placement preview its point and range answer (`0x4f66c0`), and
+    /// a pass that runs no track leaves none.
+    #[test]
+    fn the_terrain_track_publishes_its_point_and_verdict() {
+        let mut world = scene(0x0040);
+        world.init_resource::<crate::spell::GroundTrack>();
+        let track = |world: &World| world.resource::<crate::spell::GroundTrack>().0;
+        pass(&mut world, true);
+        assert_eq!(track(&world), Some((Vec3::ZERO, true)));
+        pass(&mut world, false);
+        assert_eq!(track(&world), None, "the focus off the world frame");
+    }
+
     /// The cell's three states at the draw (`0x4f9122`): 0 the acceptable decal (`0x4f67e7`), 1
     /// the unacceptable one (`0x4f67c9`), 3 nothing, which is the far answer's store (`0x4f67bd`).
     #[test]
@@ -293,6 +349,30 @@ mod tests {
         assert_eq!(with(ReticleCell::InRange), (true, true));
         assert_eq!(with(ReticleCell::OutOfRange), (true, false));
         assert!(!with(ReticleCell::NotDrawn).0, "far: no decal");
+    }
+
+    /// The reticle's texture lies mirrored from above: its `u` grows to the west and its `v` to the
+    /// south (`0x7e2eb0`), with no turn of the caller's (`0x4f8cda`), in range and out of it.
+    #[test]
+    fn the_reticles_texture_lies_mirrored_from_above() {
+        let mut world = scene(0x0040);
+        for cell in [ReticleCell::InRange, ReticleCell::OutOfRange] {
+            *world.resource_mut::<ReticleCell>() = cell;
+            world.run_system_once(update_reticle).unwrap();
+            let verts = &world.resource::<ReticleState>().verts;
+            let r = RETICLE_DEFAULT_RADIUS;
+            // North is -z and west is -x.
+            for (x, z, want, corner) in [
+                (-r, -r, [1.0, 0.0], "north-west"),
+                (r, -r, [0.0, 0.0], "north-east"),
+                (-r, r, [1.0, 1.0], "south-west"),
+                (r, r, [0.0, 1.0], "south-east"),
+            ] {
+                let at = |v: &&EffectVertex| (v.pos[0] - x).hypot(v.pos[2] - z) < 1e-3;
+                let uv = verts.iter().find(at).expect(corner).uv;
+                assert_eq!(uv.map(f32::round), want, "{corner}, {cell:?}");
+            }
+        }
     }
 
     /// The world frame's exit stores 3 behind the pass that lowered the cell (`0x4f5c67`), and the
@@ -346,22 +426,14 @@ mod tests {
     fn a_gameobjects_world_model_takes_the_reticle() {
         let mut world = scene(0x0040);
         // The deck, 40 square and 10 above the terrain; the pointer on it, 5 from its edge.
-        let q = 20.0;
+        const DECK: u64 = 1;
+        const SHIP: u64 = 2;
+        let put = |world: &mut World, guid: u64, x: f32, y: f32, shown: bool| {
+            let mut map = world.resource_mut::<FacetMap>();
+            map.put_deck(guid, 20.0, Transform::from_xyz(x, y, 0.0), shown);
+        };
         let at = Vec3::new(15.0, 10.0, 0.0);
-        let deck = world
-            .spawn((
-                PosedDecalSurface(Collider::trimesh(
-                    vec![
-                        Vec3::new(-q, 0.0, -q),
-                        Vec3::new(q, 0.0, -q),
-                        Vec3::new(q, 0.0, q),
-                        Vec3::new(-q, 0.0, q),
-                    ],
-                    vec![[0, 2, 1], [0, 3, 2]],
-                )),
-                Transform::from_xyz(0.0, 10.0, 0.0),
-            ))
-            .id();
+        put(&mut world, DECK, 0.0, 10.0, true);
         world.resource_mut::<PickOcclusion>().object_ground = Some(crate::target::ObjectGround {
             point: at,
             deck: None,
@@ -383,43 +455,41 @@ mod tests {
         assert_eq!(state, (ReticleCell::InRange, true));
         assert!((right - (at.x + RETICLE_DEFAULT_RADIUS)).abs() < 1e-3);
         // Its edge now runs under the pointer.
-        world.get_mut::<Transform>(deck).unwrap().translation.x = -5.0;
+        put(&mut world, DECK, -5.0, 10.0, true);
         let (state, right) = layer_update(&mut world);
         assert_eq!(state, (ReticleCell::InRange, true));
         assert!((right - at.x).abs() < 1e-3, "{right}");
         // A pose written again with the same value draws the same reticle, once.
         let verts = world.resource::<ReticleState>().verts.len();
-        world.get_mut::<Transform>(deck).unwrap().set_changed();
+        put(&mut world, DECK, -5.0, 10.0, true);
         assert_eq!(layer_update(&mut world), (state, right));
         assert_eq!(world.resource::<ReticleState>().verts.len(), verts);
         // A ship that sails elsewhere leaves the projection as it is: a mark in the cached
         // triangles stays until a new one takes it away.
-        let ship = PosedDecalSurface(world.get::<PosedDecalSurface>(deck).unwrap().0.clone());
-        let ship = world
-            .spawn((ship, Transform::from_xyz(300.0, 0.0, 0.0)))
-            .id();
+        put(&mut world, SHIP, 300.0, 0.0, true);
         world.resource_mut::<ReticleState>().verts[0].uv = [9.0; 2];
         let marked = |world: &mut World| {
             layer_update(world);
             world.resource::<ReticleState>().verts[0].uv == [9.0; 2]
         };
         for x in [280.0, 100.0] {
-            world.get_mut::<Transform>(ship).unwrap().translation.x = x;
+            put(&mut world, SHIP, x, 0.0, true);
             assert!(marked(&mut world), "a ship {x} yards off");
         }
-        *world.get_mut::<Transform>(ship).unwrap() = Transform::from_xyz(0.0, 10.0, 0.0);
+        put(&mut world, SHIP, 0.0, 10.0, true);
         assert!(!marked(&mut world), "the ship under the pointer");
-        world.despawn(ship);
-        // The deck gone from under the pointer, then back, then hidden, shown and despawned.
-        world.get_mut::<Transform>(deck).unwrap().translation.x = 200.0;
-        assert!(!layer_update(&mut world).0 .1);
-        world.get_mut::<Transform>(deck).unwrap().translation.x = 0.0;
-        assert!(layer_update(&mut world).0 .1);
-        world.entity_mut(deck).insert(Visibility::Hidden);
-        assert!(!layer_update(&mut world).0 .1);
-        world.entity_mut(deck).insert(Visibility::Inherited);
-        assert!(layer_update(&mut world).0 .1);
-        world.despawn(deck);
+        world.resource_mut::<FacetMap>().take_object(SHIP);
+        // The deck gone from under the pointer, then back, then hidden, shown and gone for good.
+        for (x, shown, takes) in [
+            (200.0, true, false),
+            (0.0, true, true),
+            (0.0, false, false),
+            (0.0, true, true),
+        ] {
+            put(&mut world, DECK, x, 10.0, shown);
+            assert_eq!(layer_update(&mut world).0 .1, takes, "{x} {shown}");
+        }
+        world.resource_mut::<FacetMap>().take_object(DECK);
         assert!(!layer_update(&mut world).0 .1);
 
         world
@@ -434,17 +504,12 @@ mod tests {
     #[test]
     fn the_reticle_lands_on_a_face_that_points_down() {
         let mut world = scene(0x0040);
-        world.spawn((
-            GroundDecalSurface,
-            Collider::trimesh(
-                vec![
-                    Vec3::new(-9.0, 1.0, -9.0),
-                    Vec3::new(9.0, 1.0, -9.0),
-                    Vec3::new(0.0, 1.0, 9.0),
-                ],
-                vec![[0, 1, 2]],
-            ),
-        ));
+        let ceiling = [
+            Vec3::new(-9.0, 1.0, -9.0),
+            Vec3::new(9.0, 1.0, -9.0),
+            Vec3::new(0.0, 1.0, 9.0),
+        ];
+        world.resource_mut::<FacetMap>().add_faces(&[ceiling], 0x20);
         assert!(pass(&mut world, true));
         let verts = &world.resource::<ReticleState>().verts;
         for height in [0.0, 1.0] {
@@ -481,10 +546,10 @@ mod tests {
         world.init_resource::<crate::spell::SpellModifiers>();
         world.init_resource::<crate::target::Hovered>();
         world.init_resource::<crate::target::HoveredObject>();
-        world.init_resource::<crate::go_templates::GameObjectTemplates>();
+        world.init_resource::<crate::game_world::go_templates::GameObjectTemplates>();
         world.init_resource::<crate::items::Items>();
-        world.init_resource::<crate::net::GuidIndex>();
-        world.insert_resource(crate::net::Reputations(Vec::new(), Vec::new()));
+        world.init_resource::<benilla_session::net::GuidIndex>();
+        world.insert_resource(benilla_session::net::Reputations::default());
         world.spawn((SelfPlayer, Transform::default()));
         world.insert_resource(PickOcclusion {
             distance: 10.0,
@@ -494,21 +559,10 @@ mod tests {
         world
             .resource_mut::<SpellTargeting>()
             .enter(2120, CastCommit::Spell, word);
-        // A flat 100×100 yd quad at y = 0 in world space (the marked colliders' identity-pose
-        // contract), inside the ±2.0 slab and wider than any radius.
-        let q = 50.0;
-        world.spawn((
-            GroundDecalSurface,
-            Collider::trimesh(
-                vec![
-                    Vec3::new(-q, 0.0, -q),
-                    Vec3::new(q, 0.0, -q),
-                    Vec3::new(q, 0.0, q),
-                    Vec3::new(-q, 0.0, q),
-                ],
-                vec![[0, 2, 1], [0, 3, 2]],
-            ),
-        ));
+        // Level ground 100 yards square at y 0, inside the ±2.0 slab and wider than any radius.
+        let mut map = FacetMap::default();
+        map.add_floor(Vec3::ZERO, 50.0);
+        world.insert_resource(map);
         world
     }
 }

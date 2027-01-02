@@ -12,10 +12,12 @@
 use benilla_assets::coords::wow_to_bevy;
 use benilla_formats::GroundQuad;
 use bevy::camera::primitives::{Frustum, Sphere};
-use bevy::math::Affine3A;
+use bevy::math::bounding::{Aabb3d, BoundingVolume};
+use bevy::math::{Affine3A, Vec3A};
 use bevy::prelude::*;
 
 use crate::decal::{DecalFrame, GroundPatch, ReceiverStamp, Receivers, WorldDecal};
+use crate::doodad_anim::{FxTint, SeqHosts};
 use crate::particles::buffer::{
     EffectBlend, EffectDrawSpec, EffectFog, EffectQuads, EffectVertex, GroundMapDraw, MapVertex,
     MAP_TEXELS,
@@ -37,10 +39,8 @@ pub(crate) struct GroundFxDecal {
     blend: EffectBlend,
     /// The part's fog policy (from the shared material's baked marker bits).
     fog: EffectFog,
-    /// The part's M2Color RGB loop and its attach-time origin, sampled into the tint at push time.
-    rgb_anim: Option<(std::sync::Arc<benilla_formats::RgbAnim>, f32)>,
     /// The static M2Color tint ([`GroundQuad::tint`]) the mesh path bakes into vertex colours;
-    /// white whenever [`Self::rgb_anim`] is `Some`, so the two never double-apply.
+    /// white whenever the decal has a [`FxTint`], so the two never double-apply.
     tint: [f32; 3],
     /// The cached projection (world-space effect triangles, white × the vertical-fade alpha).
     cache: Vec<EffectVertex>,
@@ -54,7 +54,8 @@ pub(crate) struct GroundFxDecal {
     center: Vec3,
 }
 
-/// Spawns one ground-quad decal; the caller inserts the part's `MatAnim`, its push-time alpha.
+/// Spawns one ground-quad decal; the caller inserts the part's `MatAnim`, its push-time alpha, and
+/// its [`FxTint`], its push-time colour.
 pub fn spawn_ground_fx_decal(
     commands: &mut Commands,
     texture: Handle<Image>,
@@ -62,7 +63,6 @@ pub fn spawn_ground_fx_decal(
     blend: benilla_formats::ModelBlend,
     additive: bool,
     fog_policy_bits: u32,
-    rgb_anim: Option<(std::sync::Arc<benilla_formats::RgbAnim>, f32)>,
     quad: &GroundQuad,
     joint: Entity,
     ibp: Mat4,
@@ -90,7 +90,6 @@ pub fn spawn_ground_fx_decal(
             texture,
             blend,
             fog,
-            rgb_anim,
             tint: quad.tint,
             cache: Vec::new(),
             patch: GroundPatch::default(),
@@ -141,6 +140,8 @@ fn fit_frame(corners: &[Vec3; 4]) -> Option<DecalFrame> {
         max_y: vert,
         // Mode 0 or 2 (`0x77f52c`).
         down_faces: false,
+        // Mode 0 or 2: no lift takes them.
+        lifts: false,
     })
 }
 
@@ -166,7 +167,9 @@ pub(crate) fn update_ground_fx_decals(
         Entity,
         &mut GroundFxDecal,
         Option<&crate::doodad_anim::MatAnim>,
+        Option<&FxTint>,
     )>,
+    hosts: SeqHosts,
 ) {
     let Ok((cam, frustum)) = cam.single() else {
         return;
@@ -174,7 +177,7 @@ pub(crate) fn update_ground_fx_decals(
     let now = time.elapsed_secs();
     let mut receivers = None;
     posed.clear();
-    for (entity, decal, mat_anim) in &decals {
+    for (entity, decal, mat_anim, fx_tint) in &decals {
         let Ok(joint) = joints.get(decal.joint) else {
             commands.entity(entity).despawn();
             continue;
@@ -186,12 +189,7 @@ pub(crate) fn update_ground_fx_decals(
         }
         let pose = joint.affine() * Affine3A::from_mat4(decal.ibp);
         let corners = decal.corners.map(|c| pose.transform_point3(c));
-        // The static tint times the RGB loop; only one is ever non-white.
-        let loop_tint = decal
-            .rgb_anim
-            .as_ref()
-            .map_or([1.0, 1.0, 1.0], |(anim, origin)| anim.sample(now - origin));
-        let [r, g, b] = std::array::from_fn(|i| decal.tint[i] * loop_tint[i]);
+        let [r, g, b] = fx_tint.map_or(decal.tint, |t| t.sample(now, &hosts));
         posed.push(Posed {
             entity,
             corners,
@@ -220,7 +218,7 @@ pub(crate) fn update_ground_fx_decals(
         ..
     } in posed.drain(..).filter(|p| !p.mapped)
     {
-        let Ok((_, mut decal, _)) = decals.get_mut(entity) else {
+        let Ok((_, mut decal, ..)) = decals.get_mut(entity) else {
             continue;
         };
         // Out of view it keeps its stale cache, and the compare below re-projects it on return.
@@ -342,7 +340,7 @@ impl Sheet {
     /// The low and high corners in x and z of the ground it can reach.
     fn rect(&self) -> (Vec2, Vec2) {
         let b = self.frame.gather_aabb();
-        (Vec2::new(b.mins.x, b.mins.z), Vec2::new(b.maxs.x, b.maxs.z))
+        (Vec2::new(b.min.x, b.min.z), Vec2::new(b.max.x, b.max.z))
     }
 }
 
@@ -521,14 +519,13 @@ fn map_clusters(
             }
         }
         let (min, max) = (cluster.min, cluster.min + cluster.side);
-        let need = avian3d::parry::bounding_volume::Aabb::new(
-            Vec3::new(min.x, heights.0, min.y),
-            Vec3::new(max.x, heights.1, max.y),
-        );
-        let center = (need.mins + need.maxs) * 0.5;
+        let need = Aabb3d {
+            min: Vec3A::new(min.x, heights.0, min.y),
+            max: Vec3A::new(max.x, heights.1, max.y),
+        };
         let sphere = Sphere {
-            center: center.into(),
-            radius: need.half_extents().length(),
+            center: need.center(),
+            radius: need.half_size().length(),
         };
         if !frustum.intersects_sphere(&sphere, false) {
             continue;
@@ -582,7 +579,7 @@ fn map_clusters(
                 blend: EffectBlend::Add,
                 fog: cluster.fog,
                 lighting: super::particles::buffer::EffectLighting::None,
-                anchor: center,
+                anchor: need.center().into(),
                 bias: crate::sky_order::Rung::GROUND_FX,
                 sort: None,
                 raster_bias: crate::sky_order::Rung::DECAL_RASTER,
@@ -597,7 +594,7 @@ fn map_clusters(
     }
 }
 
-/// Runs the placement pass in `BillboardPlace`, after transform propagation so joints carry this
+/// Runs the placement pass in `BillboardPlace`, after the animate so bones carry this
 /// frame's pose, and after `begin_effect_frame` clears the stream it pushes into.
 pub fn plugin(app: &mut App) {
     app.add_systems(
@@ -611,8 +608,26 @@ pub fn plugin(app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::collision::GroundDecalSurface;
-    use avian3d::prelude::Collider;
+    use crate::terrain_stream::FacetMap;
+
+    /// The guids of the decks that the tests stand in the map.
+    const NEAR: u64 = 1;
+    const SHIP: u64 = 2;
+
+    /// The ground effects have mode 0 or 2 (`0x77f525`-`0x77f52c`), never bit 0: they stay off the
+    /// lifts.
+    #[test]
+    fn the_ground_effects_stay_off_lifts() {
+        let corners = [
+            Vec3::new(-1.0, 0.0, -1.0),
+            Vec3::new(1.0, 0.0, -1.0),
+            Vec3::new(-1.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 1.0),
+        ];
+        let frame = fit_frame(&corners).expect("a frame");
+        assert!(!frame.lifts);
+        assert!(!frame.down_faces);
+    }
 
     #[test]
     fn fitted_frame_matches_posed_rect() {
@@ -703,22 +718,15 @@ mod tests {
         }
     }
 
-    /// A GameObject's deck, 40 yd square and facing up.
-    fn deck(x: f32, y: f32) -> impl Bundle {
-        let faces = Collider::trimesh(
-            vec![
-                Vec3::new(-20.0, 0.0, -20.0),
-                Vec3::new(20.0, 0.0, -20.0),
-                Vec3::new(20.0, 0.0, 20.0),
-                Vec3::new(-20.0, 0.0, 20.0),
-            ],
-            vec![[0, 2, 1], [0, 3, 2]],
-        );
-        (
-            crate::decal::PosedDecalSurface(faces),
-            Transform::from_xyz(x, y, 0.0),
-            Visibility::Inherited,
-        )
+    /// Stands a GameObject's deck, 40 yd square and facing up, or moves it there.
+    fn put_deck(world: &mut World, guid: u64, x: f32, y: f32, shown: bool) {
+        let pose = Transform::from_xyz(x, y, 0.0);
+        let mut map = world.get_resource_or_init::<FacetMap>();
+        map.put_deck(guid, 20.0, pose, shown);
+    }
+
+    fn take_deck(world: &mut World, guid: u64) {
+        world.resource_mut::<FacetMap>().take_object(guid);
     }
 
     /// A ground effect lies on a GameObject's world model (`0x7a6997`), not on a hidden one
@@ -749,7 +757,6 @@ mod tests {
             benilla_formats::ModelBlend::Blend,
             false,
             0,
-            None,
             &quad,
             joint,
             Mat4::IDENTITY,
@@ -769,13 +776,13 @@ mod tests {
             at
         };
         assert!(heights(&mut world).is_empty(), "no ground");
-        let ship = world.spawn(deck(0.0, 0.5)).id();
+        put_deck(&mut world, SHIP, 0.0, 0.5, true);
         assert_eq!(heights(&mut world), [0.5], "arrived");
-        world.get_mut::<Transform>(ship).unwrap().translation.y = 0.25;
+        put_deck(&mut world, SHIP, 0.0, 0.25, true);
         assert_eq!(heights(&mut world), [0.25], "moved");
-        *world.get_mut::<Visibility>(ship).unwrap() = Visibility::Hidden;
+        put_deck(&mut world, SHIP, 0.0, 0.25, false);
         assert!(heights(&mut world).is_empty(), "hidden");
-        *world.get_mut::<Visibility>(ship).unwrap() = Visibility::Inherited;
+        put_deck(&mut world, SHIP, 0.0, 0.25, true);
         assert_eq!(heights(&mut world), [0.25], "shown again");
 
         // A mark in the cached triangles, which a new projection takes away.
@@ -784,15 +791,14 @@ mod tests {
             draw(world);
             world.get::<GroundFxDecal>(effect).unwrap().cache[0].uv == [9.0; 2]
         };
-        let other = world.spawn(deck(300.0, 0.0)).id();
-        for x in [280.0, 100.0] {
-            world.get_mut::<Transform>(other).unwrap().translation.x = x;
+        for x in [300.0, 280.0, 100.0] {
+            put_deck(&mut world, NEAR, x, 0.0, true);
             assert!(marked(&mut world), "a ship {x} yards off");
         }
-        world.get_mut::<Transform>(other).unwrap().translation.x = 15.0;
+        put_deck(&mut world, NEAR, 15.0, 0.0, true);
         assert!(!marked(&mut world), "the ship under the effect");
-        world.despawn(other);
-        world.despawn(ship);
+        take_deck(&mut world, NEAR);
+        take_deck(&mut world, SHIP);
         assert!(heights(&mut world).is_empty(), "left");
     }
 
@@ -802,8 +808,8 @@ mod tests {
     fn a_shared_map_follows_a_deck_under_its_sheets() {
         use bevy::ecs::system::SystemState;
         let mut world = World::new();
-        let near = world.spawn(deck(0.0, 0.5)).id();
-        let ship = world.spawn(deck(300.0, 0.0)).id();
+        put_deck(&mut world, NEAR, 0.0, 0.5, true);
+        put_deck(&mut world, SHIP, 300.0, 0.0, true);
         let mut state: SystemState<WorldDecal> = SystemState::new(&mut world);
         let mut clusters = Vec::new();
         let mut draw = |world: &World, clusters: &mut Vec<Cluster>| {
@@ -828,14 +834,14 @@ mod tests {
             at
         };
         assert_eq!(draw(&world, &mut clusters), [0.5]);
-        world.get_mut::<Transform>(near).unwrap().translation.y = 0.25;
+        put_deck(&mut world, NEAR, 0.0, 0.25, true);
         assert_eq!(draw(&world, &mut clusters), [0.25], "moved");
         // A mark in the kept ground, which a new gather takes away.
         clusters[0].tris[0].0[0].color[1] = 9.0;
-        world.get_mut::<Transform>(ship).unwrap().translation.x = 200.0;
+        put_deck(&mut world, SHIP, 200.0, 0.0, true);
         assert_eq!(draw(&world, &mut clusters), [0.25]);
         assert_eq!(clusters[0].tris[0].0[0].color[1], 9.0, "the ship elsewhere");
-        world.entity_mut(near).insert(Visibility::Hidden);
+        put_deck(&mut world, NEAR, 0.0, 0.25, false);
         assert!(draw(&world, &mut clusters).is_empty(), "hidden");
     }
 
@@ -844,17 +850,17 @@ mod tests {
     #[test]
     fn overlapping_sheets_share_a_map() {
         use bevy::ecs::system::SystemState;
-        let (mut verts, mut faces) = (Vec::new(), Vec::new());
-        for z in -60..60 {
-            for x in -60..60 {
-                let i = verts.len() as u32;
+        let mut faces = Vec::new();
+        for z in -40..40 {
+            for x in -40..40 {
                 let at = |x: i32, z: i32| Vec3::new(x as f32 * 4.0, 0.0, z as f32 * 4.0);
-                verts.extend([at(x, z), at(x, z + 1), at(x + 1, z)]);
-                faces.push([i, i + 1, i + 2]);
+                faces.push([at(x, z), at(x, z + 1), at(x + 1, z)]);
             }
         }
         let mut world = World::new();
-        world.spawn((Collider::trimesh(verts, faces), GroundDecalSurface));
+        world
+            .get_resource_or_init::<FacetMap>()
+            .add_faces(&faces, 0x20);
         let mut state: SystemState<WorldDecal> = SystemState::new(&mut world);
         let ground = state.get(&world);
         let mut posed: Vec<Posed> = (0..8)

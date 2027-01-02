@@ -3,7 +3,7 @@
 //   out  = lerp(screen, blur, z) + w · blur²
 // `w` is the zone's LightParams glow weight, `z` the drunk or underwater haze mix. Tap offsets
 // count source texels from texel-centre UVs, with no half-texel shift. The math runs on gamma
-// bytes, and every scene read clamps to 1.0 because the float target does not saturate.
+// bytes out of an 8-bit target, as the reference's does.
 
 #import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput
 
@@ -24,6 +24,12 @@ struct FfxCombine {
 @group(0) @binding(5) var wave_samp: sampler;
 
 
+
+// The black about a world drawn in part of its target (`0x4f8f7e`).
+@fragment
+fn fs_surround() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+}
 
 // Box4, full → ¼: four bilinear taps over a 4×4 footprint, each clamped to 1.0 like
 // the reference's byte target; an unclamped super-white would square into a hard glow disc.
@@ -96,7 +102,7 @@ fn combine_body(uv: vec2<f32>, frag_coord: vec2<f32>) -> vec4<f32> {
     let bg = max(textureSample(blur_tex, in_samp, uv).rgb, vec3<f32>(0.0));
     // Scene alpha passes through; only the transparent-clear create booth reads it.
     if ffx.lane.y > 0.0 {
-        // FFXDeath replaces the glow while a ghost, unhazed (one pass slot). The
+        // FFXDeath (`0x7e87b0`) replaces the glow while a ghost, unhazed (one pass slot). The
         // 0.144 blue weight is as shipped; the tint is packed.
         let glowed = sg + ffx.lane.x * bg * bg;
         let luma = clamp(dot(glowed, vec3<f32>(0.299, 0.587, 0.144)), 0.0, 1.0);

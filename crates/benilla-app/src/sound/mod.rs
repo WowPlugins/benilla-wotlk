@@ -3,11 +3,13 @@
 
 use bevy::prelude::*;
 
-use crate::net::Embodied;
 use crate::player::{head_height, CameraPivot, Player};
+use benilla_session::net::Embodied;
 use benilla_world::view::WorldCamera;
 
+mod advanced;
 mod anim_events;
+mod chunk_sound;
 mod cinematic;
 mod combat;
 mod creature;
@@ -17,6 +19,7 @@ mod emitter_pool;
 mod emote;
 pub(crate) mod engine;
 pub(crate) mod footsteps;
+mod form;
 mod gameobject;
 mod glue;
 mod greeting;
@@ -31,7 +34,6 @@ mod missile;
 mod mix_tap;
 // Crate-visible for the movie player, which streams its sound through it.
 pub(crate) mod mixer;
-mod money;
 mod mount;
 mod net;
 mod object_effect;
@@ -41,27 +43,44 @@ pub(crate) mod probe;
 mod reverb;
 mod sheathe;
 mod spell;
+#[cfg(test)]
+mod test_rig;
 pub(crate) mod ui;
 mod vocal;
 mod water;
-mod weather;
 pub(crate) mod zone;
+#[cfg(test)]
+pub(crate) use creature::UnitVoicesEnd;
+pub(crate) use creature::{stop_voices, DeathSound};
+pub(crate) mod zone_slots;
 pub(crate) use emote::EmoteSounds;
+pub(crate) use form::form_moved;
 /// First-play kit decodes so far, for the probe's tail line.
 pub(crate) fn kit_decodes() -> u32 {
     kit::DECODES.load(std::sync::atomic::Ordering::Relaxed)
 }
+pub(crate) use emote::TextEmoteSound;
 pub(crate) use glue::{run_request as glue_music, GlueMusicRequest};
 #[cfg(test)]
 pub(crate) use glue::{test_rig as glue_music_rig, test_taken as glue_music_taken};
-pub(crate) use greeting::NpcGreetingRequest;
+pub(crate) use greeting::{play_window_greeting, NpcGreetingRequest};
 pub(crate) use kit::SoundKits;
 #[cfg(test)]
 pub(crate) use liquid_loop::liquid_loop_kit;
 pub(crate) use mixer::Mixer;
 #[cfg(test)]
 pub(crate) use spell::LoopRig;
-pub(crate) use ui::{play_item_sound, LootPickupSound};
+pub(crate) use ui::{play_item_pickup, play_item_sound};
+pub(crate) use water::{LineCrossings, SplashLine};
+pub(crate) use zone::clear_for_new_world;
+
+/// The sound half of the game's destroy: the zone sounds' shutdown (`0x4c9bf0`), then every sound's
+/// stop (`0x406650`).
+pub(crate) fn end_game(world: &mut World) {
+    zone::leave_world(world);
+    reverb::leave_world(world);
+    kit::stop_all_channels(world);
+}
 pub(crate) use zone::AreaSounds;
 pub(crate) use zone::ExplorationSounds;
 
@@ -70,7 +89,7 @@ pub(crate) use zone::ExplorationSounds;
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct SoundPlays;
 
-/// The ambient emitters' pump, which moves its sounds to their sources after the plays.
+/// The pump of the placed models' loops and the map's own sounds, after the plays.
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct EmitterPump;
 
@@ -113,9 +132,7 @@ pub(crate) struct SoundConfig {
     /// `Sound_EnableReverb` (default "0", `0x4d125b`): gates both the zone preset and the
     /// per-channel wet send. Read by [`reverb::zone_reverb`].
     pub reverb: bool,
-    /// Not a CVar: set while the loading cover is up ([`feed_world_hold`]). No new sound starts,
-    /// since the reference blocks on its world load; sounds already playing, the zone's music and
-    /// ambience included, play on as the reference's do (`0x40ab70` stops none).
+    /// Not a CVar: set while the loading cover is up: no new sound is heard, an effect's waits for the drop, and those playing go on (`0x40ab70`).
     pub world_hold: bool,
     /// Not a CVar: the cinematic-in-progress flag `0xbd07fc` ([`feed_music_suppression`]), set at
     /// the start (`0x528bd6`) and cleared at the end after its world wait (`0x51d8d7`). No zone
@@ -137,6 +154,12 @@ pub(crate) struct SoundConfig {
     /// `Sound_EnableEmoteSounds` (default "1", `0x4d17e5`): gates the received text-emote voice
     /// line before the kit is fetched (`0x747018`) and the `$CSD` voice (`0x746dc5`).
     pub emote_sounds: bool,
+    /// `Sound_EnableArmorFoleySoundForSelf` (default "1", `0x4d1823`): our own step's armor foley
+    /// (`0x763457`).
+    pub foley_self: bool,
+    /// `Sound_EnableArmorFoleySoundForOthers` (default "1", `0x4d1846`): every other unit's
+    /// (`0x76347b`, `0x7464d0`).
+    pub foley_others: bool,
     /// `Sound_EnablePetSounds` (default "1"): off, a unit with a pet number makes no aggro, order or
     /// attack bark and no `$CSD` voice (`0x7474b0`, `0x746e08`).
     pub pet_sounds: bool,
@@ -195,6 +218,8 @@ impl Default for SoundConfig {
             // The reference's registered defaults: "1", "1", "0".
             listener_at_character: true,
             emote_sounds: true,
+            foley_self: true,
+            foley_others: true,
             pet_sounds: true,
             zone_music_no_delay: false,
         }
@@ -202,19 +227,28 @@ impl Default for SoundConfig {
 }
 
 /// Copy the loading cover into [`SoundConfig::world_hold`] in `PreUpdate`, before every trigger.
-/// The one-frame lag behind the raise is what keeps the enter-world click audible. The falling edge
-/// is the screen's drop, which stops the soundscape (`0x409550`) ahead of the frame's own plays.
+/// The one-frame lag behind the raise is what keeps the enter-world click audible.
 fn feed_world_hold(
     mut config: ResMut<SoundConfig>,
-    screen: Res<crate::loading_screen::LoadingScreen>,
-    zone: Option<NonSendMut<zone::ZoneAudio>>,
+    screen: Res<crate::glue::loading_screen::LoadingScreen>,
+    zone: Option<NonSendMut<crate::sound::zone::ZoneAudio>>,
+    slots: Option<ResMut<crate::sound::zone_slots::ZoneSoundSlots>>,
     time: Res<Time>,
+    movie: Option<Res<crate::windows::movie::MoviePlaying>>,
 ) {
     let hold = screen.covering();
     if config.world_hold != hold {
         config.world_hold = hold;
-        if let Some(mut zone) = zone.filter(|_| !hold) {
-            zone::stop_at_screen_drop(&mut zone, time.elapsed_secs_f64());
+        if !hold {
+            // The screen's drop (`0x409550`) stops the old sounds ahead of the frame's own plays.
+            if let (Some(mut zone), Some(mut slots)) = (zone, slots) {
+                let cx = crate::sound::zone_slots::music_context(
+                    time.elapsed_secs_f64(),
+                    Some(&*config),
+                    movie.as_deref(),
+                );
+                crate::sound::zone::on_screen_drop(&mut zone, &mut slots, cx);
+            }
         }
     }
 }
@@ -246,12 +280,12 @@ fn apply_focus_gate(
 /// (and consumes the zone's intro fanfare) on the cinematic's first frame.
 fn feed_music_suppression(
     mut config: ResMut<SoundConfig>,
-    cinematic: Option<Res<crate::cinematic::Cinematic>>,
+    cinematic: Option<Res<crate::game_world::cinematic::Cinematic>>,
 ) {
     let cine = cinematic.as_deref();
-    let in_progress = cine.is_some_and(crate::cinematic::Cinematic::in_progress);
+    let in_progress = cine.is_some_and(crate::game_world::cinematic::Cinematic::in_progress);
     let shot = cine
-        .and_then(crate::cinematic::Cinematic::playing_shot)
+        .and_then(crate::game_world::cinematic::Cinematic::playing_shot)
         .map(|(run, index, _)| (run, index));
     if config.music_suppressed != in_progress {
         config.music_suppressed = in_progress;
@@ -281,6 +315,8 @@ pub(crate) struct SoundOutput {
     pub(crate) mixer: Option<Mixer>,
     /// Live kit channels, pumped by [`kit::pump_channels`].
     pub(crate) channels: Vec<kit::ActiveChannel>,
+    /// The kits playing through an advanced row ([`advanced`]).
+    pub(crate) advanced: advanced::AdvancedSounds,
     /// The `$WOW_SOUND_PROBE` recorder, here so the kit player can stamp every play.
     pub(crate) probe: Option<probe::Probe>,
     /// Live stream voices, rewritten each frame by their owners ([`zone`], [`glue`],
@@ -309,7 +345,7 @@ impl SoundOutput {
     /// loop its kit's louder copies silence is not counted: the reference's engine gives a silent
     /// channel the last place for its voices (`0x8e067e`).
     pub(crate) fn live_voices(&self) -> usize {
-        self.channels.iter().filter(|c| !c.crowded_silent()).count()
+        self.channels.iter().filter(|c| !c.voiceless()).count()
             + self.zone_streams
             + self.glue_streams
             + self.cinematic_streams
@@ -322,7 +358,7 @@ impl SoundOutput {
 fn load_voice_filters(
     mut out: NonSendMut<SoundOutput>,
     assets: Option<Res<benilla_assets::WorldAssets>>,
-    races: Option<Res<crate::entities::CharCreate>>,
+    races: Option<Res<crate::units::entities::CharCreate>>,
 ) {
     use benilla_assets::LockRecover;
     let (Some(assets), Some(races)) = (assets, races) else {
@@ -363,20 +399,37 @@ fn load_materials(mut commands: Commands, assets: Option<Res<benilla_assets::Wor
     }
 }
 
-/// Your worn chest item's `Material` id, read as the reference reads it, element 4 of
-/// `[player+0x1d38]`, for the armor foley and a player victim's impact. Self-only in the reference
-/// and here, since the inventory fields reach only their owner; `store` must be the player's own.
+/// Your worn chest item's `Material` id, read as the reference reads it, element 4 of the item
+/// array (`0x7634f0`), for a player victim's impact. Self-only in the reference and here, since the
+/// inventory fields reach only their owner; `store` must be the player's own.
 pub(super) fn worn_chest_material(
-    store: Option<&crate::net::ObjectStore>,
+    store: Option<&benilla_session::net::ObjectStore>,
     objects: &crate::net::Objects,
     items: &crate::items::Items,
-    net: &crate::net::NetCommands,
+    net: &benilla_session::net::NetCommands,
 ) -> Option<u32> {
     /// The fifth 8-byte guid of the inv-slot array.
     const EQUIPMENT_SLOT_CHEST: u8 = 4;
     let guid = store?.0.player_inv_slot(EQUIPMENT_SLOT_CHEST)?;
     let entry = objects.object(guid)?.object_entry()?;
     Some(items.held(entry, net)?.material)
+}
+
+/// A player's visible chest item's `Material` id (`0x758ed0`), its armor foley's: the item's
+/// template, asked for on a miss, else its `Item.dbc` row.
+pub(super) fn visible_chest_material(
+    store: Option<&benilla_session::net::ObjectStore>,
+    items: &crate::items::Items,
+    displays: Option<&crate::units::entities::ItemDisplays>,
+    net: &benilla_session::net::NetCommands,
+) -> Option<u32> {
+    const EQUIPMENT_SLOT_CHEST: u8 = 4;
+    let entry = store?.0.player_visible_item_entry(EQUIPMENT_SLOT_CHEST)?;
+    let row = || {
+        let row = displays?.item_dbc.get(&entry)?;
+        Some(u32::from(row.material))
+    };
+    items.held(entry, net).map(|t| t.material).or_else(row)
 }
 
 /// This frame's listener pose in Bevy space, set by [`update_audio_listener`] and read by every
@@ -399,17 +452,17 @@ impl Default for AudioListener {
 /// The world soundscape is live: in the world and seated on the avatar. The seat check matters
 /// after a logout, when the camera still sits at the old spot until the next take-control.
 fn world_audio_live(
-    state: Res<State<crate::char_select::ClientState>>,
+    state: Res<State<benilla_session::char_select::ClientState>>,
     player: Res<Player>,
 ) -> bool {
-    *state.get() == crate::char_select::ClientState::InWorld && player.active
+    *state.get() == benilla_session::char_select::ClientState::InWorld && player.active
 }
 
 pub(crate) struct SoundPlugin;
 
 /// The sound CVars' change callback: volumes clamp to `[0, 1]`, enables are `!= 0` as the reference
 /// parses them (`setne al`).
-pub(crate) fn on_cvar(ev: On<crate::cvars::CvarChanged>, mut sound: ResMut<SoundConfig>) {
+pub(crate) fn on_cvar(ev: On<crate::host::cvars::CvarChanged>, mut sound: ResMut<SoundConfig>) {
     let v = ev.num();
     match ev.key().as_str() {
         "sound_mastervolume" => sound.master = v.clamp(0.0, 1.0),
@@ -426,6 +479,8 @@ pub(crate) fn on_cvar(ev: On<crate::cvars::CvarChanged>, mut sound: ResMut<Sound
         "soundoutputlimiter" => sound.limiter = v != 0.0,
         "sound_listeneratcharacter" => sound.listener_at_character = v != 0.0,
         "sound_enableemotesounds" => sound.emote_sounds = v != 0.0,
+        "sound_enablearmorfoleysoundforself" => sound.foley_self = v != 0.0,
+        "sound_enablearmorfoleysoundforothers" => sound.foley_others = v != 0.0,
         "sound_enablepetsounds" => sound.pet_sounds = v != 0.0,
         "sound_zonemusicnodelay" => sound.zone_music_no_delay = v != 0.0,
         _ => {}
@@ -446,7 +501,7 @@ impl Plugin for SoundPlugin {
         let (drivers, settings) = engine::boot_settings();
         let mixer = if let Some(why) = silent {
             info!("{why} — audio disabled");
-            crate::client_logs::log_sound_init(&format!("Audio disabled ({why})"));
+            crate::host::client_logs::log_sound_init(&format!("Audio disabled ({why})"));
             None
         } else {
             match Mixer::new(probe_dir.as_deref(), drivers.device(settings.driver)) {
@@ -454,7 +509,7 @@ impl Plugin for SoundPlugin {
                     let rate = m
                         .sample_rate()
                         .map_or_else(|| "unknown".to_owned(), |r| format!("{r} Hz"));
-                    crate::client_logs::log_sound_init(&format!(
+                    crate::host::client_logs::log_sound_init(&format!(
                         "Output initialized (driver={}, rate={rate})",
                         drivers
                             .name(settings.driver)
@@ -464,7 +519,7 @@ impl Plugin for SoundPlugin {
                 }
                 Err(e) => {
                     warn!("no audio device — running silent: {e:#}");
-                    crate::client_logs::log_sound_init(&format!("Output init failed: {e:#}"));
+                    crate::host::client_logs::log_sound_init(&format!("Output init failed: {e:#}"));
                     None
                 }
             }
@@ -479,6 +534,7 @@ impl Plugin for SoundPlugin {
         app.insert_non_send_resource(SoundOutput {
             mixer,
             channels: Vec::new(),
+            advanced: Default::default(),
             probe,
             zone_streams: 0,
             glue_streams: 0,
@@ -498,16 +554,16 @@ impl Plugin for SoundPlugin {
             Startup,
             (
                 load_materials.after(benilla_assets::AssetSet::Open),
-                engine::write_back_driver.after(crate::cvars::CvarLoad),
+                engine::write_back_driver.after(crate::host::cvars::CvarLoad),
                 // `ChrRaces` arrives with the entity tables.
-                load_voice_filters.after(crate::entities::setup_entities),
+                load_voice_filters.after(crate::units::entities::setup_entities),
             ),
         )
         // The device-change handler runs on the poll's event (`0x4c66b0`, the poll at `0x47f149`).
         .add_systems(
             Update,
             engine::restart_on_lost_device
-                .after(crate::char_select::publish_world_live)
+                .after(benilla_session::char_select::publish_world_live)
                 .in_set(crate::game_loop::NetStep::Runtime),
         )
         .add_systems(PreUpdate, feed_world_hold)
@@ -548,13 +604,11 @@ impl Plugin for SoundPlugin {
         death_thud::plugin(app);
         mount::plugin(app);
         water::plugin(app);
-        weather::plugin(app);
         emote::plugin(app);
         greeting::plugin(app);
         ui::plugin(app);
         vocal::plugin(app);
         glue::plugin(app);
-        money::plugin(app);
         reverb::plugin(app);
         sheathe::plugin(app);
     }
@@ -568,7 +622,7 @@ fn update_audio_listener(
     mut out: NonSendMut<SoundOutput>,
     config: Res<SoundConfig>,
     player: Res<Player>,
-    cinematic: Option<Res<crate::cinematic::Cinematic>>,
+    cinematic: Option<Res<crate::game_world::cinematic::Cinematic>>,
     self_av: Query<(&Transform, Option<&CameraPivot>), With<Embodied>>,
     cam: Query<&Transform, (With<WorldCamera>, Without<Embodied>)>,
 ) {
@@ -576,7 +630,7 @@ fn update_audio_listener(
     // cinematic start).
     let flying = cinematic
         .as_deref()
-        .is_some_and(crate::cinematic::Cinematic::is_playing);
+        .is_some_and(crate::game_world::cinematic::Cinematic::is_playing);
     // `player.pos` is the feet; the facing is the yaw about world +Y.
     if config.listener_at_character && player.active && !player.detached && !flying {
         if let Ok((t, pivot)) = self_av.single() {
@@ -607,7 +661,7 @@ pub(crate) fn dev_systems(app: &mut App) {
         // Read with the frame's raw keys ahead of their dispatch, as the last-input stamp is.
         toggle_mute
             .in_set(crate::game_loop::GameLoop::Input)
-            .before(crate::ui_script::UiPress),
+            .before(crate::ui_host::script::UiPress),
     );
     kit::debug_systems(app);
 }
@@ -779,6 +833,74 @@ fn report_level(level: meter::LevelReading, voices: usize, rate: Option<u32>) {
         MIX_HEALTH_REPORT.as_secs(),
         20.0 * level.reduction.max(1e-6).log10(),
     );
+}
+
+/// Units a sound is asked for: the kind, whether it is our character, whether it is the active mover
+/// and `Sound_ListenerAtCharacter`; then whether a sound of the active mover is our own there, and
+/// whether a class vocal is ([`creature::own_vocal`]).
+#[cfg(test)]
+const OWN_CASES: [(benilla_protocol::EntityKind, [bool; 3], bool, bool); 7] = {
+    use benilla_protocol::EntityKind::{Player, Unit};
+    [
+        (Player, [true, true, true], true, true),
+        // Our character while we move something else, and what we may move meanwhile.
+        (Player, [true, false, true], false, true),
+        (Unit, [false, true, true], true, true),
+        (Player, [false, true, true], true, false),
+        (Unit, [false, false, true], false, false),
+        // The listener at the camera.
+        (Player, [true, true, false], false, false),
+        (Unit, [false, true, false], false, false),
+    ]
+};
+
+/// Makes `unit` one of [`OWN_CASES`] and puts the listener out of every sound's range, where only a
+/// play without a position opens.
+#[cfg(test)]
+fn stand_off(world: &mut World, unit: Entity, [you, moved, at_character]: [bool; 3]) {
+    if you {
+        world
+            .entity_mut(unit)
+            .insert(benilla_session::net::SelfPlayer);
+    }
+    if moved {
+        world
+            .entity_mut(unit)
+            .insert(benilla_session::net::ActiveMover);
+    }
+    world.resource_mut::<SoundConfig>().listener_at_character = at_character;
+    world.resource_mut::<AudioListener>().pos = Vec3::X * 1.0e6;
+}
+
+/// Seats the resources a sound system asks for over the install's files, with no device: a play
+/// ends at its decode, which [`SoundKits::opened`] tells.
+#[cfg(test)]
+fn deviceless_rig(world: &mut World, mut chain: benilla_formats::Chain) {
+    let catalog = benilla_formats::load_sound_kit_catalog(&mut chain).expect("SoundEntries");
+    let advanced = benilla_formats::load_sound_advanced(&mut chain).expect("SoundEntriesAdvanced");
+    rig_over(world, chain, catalog, advanced);
+}
+
+/// [`deviceless_rig`] over tables of the caller's.
+#[cfg(test)]
+fn rig_over(
+    world: &mut World,
+    chain: benilla_formats::Chain,
+    catalog: benilla_formats::SoundKitCatalog,
+    advanced: benilla_formats::SoundAdvancedCatalog,
+) {
+    glue::test_rig(world);
+    world.init_resource::<Time>();
+    world.init_resource::<AudioListener>();
+    world.insert_resource(SoundKits::new(catalog).with_advanced(advanced));
+    let (device, _queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor::default());
+    let light = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 64,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    world.insert_resource(benilla_assets::WorldAssets::open(chain, light.into()));
 }
 
 #[cfg(test)]

@@ -16,7 +16,7 @@
 //!
 //! [`Synth::analog`] is a stick's deflection and resolves to the four movement bits
 //! ([`crate::touch::TouchMove`], which the input pass's head turns into
-//! [`crate::bindings::TouchAxes`]) rather than to `MOVEFORWARD`'s body: a synthesized
+//! [`crate::host::bindings::TouchAxes`]) rather than to `MOVEFORWARD`'s body: a synthesized
 //! `MoveForwardStart` is a key-down edge, and the press edges are what cancel autorun and casts
 //! (decision 0890). A thumb on the stick is a held key, not a pressed one.
 
@@ -24,7 +24,7 @@ use std::collections::HashSet;
 
 use bevy::prelude::*;
 
-use crate::ui_script::UiKeyboardCapture;
+use crate::ui_host::script::UiKeyboardCapture;
 
 /// A stick axis past which its digital direction reads as held. Eight-way output: a diagonal push
 /// lights two axes, a straight one lights one.
@@ -130,7 +130,7 @@ pub(crate) fn apply(world: &mut World) {
             .get_resource::<UiKeyboardCapture>()
             .is_some_and(|c| c.typing);
         let covered = world
-            .get_resource::<crate::loading_screen::LoadingScreen>()
+            .get_resource::<crate::glue::loading_screen::LoadingScreen>()
             .is_some_and(|c| c.covering());
         if typing || covered {
             held.clear();
@@ -174,7 +174,7 @@ pub(crate) fn apply(world: &mut World) {
 /// One command through the binding executor, with the `World` lent to whatever its body reaches. A
 /// name the table does not know runs nothing and is no error: a profile's names are user data.
 fn run(world: &mut World, command: &str, down: bool) {
-    let ran = crate::ui_script::safe_world::lend(world, |script| {
+    let ran = crate::ui_host::script::safe_world::lend(world, |script| {
         script.execute_binding(command, down)
     });
     if let Some(Err(e)) = ran {
@@ -194,8 +194,8 @@ impl Plugin for SynthPlugin {
                 // of the pass whose dispatch runs this frame's key edges.
                 .after(crate::touch::TouchInputSet)
                 .after(crate::android_keyboard::toggle_keyboard)
-                .before(crate::bindings::BindingSet)
-                .in_set(crate::ui_script::UiPress),
+                .before(crate::host::bindings::BindingSet)
+                .in_set(crate::ui_host::script::UiPress),
         );
     }
 }
@@ -226,7 +226,7 @@ mod tests {
     fn harness() -> App {
         let mut app = App::new();
         app.add_plugins(MinimalPlugins);
-        crate::ui_script::init_ui_half(&mut app);
+        crate::ui_host::script::init_ui_half(&mut app);
         app.init_resource::<Synth>()
             .init_resource::<crate::touch::TouchMove>()
             .add_systems(Update, apply);

@@ -1,12 +1,12 @@
 //! Frame methods: visibility, hierarchy, strata, level, scale, alpha, backdrop and input flags.
 
+use crate::script::binding_abi::NumArg;
 use mlua::{Lua, MultiValue, Table, Value};
 
 use crate::script::region_map::{set_shared, Side};
 
 use crate::order::Strata;
 use crate::script::{event, Backdrop, Insets};
-use crate::widget::FrameKind;
 
 use super::{decode_id, draw_layer_from_str, frame_handle_of, frame_wrapper, strata_from_str};
 
@@ -78,11 +78,19 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     )?;
     m.set(
         "SetID",
-        lua.create_function(|lua, (this, id): (Table, i64)| {
+        lua.create_function(|lua, (this, id): (Table, NumArg)| {
             if !crate::script::taint::gate(lua, &this)? {
                 return Ok(());
             }
             let h = frame_handle_of(lua, &this)?;
+            // `is-number` or the usage error, then `_ftol2` (`0x49fb6e`) into the record's `+0xb0`.
+            let Some(id) = crate::script::binding_abi::number_of(lua, id)? else {
+                return Err(mlua::Error::runtime(format!(
+                    "Usage: {}:SetID(ID)",
+                    crate::script::tooltip::display_name(lua, h)
+                )));
+            };
+            let id = i64::from(crate::script::binding_abi::ftol(id));
             let mut model = crate::script::model_mut_of(lua);
             if let Some(f) = model.arena.frame_mut(h) {
                 f.wow_id = id;
@@ -92,36 +100,6 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     )?;
     // ── GetObjectType / IsObjectType, frame side ──
     //
-    // Each class's chain is a fixed list in the reference, so a table here. `ScrollingMessageFrame`
-    // derives from `Frame`, not `MessageFrame`; `SimpleHTML` keeps its capitals, unlike the
-    // `SimpleHtml` variant; `Cooldown` is its own frame class (`0x5ebe70`).
-    fn type_chain(kind: FrameKind) -> &'static [&'static str] {
-        match kind {
-            FrameKind::Frame => &["Frame", "Region"],
-            FrameKind::WorldFrame => &["Frame", "Region"],
-            FrameKind::Button => &["Button", "Frame", "Region"],
-            FrameKind::CheckButton => &["CheckButton", "Button", "Frame", "Region"],
-            FrameKind::EditBox => &["EditBox", "Frame", "Region"],
-            FrameKind::StatusBar => &["StatusBar", "Frame", "Region"],
-            FrameKind::Slider => &["Slider", "Frame", "Region"],
-            FrameKind::ScrollFrame => &["ScrollFrame", "Frame", "Region"],
-            FrameKind::Model => &["Model", "Frame", "Region"],
-            FrameKind::PlayerModel => &["PlayerModel", "Model", "Frame", "Region"],
-            FrameKind::DressUpModel => &["DressUpModel", "PlayerModel", "Model", "Frame", "Region"],
-            FrameKind::TabardModel => &["TabardModel", "PlayerModel", "Model", "Frame", "Region"],
-            FrameKind::MessageFrame => &["MessageFrame", "Frame", "Region"],
-            FrameKind::ScrollingMessageFrame => &["ScrollingMessageFrame", "Frame", "Region"],
-            FrameKind::ColorSelect => &["ColorSelect", "Frame", "Region"],
-            FrameKind::SimpleHtml => &["SimpleHTML", "Frame", "Region"],
-            FrameKind::MovieFrame => &["MovieFrame", "Frame", "Region"],
-            FrameKind::GameTooltip => &["GameTooltip", "Frame", "Region"],
-            FrameKind::Minimap => &["Minimap", "Frame", "Region"],
-            // `IsObjectType` (`0x5ebe70`) answers its own id, then the frame chain's.
-            FrameKind::Cooldown => &["Cooldown", "Frame", "Region"],
-            // `IsObjectType` (`0x58fb00`) answers its own name, then the frame chain's.
-            FrameKind::QuestPoiFrame => &["QuestPOIFrame", "Frame", "Region"],
-        }
-    }
     fn chain_of(lua: &Lua, this: &Table) -> mlua::Result<&'static [&'static str]> {
         let h = frame_handle_of(lua, this)?;
         let model = lua
@@ -130,7 +108,7 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
         Ok(model
             .arena
             .frame(h)
-            .map_or(&["Frame", "Region"][..], |f| type_chain(f.kind)))
+            .map_or(&["Frame", "Region"][..], |f| f.kind.type_chain()))
     }
 
     set_shared(lua, m, Side::Frame, "GetObjectType", |lua, this: Table| {
@@ -410,12 +388,27 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     )?;
     m.set(
         "SetFrameLevel",
-        lua.create_function(|lua, (this, level): (Table, i64)| {
+        lua.create_function(|lua, (this, level): (Table, NumArg)| {
             if !crate::script::taint::gate(lua, &this)? {
                 return Ok(());
             }
             let h = frame_handle_of(lua, &this)?;
-            let lvl = level.clamp(0, i64::from(u16::MAX)) as u16;
+            // `is-number` or the usage error, then `_ftol2` (`0x49ea43`): a negative level, NaN and
+            // anything past the i32 range (`0x8000_0000`) included, raises (`0x49ea71`).
+            let Some(level) = crate::script::binding_abi::number_of(lua, level)? else {
+                return Err(mlua::Error::runtime(format!(
+                    "Usage: {}:SetFrameLevel(level)",
+                    crate::script::tooltip::display_name(lua, h)
+                )));
+            };
+            let level = crate::script::binding_abi::ftol(level);
+            if level < 0 {
+                return Err(mlua::Error::runtime(format!(
+                    "{}:SetFrameLevel(): Passed negative frame level: {level}",
+                    crate::script::tooltip::display_name(lua, h)
+                )));
+            }
+            let lvl = level.min(i32::from(u16::MAX)) as u16;
             // A script level change carries the same-strata children along: `0x49e9d0` calls
             // the frame-level set with `propagate = 1` (`0x49ea50`).
             crate::script::model_mut_of(lua)
@@ -626,12 +619,12 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     // Mouse interaction: `EnableMouse` gates hit-testing.
     m.set(
         "EnableMouse",
-        lua.create_function(|lua, (this, enable): (Table, bool)| {
+        lua.create_function(|lua, (this, args): (Table, MultiValue)| {
             if !crate::script::taint::gate(lua, &this)? {
                 return Ok(());
             }
             let h = frame_handle_of(lua, &this)?;
-            crate::script::event::set_mouse_enabled(lua, h, enable);
+            crate::script::event::set_mouse_enabled(lua, h, enable_arg(&args));
             Ok(())
         })?,
     )?;
@@ -647,18 +640,17 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
             ))
         })?,
     )?;
-    // EnableKeyboard / IsKeyboardEnabled: the flag key delivery gates on (`script::keyboard`),
-    // separate from having a handler.
+    // EnableKeyboard sets both bits (`0x4a0f2b`, `0x4a0f36`), IsKeyboardEnabled accepts either (`0x4a0f93`).
     m.set(
         "EnableKeyboard",
-        lua.create_function(|lua, (this, enable): (Table, bool)| {
+        lua.create_function(|lua, (this, args): (Table, MultiValue)| {
             if !crate::script::taint::gate(lua, &this)? {
                 return Ok(());
             }
             let h = frame_handle_of(lua, &this)?;
             crate::script::model_mut_of(lua)
                 .arena
-                .set_keyboard_enabled(h, enable);
+                .set_keyboard_enabled(h, enable_arg(&args));
             Ok(())
         })?,
     )?;
@@ -704,14 +696,14 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     // in the reference, and the one the wheel hit test gates on.
     m.set(
         "EnableMouseWheel",
-        lua.create_function(|lua, (this, enable): (Table, bool)| {
+        lua.create_function(|lua, (this, args): (Table, MultiValue)| {
             if !crate::script::taint::gate(lua, &this)? {
                 return Ok(());
             }
             let h = frame_handle_of(lua, &this)?;
             crate::script::model_mut_of(lua)
                 .arena
-                .set_mouse_wheel_enabled(h, enable);
+                .set_mouse_wheel_enabled(h, enable_arg(&args));
             Ok(())
         })?,
     )?;
@@ -731,13 +723,13 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     // protected gate; no joystick input reaches a frame here.
     m.set(
         "EnableJoystick",
-        lua.create_function(|lua, (this, enable): (Table, bool)| {
+        lua.create_function(|lua, (this, args): (Table, MultiValue)| {
             if !crate::script::taint::gate(lua, &this)? {
                 return Ok(());
             }
             let h = frame_handle_of(lua, &this)?;
             let mut model = crate::script::model_mut_of(lua);
-            if enable {
+            if enable_arg(&args) {
                 model.joystick_enabled.insert(h);
             } else {
                 model.joystick_enabled.remove(&h);
@@ -761,8 +753,10 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     // window, size preserved.
     m.set(
         "SetClampedToScreen",
-        lua.create_function(|lua, (this, clamp): (Table, bool)| {
+        lua.create_function(|lua, (this, args): (Table, MultiValue)| {
             let h = frame_handle_of(lua, &this)?;
+            // `0x815500` with default 1 (`0x4a0da0`).
+            let clamp = crate::script::binding_abi::bool_or_default(args.front(), true);
             let mut model = crate::script::model_mut_of(lua);
             let changed = model.arena.is_clamped_to_screen(h) != clamp;
             model.arena.set_clamped_to_screen(h, clamp);
@@ -979,6 +973,12 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
         })?,
     )?;
     Ok(())
+}
+
+/// The argument of `EnableMouse`, `EnableKeyboard`, `EnableMouseWheel` and `EnableJoystick`:
+/// `0x815500`, an absent one on (`0x4a1029`, `0x4a0f19`, `0x4a1129`, `0x4a1229`).
+fn enable_arg(args: &MultiValue) -> bool {
+    crate::script::binding_abi::bool_or_default(args.front(), true)
 }
 
 /// Parse a `SetBackdrop` table: exactly the reference's keys, a wrong-typed one read as absent and

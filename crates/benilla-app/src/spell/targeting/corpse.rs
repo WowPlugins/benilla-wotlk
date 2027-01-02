@@ -16,9 +16,9 @@ use bevy::prelude::*;
 
 use benilla_protocol::messages::CorpseTarget;
 
-use crate::net::ObjectStore;
 use crate::spell::cast_send::TargetedBind;
 use crate::target::Factions;
+use benilla_session::net::ObjectStore;
 
 /// `TARGET_FLAG_CORPSE_ALLY` and `TARGET_FLAG_CORPSE_ENEMY`, as the flag word carries them.
 const WORD_ALLY: u32 = 0x8000;
@@ -34,7 +34,7 @@ pub(crate) struct CorpseFacts {
 }
 
 impl CorpseFacts {
-    pub(super) fn of(
+    pub(crate) fn of(
         store: &ObjectStore,
         factions: Option<&Factions>,
         self_store: Option<&ObjectStore>,
@@ -72,7 +72,7 @@ fn pick_admits(word: u32, f: CorpseFacts) -> bool {
 /// check passes, then the enemy arm one it fails. Each writes its bit to the wire mask, parks the
 /// corpse's guid and clears its bit from the word. `None` binds nothing, silently, and the cursor
 /// stays. The read-only mirror passes exactly the corpses this binds.
-fn bind_arm(word: u32, f: CorpseFacts) -> Option<CorpseTarget> {
+pub(crate) fn bind_arm(word: u32, f: CorpseFacts) -> Option<CorpseTarget> {
     if f.bones {
         None
     } else if word & WORD_ALLY != 0 && f.friendly {
@@ -157,8 +157,8 @@ pub(crate) mod fixture {
     use benilla_formats::{FactionCatalog, FactionTemplate};
     use benilla_protocol::ObjectFields;
 
-    use crate::net::ObjectStore;
     use crate::target::Factions;
+    use benilla_session::net::ObjectStore;
 
     pub(crate) const HUMAN: u8 = 1;
     pub(crate) const ORC: u8 = 2;
@@ -210,8 +210,8 @@ pub(crate) mod fixture {
     }
 
     /// Resurrection on range row 4, 0 to 30 yd.
-    pub(crate) fn spells() -> crate::ui_action::Spells {
-        let mut spells = crate::ui_action::Spells::empty_for_tests();
+    pub(crate) fn spells() -> crate::windows::action::Spells {
+        let mut spells = crate::windows::action::Spells::empty_for_tests();
         spells.catalog = benilla_formats::SpellCatalog::from_displays(HashMap::from([(
             RESURRECTION,
             benilla_formats::SpellDisplay {

@@ -17,23 +17,25 @@ use bevy::prelude::*;
 #[derive(Component, Clone)]
 pub struct DoodadFade {
     /// The largest side of the placed world box (yd), which picks the fade level ([`fade_level`]).
-    pub(crate) size: f32,
+    pub size: f32,
     /// The model-local bounding-box centre the fade measures to, not the origin.
-    pub(crate) local_center: Vec3,
+    pub local_center: Vec3,
     /// The placement's world bounding sphere `(centre, radius)`, which the exterior window tests
     /// once for all its parts (the sphere cull, `0x791120`); `None` on a part that moves, which
     /// takes its own box.
-    pub(crate) sphere: Option<(Vec3, f32)>,
-    /// Def flag `0x800` (`0x791d65`/`0x791d6a`) skips the feather, alpha 1.0 (`0x791d5a`) up to its
-    /// fade level's far edge; a cull (`0x7999bc`) cuts it beyond.
-    pub(crate) no_fade: bool,
+    pub sphere: Option<(Vec3, f32)>,
+    /// Def flag `0x800` (`0x791d65`/`0x791d6a`) skips the feather at alpha 1.0 (`0x791d5a`): the
+    /// class of the cull that visits it cuts it (`0x7999bc`), through its [`DoodadAnimHost`].
+    ///
+    /// [`DoodadAnimHost`]: crate::doodad_anim::DoodadAnimHost
+    pub no_fade: bool,
     /// The steady material, in the submesh's authored blend mode.
-    pub(crate) cutout: Handle<WowModelMaterial>,
+    pub cutout: Handle<WowModelMaterial>,
     /// Its `AlphaMode::Blend` twin, drawn only while feathering.
-    pub(crate) blend: Handle<WowModelMaterial>,
+    pub blend: Handle<WowModelMaterial>,
     /// The base material blends above AlphaKey (`0x821f32`-`0x821f4c`), so the batch is
     /// transparent on `0x821a20` at every alpha.
-    pub(crate) always_transparent: bool,
+    pub always_transparent: bool,
 }
 
 /// The default fade sizes' four bounds (`0xadf350`); a larger doodad is level 4.
@@ -85,6 +87,30 @@ pub fn fade_level(size: f32) -> usize {
         .unwrap_or(FADE_SIZE.len())
 }
 
+/// The class a cull at `distance` yd gives its doodads (`0x78fb60`): how many of the first four fade
+/// distances it has reached. The cull passes over a doodad whose [`fade_level`] is below it.
+pub fn cull_level(distance: f32) -> usize {
+    if distance < 0.0 {
+        return 0;
+    }
+    let squared = distance * distance;
+    (0..FADE_SIZE.len())
+        .find(|&level| {
+            let far = level_distance(level, fade_scale());
+            far * far > squared
+        })
+        .unwrap_or(FADE_SIZE.len())
+}
+
+/// The far end of `level`'s fade at `scale`, which moves levels 1 to 3 (`0x78f570`).
+fn level_distance(level: usize, scale: f32) -> f32 {
+    if (1..=3).contains(&level) {
+        FADE_DIST[level] * scale
+    } else {
+        FADE_DIST[level]
+    }
+}
+
 /// The `(near, far)` distances between which a doodad of `size` feathers at `scale`, or `None`
 /// for a placement with no fade (WMO group geometry, an infinite size).
 pub fn fade_band_at(size: f32, scale: f32) -> Option<(f32, f32)> {
@@ -92,11 +118,7 @@ pub fn fade_band_at(size: f32, scale: f32) -> Option<(f32, f32)> {
         return None;
     }
     let level = fade_level(size);
-    let far = if (1..=3).contains(&level) {
-        FADE_DIST[level] * scale
-    } else {
-        FADE_DIST[level]
-    };
+    let far = level_distance(level, scale);
     Some((far - FADE_RANGE[level], far))
 }
 
@@ -131,25 +153,6 @@ pub fn doodad_fade_alpha_at(size: f32, dist: f32, scale: f32) -> f32 {
 /// [`doodad_fade_alpha_at`] at the live scale.
 pub fn doodad_fade_alpha(size: f32, dist: f32) -> f32 {
     doodad_fade_alpha_at(size, dist, fade_scale())
-}
-
-/// The alpha of a doodad whose def flag `0x800` skips the feather (`0x791d65`/`0x791d6a`, alpha
-/// 1.0 from `0x791d5a`): `1.0` up to its fade level's far edge, `0.0` beyond, where the cull's
-/// fade-level skip (`0x7999bc`) cuts it.
-pub fn doodad_fade_alpha_no_feather_at(size: f32, dist: f32, scale: f32) -> f32 {
-    let Some((_, far)) = fade_band_at(size, scale) else {
-        return 1.0;
-    };
-    if dist > far {
-        0.0
-    } else {
-        1.0
-    }
-}
-
-/// [`doodad_fade_alpha_no_feather_at`] at the live scale.
-pub fn doodad_fade_alpha_no_feather(size: f32, dist: f32) -> f32 {
-    doodad_fade_alpha_no_feather_at(size, dist, fade_scale())
 }
 
 /// The largest side of a model box `(min, max)` placed by `transform`: the rotated box's world
@@ -272,15 +275,46 @@ pub struct ModelAnimatedFullAlpha;
 pub struct ModelFade(pub f32);
 
 /// The model this one is attached to, the reference's `[model+0x1cc]` (set by the child attach). A
-/// spawn site names only its immediate parent.
+/// spawn site names only its immediate parent. Every insert, a reattach included, stamps the
+/// model's [`AttachSeq`].
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
+#[require(AttachSeq)]
+#[component(on_insert = stamp_attach)]
 pub struct ParentModel(pub Entity);
+
+/// When a model was last attached, counted over the process: higher is later. 12340 head-links the
+/// child into its parent's list at each attach (`0x8316d9`-`0x8316ea`), so the list holds the last
+/// attached first, and the model update walks it in that order (`0x828f30`-`0x828f68`).
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[component(storage = "SparseSet")]
+pub struct AttachSeq(pub u64);
+
+static ATTACHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Stamps an attach with the next [`AttachSeq`] (the required one is in place by the hook).
+fn stamp_attach(
+    mut world: bevy::ecs::world::DeferredWorld,
+    bevy::ecs::lifecycle::HookContext { entity, .. }: bevy::ecs::lifecycle::HookContext,
+) {
+    let seq = ATTACHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Some(mut stamp) = world.get_mut::<AttachSeq>(entity) {
+        stamp.0 = seq;
+    }
+}
 
 /// A model whose particles and ribbons keep its own alpha and take none of its parent's: its
 /// [`ParentModel`] walk stops here (model flag `0x100000`, read at `0x82e2a9`).
 #[derive(Component, Clone, Copy, Debug, Default)]
 #[component(storage = "SparseSet")]
 pub struct OwnAlpha;
+
+/// On the root of an attached model with the global flag `0x4`, which draws with its own alpha, tint
+/// and highlight and takes none of its parent's (read at `0x82e1d0` and `0x82f183`). The
+/// highlight's walk and the glue ghost's tint stop here; the alpha's [`ParentModel`] walk does not
+/// yet.
+#[derive(Component, Clone, Copy, Debug, Default)]
+#[component(storage = "SparseSet")]
+pub struct OwnLook;
 
 /// The bound on a [`ParentModel`] walk, a cycle backstop: real chains are 1 to 3 links.
 pub const MAX_MODEL_CHAIN: usize = 8;
@@ -305,6 +339,16 @@ pub struct ModelAlphas<'w, 's> {
 }
 
 impl ModelAlphas<'_, '_> {
+    /// `instance`'s own factor and the parent it is composed onto, or `None` once it is despawned.
+    fn link(&self, instance: Entity) -> Option<(f32, Option<Entity>)> {
+        let (published, declared, parent, own) = self.chain.get(instance).ok()?;
+        let factor = published.map(|a| a.0).or(declared.map(|d| d.0));
+        Some((
+            factor.unwrap_or(1.0),
+            parent.filter(|_| !own).map(|parent| parent.0),
+        ))
+    }
+
     /// `instance`'s composed alpha; a despawned link (its effects freed with it) ends the walk.
     pub fn get(&self, instance: Entity) -> f32 {
         let mut alpha = 1.0;
@@ -323,6 +367,46 @@ impl ModelAlphas<'_, '_> {
             }
         }
         alpha
+    }
+}
+
+/// The composed alpha an emitter takes from its model, which outlives the model. An ended effect
+/// (`0x6f87c0`) keeps its model and its parent link until its last particle is gone
+/// (`0x6fa54e`), so its particles go on with the parent's alpha of the moment times the model's own
+/// (`0x82f25c`-`0x82f279`). Here the model despawns as the effect ends, so its last factor and its
+/// parent are kept. With the parent gone too, keeping the last alpha is Benilla's own choice.
+#[derive(Clone, Copy)]
+pub(crate) struct KeptAlpha {
+    own: f32,
+    parent: Option<Entity>,
+    last: f32,
+}
+
+impl Default for KeptAlpha {
+    fn default() -> Self {
+        Self {
+            own: 1.0,
+            parent: None,
+            last: 1.0,
+        }
+    }
+}
+
+impl KeptAlpha {
+    /// This frame's alpha of `model`, alive or not.
+    pub(crate) fn read(&mut self, alphas: &ModelAlphas, model: Entity) -> f32 {
+        let alive = alphas.link(model);
+        if let Some((own, parent)) = alive {
+            (self.own, self.parent) = (own, parent);
+        }
+        match self.parent {
+            Some(parent) if alphas.chain.contains(parent) => {
+                self.last = self.own * alphas.get(parent);
+            }
+            _ if alive.is_some() => self.last = self.own,
+            _ => {}
+        }
+        self.last
     }
 }
 
@@ -588,10 +672,10 @@ pub fn floor_self_fade(alpha: f32) -> f32 {
 }
 
 /// The player's own body alpha by camera distance: `(1 − cos(π·D/window)) / 2` for
-/// `D = dist − nearclip`, 0 at or below [`SELF_FADE_HIDE`]. Pass the live `nearclip`
-/// ([`crate::view::ViewDistance::nearclip`]): the fade is measured from the near plane.
-pub fn self_model_fade_alpha(dist: f32, nearclip: f32, window: f32) -> f32 {
-    let d = dist - nearclip;
+/// `D = dist − near`, 0 at or below [`SELF_FADE_HIDE`]: the fade is measured from the near plane
+/// ([`crate::view::NEAR_CLIP`]).
+pub fn self_model_fade_alpha(dist: f32, near: f32, window: f32) -> f32 {
+    let d = dist - near;
     if d <= SELF_FADE_HIDE {
         return 0.0;
     }
@@ -757,7 +841,8 @@ pub fn arm_appear_fade(
         }
     }
     // `WOW_INTERIOR_LOG=1`: the arming instant the `[interior]` lines are read against.
-    if armed > 0 && std::env::var_os("WOW_INTERIOR_LOG").is_some() {
+    static INTERIOR_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if armed > 0 && *INTERIOR_LOG.get_or_init(|| std::env::var_os("WOW_INTERIOR_LOG").is_some()) {
         eprintln!(
             "[fade-arm] t {now:.2} armed {armed} parts ({armed_cards} billboard cards) \
              (world shown: {shown})"
@@ -1155,6 +1240,20 @@ mod chain_tests {
 mod tests {
     use super::*;
 
+    /// The class counts the first four fade distances the cull has reached, each its own far edge
+    /// (`0x78fb60`).
+    #[test]
+    fn a_culls_class_counts_the_fade_distances_it_reached() {
+        let edge = |level: usize| level_distance(level, fade_scale());
+        assert_eq!(cull_level(-1.0), 0);
+        assert_eq!(cull_level(0.0), 0);
+        for level in 0..4 {
+            assert_eq!(cull_level(edge(level) - 0.5), level);
+            assert_eq!(cull_level(edge(level) + 0.5), level + 1);
+        }
+        assert_eq!(cull_level(5000.0), 4, "no doodad is above the last class");
+    }
+
     /// A weapon glow is two links from its wearer: glow, item, wearer.
     #[test]
     fn an_attached_models_alpha_composes_through_the_whole_chain() {
@@ -1425,29 +1524,6 @@ mod tests {
             None,
             "WMO group geometry never fades"
         );
-    }
-
-    /// Def flag `0x800` (`0x791d65`/`0x791d6a`, alpha `0x791d5a`) skips the feather but the cull
-    /// (`0x7999bc`) still cuts the doodad past its level's far edge.
-    #[test]
-    fn the_no_feather_alpha_is_flat_inside_the_band_and_culled_past_its_far_edge() {
-        // Size 0.6 is level 0: the 25..30 yd band.
-        assert_eq!(doodad_fade_alpha_no_feather_at(0.6, 10.0, 1.0), 1.0);
-        assert_eq!(doodad_fade_alpha_no_feather_at(0.6, 27.0, 1.0), 1.0);
-        assert_eq!(doodad_fade_alpha_no_feather_at(0.6, 30.0, 1.0), 1.0);
-        assert_eq!(doodad_fade_alpha_no_feather_at(0.6, 31.0, 1.0), 0.0);
-        assert_eq!(doodad_fade_alpha_no_feather_at(0.6, 1000.0, 1.0), 0.0);
-        assert_eq!(
-            doodad_fade_alpha_no_feather_at(f32::INFINITY, 1000.0, 1.0),
-            1.0,
-            "WMO group geometry has no band"
-        );
-        assert_eq!(
-            doodad_fade_alpha_no_feather_at(2.0, 120.0, 1.5),
-            1.0,
-            "level 1's far edge scales with environmentDetail (to 150 yd)"
-        );
-        assert_eq!(doodad_fade_alpha_no_feather_at(2.0, 151.0, 1.5), 0.0);
     }
 
     /// Opaque over 0.99, culled at 0.01, linear between.

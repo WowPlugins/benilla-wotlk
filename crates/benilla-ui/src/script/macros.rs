@@ -9,6 +9,7 @@
 //! (the reference's macro arm returns `[rec+0x564]`) is the app's to derive: it needs the spell
 //! catalog, the player's book and the player's items.
 
+use crate::script::binding_abi::NumArg;
 use mlua::{Lua, MultiValue, Value};
 
 use super::cursor::{set_cursor, CursorMacro, CursorPayload};
@@ -374,13 +375,15 @@ fn create_macro(
 }
 
 /// The macro a verb's first argument names (`0x566df0`), as its 1-based index, 0 for none: a
-/// number or a numeric string is the index, truncated, and any other string the name, case blind.
+/// number or a numeric string is the index, chopped to a qword and its low dword taken (`0x566e22`,
+/// then less one against the slot count unsigned), so 2^32 + 1 is macro 1 and a negative none;
+/// any other string is the name, case blind.
 pub(crate) fn macro_index(lua: &Lua, model: &Model, arg: &Value) -> usize {
     if !matches!(arg, Value::Integer(_) | Value::Number(_) | Value::String(_)) {
         return 0;
     }
     match lua.coerce_number(arg.clone()).ok().flatten() {
-        Some(n) => usize::try_from(n.trunc() as i64).unwrap_or(0),
+        Some(n) => crate::script::binding_abi::chop(n) as u32 as usize,
         None => match lua.coerce_string(arg.clone()).ok().flatten() {
             Some(name) => model.macros.index_by_name(&name.to_string_lossy()),
             None => 0,
@@ -463,13 +466,6 @@ fn opt_string(v: Option<&Value>) -> Option<String> {
     }
 }
 
-/// The `local` and `perCharacter` flags: `nil`, `false` and `0` are false, as in `UseAction`. The
-/// reference reads them with its boolean-or-default read, which also takes `"0"` and any number
-/// that truncates to 0 as false; the stock popup passes a Lua boolean and never `local`.
-fn flag(v: Option<&Value>) -> bool {
-    v.is_some_and(super::action::truthy_nonzero)
-}
-
 /// Register the macro globals.
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     let g = lua.globals();
@@ -534,7 +530,11 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 
     g.set(
         "GetMacroIconInfo",
-        lua.create_function(|lua, index: usize| {
+        lua.create_function(|lua, index: NumArg| {
+            // `is-number` or the usage error, the inline cast's low dword less 1, tested unsigned
+            // (`0x564ede`).
+            let index = super::binding_abi::chop_arg(lua, index, "Usage: GetMacroIconInfo(index)")?
+                as u32 as usize;
             let path = {
                 let model = lua
                     .app_data_ref::<crate::script::ModelCell>()
@@ -552,16 +552,17 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
 
     // CreateMacro(name, iconIndex, body, perCharacter) (`0x568160`) stores `iconIndex`, an index
-    // into the chooser list, as its path.
+    // into the chooser list, as its path; `perCharacter` is the boolean argument (`0x815500`, an
+    // absent one off, `0x568231`).
     g.set(
         "CreateMacro",
         lua.create_function(|lua, args: MultiValue| {
             let a: Vec<Value> = args.into_iter().collect();
             let name = opt_string(a.first()).unwrap_or_default();
             let mut model = crate::script::model_mut_of(lua);
-            let texture = icon_path(&model, a.get(1));
+            let texture = icon_path(lua, &model, a.get(1));
             let body = opt_string(a.get(2)).unwrap_or_default();
-            let per_character = flag(a.get(3));
+            let per_character = super::binding_abi::bool_or_default(a.get(3), false);
             let made = create_macro(&mut model, &name, texture, &body, per_character);
             drop(model);
             let Some(i) = made else {
@@ -585,7 +586,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             // A nil icon leaves the icon alone: `MacroFrame_SaveMacro` passes nil on every save.
             let texture = match a.get(2) {
                 None | Some(Value::Nil) => None,
-                other => Some(icon_path(&model, other)),
+                other => Some(icon_path(lua, &model, other)),
             };
             let name = opt_string(a.get(1));
             let body = opt_string(a.get(3));
@@ -822,13 +823,16 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 }
 
 /// Resolve a chooser-list index to its texture path; a string is taken as a path already.
-fn icon_path(model: &Model, v: Option<&Value>) -> Option<String> {
+fn icon_path(lua: &Lua, model: &Model, v: Option<&Value>) -> Option<String> {
     match v {
         Some(Value::String(s)) => Some(s.to_string_lossy()),
         Some(v) => {
-            let i = v.as_integer()?;
-            let i = usize::try_from(i).ok()?.checked_sub(1)?;
-            model.macro_icons.get(i).cloned()
+            // `lua_tonumber`, chopped to a qword, its low dword less one against the icon count
+            // unsigned (`CreateMacro` `0x5681e8`, `EditMacro` `0x56702d`): 2.5 is icon 2 and
+            // 2^32 + 2 icon 2 too.
+            let n = lua.coerce_number(v.clone()).ok().flatten()?;
+            let i = (crate::script::binding_abi::chop(n) as u32).wrapping_sub(1);
+            model.macro_icons.get(i as usize).cloned()
         }
         None => None,
     }
@@ -908,6 +912,45 @@ mod tests {
         );
         assert!(s.eval::<bool>("return GetMacroInfo(1) == nil").unwrap());
         assert_eq!(s.eval::<String>("return GetMacroInfo(37)").unwrap(), "Bolt");
+    }
+
+    /// 12340 chops the macro index (`0x566e22`) and the icon index (`0x5681e8`, `0x56702d`) to a
+    /// qword and keeps the low dword, less one against the count unsigned: 2^32 + 1 is macro 1,
+    /// 2.5 is icon 2, and 2^63 or NaN none.
+    #[test]
+    fn the_macro_and_icon_indexes_take_12340s_chop() {
+        let s = seeded();
+        assert_eq!(
+            s.eval::<i64>(r#"return CreateMacro("A", 2.5, "/say a")"#)
+                .unwrap(),
+            1
+        );
+        let info = |index: &str| {
+            s.eval::<(Option<String>, Option<String>)>(&format!(
+                "local n, t = GetMacroInfo({index}) return n, t"
+            ))
+            .unwrap()
+        };
+        let backstab = "Interface\\Icons\\Ability_BackStab".to_string();
+        assert_eq!(info("1"), (Some("A".into()), Some(backstab.clone())));
+        for index in ["4294967297", "-4294967295", "'0x1'", "1.9"] {
+            assert_eq!(info(index).0.as_deref(), Some("A"), "GetMacroInfo({index})");
+        }
+        for index in ["2^63", "0/0", "0", "-1", "4294967296"] {
+            assert_eq!(info(index).0, None, "GetMacroInfo({index})");
+        }
+        assert_eq!(
+            s.eval::<String>("return GetMacroBody(4294967297)").unwrap(),
+            "/say a"
+        );
+        s.run("EditMacro(4294967297, nil, 4294967299)").unwrap();
+        assert_eq!(
+            info("1").1.as_deref(),
+            Some("Interface\\Icons\\Spell_Fire_FlameBolt")
+        );
+        assert!(!s.eval::<bool>("return DeleteMacro(2^63)").unwrap());
+        assert!(s.eval::<bool>("return DeleteMacro(4294967297)").unwrap());
+        assert_eq!(info("1").0, None);
     }
 
     #[test]

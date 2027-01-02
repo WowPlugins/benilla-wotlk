@@ -53,6 +53,35 @@ pub(super) fn global_text(lua: &Lua, token: &str) -> String {
         .unwrap_or_default()
 }
 
+/// The unit name's literal for a unit it cannot name when `UNKNOWNOBJECT` reads empty
+/// (`0xa34c60`, pushed at `0x72a267`).
+pub const UNKNOWN_BEING: &str = "Unknown Being";
+
+/// The by-guid name's literal, spelt as 12340 spells it (`0xa37a18`, `0x74d90b`).
+pub const UKNOWNOBJECT: &str = "UKNOWNOBJECT";
+
+/// The text the unit name (`0x72a000`) gives a unit it cannot name: the string lookup of
+/// `UNKNOWNOBJECT` (`0x72a256`), else, when that is empty, [`UNKNOWN_BEING`] (`0x72a267`).
+pub(super) fn unknown_being(lua: &Lua) -> String {
+    let text = global_text(lua, "UNKNOWNOBJECT");
+    if text.is_empty() {
+        UNKNOWN_BEING.to_owned()
+    } else {
+        text
+    }
+}
+
+/// The text the by-guid name (`0x74d750`) gives an object it cannot name: the string lookup of
+/// `UNKNOWNOBJECT` (`0x74d8f8`), else, when that is empty, [`UKNOWNOBJECT`] (`0x74d90b`).
+pub(super) fn unknown_object(lua: &Lua) -> String {
+    let text = global_text(lua, "UNKNOWNOBJECT");
+    if text.is_empty() {
+        UKNOWNOBJECT.to_owned()
+    } else {
+        text
+    }
+}
+
 impl super::UiScript {
     /// The string lookup with no ordinal and no gender (`-1`, `0`), the lookup the engine makes for
     /// a line it prints itself: `token_P1` first, then the bare token, else "".
@@ -60,6 +89,24 @@ impl super::UiScript {
         get_text(&self.lua, token, -1, 0)
             .map(|s| s.to_string_lossy())
             .unwrap_or_default()
+    }
+
+    /// The coin text (`0x7e7d80`) of `amount` into a buffer of `size` bytes, each template
+    /// through the engine's string lookup; see [`crate::strings::coin_text`].
+    pub fn coin_text(&self, amount: i32, separator: &str, size: usize) -> String {
+        crate::strings::coin_text(amount, separator, size, &|key| global_text(&self.lua, key))
+    }
+
+    /// The unit name's text for a unit it cannot name (`0x72a24d`-`0x72a267`), see
+    /// [`unknown_being`].
+    pub fn unknown_being(&self) -> String {
+        unknown_being(&self.lua)
+    }
+
+    /// The by-guid name's text for an object it cannot name (`0x74d8ef`-`0x74d90b`), see
+    /// [`unknown_object`].
+    pub fn unknown_object(&self) -> String {
+        unknown_object(&self.lua)
     }
 }
 
@@ -77,24 +124,17 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                     ))
                 }
             };
-            let int = |v: &Value| match v {
-                Value::Integer(n) => Some(*n),
-                Value::Number(n) => Some(*n as i64),
-                Value::String(s) => s
-                    .to_str()
-                    .ok()?
-                    .trim()
-                    .parse::<f64>()
-                    .ok()
-                    .map(|n| n as i64),
-                _ => None,
+            // Each `is-number`-gated, then `lua_tointeger` (`0x81b767`, `0x81b784`): half to
+            // even, 0x80000000 past the i32 range; the default when the test fails.
+            let int = |v: Value, default: i32| -> mlua::Result<i64> {
+                Ok(i64::from(
+                    super::binding_abi::number_of(lua, v)?
+                        .map_or(default, super::binding_abi::tointeger),
+                ))
             };
-            get_text(
-                lua,
-                &token,
-                int(&ordinal).unwrap_or(-1),
-                int(&gender).unwrap_or(0),
-            )
+            let ordinal = int(ordinal, -1)?;
+            let gender = int(gender, 0)?;
+            get_text(lua, &token, ordinal, gender)
         })?,
     )
 }
@@ -124,5 +164,66 @@ mod tests {
         assert_eq!(got("GetText('NUM')"), "5");
         assert_eq!(got("GetText('MISSING')"), "");
         assert!(s.run("GetText()").is_err(), "a token is required");
+    }
+
+    /// The two name functions' texts for what they cannot name (`0x72a24d`-`0x72a267`,
+    /// `0x74d8ef`-`0x74d90b`): the string lookup of `UNKNOWNOBJECT` (`0x819d40`: the plural twin
+    /// first even when empty, a number as its text), else each one's own literal.
+    #[test]
+    fn the_unknown_name_texts_read_the_string_lookup_then_their_own_literal() {
+        let texts = |src: &str| {
+            let s = UiScript::new().expect("VM");
+            s.run(&format!("UNKNOWNOBJECT = nil {src}")).unwrap();
+            (s.unknown_being(), s.unknown_object())
+        };
+        let both = |t: &str| (t.to_string(), t.to_string());
+        let literals = ("Unknown Being".to_string(), "UKNOWNOBJECT".to_string());
+        assert_eq!(texts("UNKNOWNOBJECT = 'Unknown'"), both("Unknown"));
+        assert_eq!(texts(""), literals, "nil");
+        assert_eq!(texts("UNKNOWNOBJECT = ''"), literals, "empty");
+        assert_eq!(texts("UNKNOWNOBJECT = {}"), literals, "not a string");
+        assert_eq!(
+            texts("UNKNOWNOBJECT = 5"),
+            both("5"),
+            "a number is a string"
+        );
+        assert_eq!(
+            texts("UNKNOWNOBJECT = 'Unknown' UNKNOWNOBJECT_P1 = 'Someone'"),
+            both("Someone"),
+            "the plural twin first"
+        );
+        assert_eq!(
+            texts("UNKNOWNOBJECT = 'Unknown' UNKNOWNOBJECT_P1 = ''"),
+            literals,
+            "an empty twin is found, so the bare token is not read"
+        );
+    }
+
+    /// The gender and the ordinal are each `is-number`-gated `lua_tointeger` (`0x81b767`,
+    /// `0x81b784`): half to even, so 2.6 is female and 3.5 is not, 1.5 counts as 2; past the i32
+    /// range and NaN are 0x80000000, neither female nor one.
+    #[test]
+    fn the_gender_and_ordinal_round_half_to_even() {
+        let s = UiScript::new().expect("VM");
+        s.run("TOKEN = 'plain' TOKEN_FEMALE = 'female' TOKEN_P1 = 'plural'")
+            .unwrap();
+        let got = |e: &str| s.eval::<String>(&format!("return {e}")).unwrap();
+        for (e, want) in [
+            ("GetText('TOKEN', 2.6, 1)", "female"),
+            ("GetText('TOKEN', 3.5, 1)", "plain"),
+            ("GetText('TOKEN', 2.5, 1)", "plain"),
+            ("GetText('TOKEN', '3', 1)", "female"),
+            ("GetText('TOKEN', 2 ^ 32 + 3, 1)", "plain"),
+            ("GetText('TOKEN', 0 / 0, 1)", "plain"),
+            ("GetText('TOKEN', 2, 1.5)", "plural"),
+            ("GetText('TOKEN', 2, 1.4)", "plain"),
+            ("GetText('TOKEN', 2, 0.5)", "plural"),
+            ("GetText('TOKEN', 2, 2 ^ 32 + 1)", "plural"),
+            ("GetText('TOKEN', 2, 0 / 0)", "plural"),
+            ("GetText('TOKEN', 2, '1')", "plain"),
+            ("GetText('TOKEN', 2, 'x')", "plural"),
+        ] {
+            assert_eq!(got(e), want, "{e}");
+        }
     }
 }

@@ -12,7 +12,7 @@
 //! and its input must not fight the glue's own EditBox focus system for the keyboard's
 //! characters. While it is open it is the keyboard's **sole** consumer: the touch arbiter
 //! ([`crate::touch::classify_touches`]) routes every finger to it as a modal
-//! [`crate::touch::Role::Settings`], and the input pass ([`crate::bindings::run_input_pass`])
+//! [`crate::touch::Role::Settings`], and the input pass ([`crate::host::bindings::run_input_pass`])
 //! skips key messages whole — the field reads the same [`KeyboardInput`] messages itself.
 //! Nothing else does.
 //!
@@ -37,10 +37,11 @@ use bevy::window::PrimaryWindow;
 use benilla_ui::script::{JustifyH, JustifyV, Outline};
 
 use crate::android_prefs::{UiPrefs, SCALE_STEPS};
-use crate::realmlist;
+use benilla_session::realmlist;
 use crate::touch::overlay::OverlayTap;
-use crate::ui_pass::{UiQuad, UiQuads};
-use crate::ui_text::{layout_text_quads, FontSpec, Justify, UiFontAtlas};
+use crate::ui_host::pass::{UiQuad, UiQuads};
+use benilla_ui::text::layout::FontSpec;
+use crate::ui_host::text::{layout_text_quads, Justify, UiFontAtlas};
 
 pub(crate) struct AndroidSettingsPlugin;
 
@@ -59,30 +60,39 @@ impl Plugin for AndroidSettingsPlugin {
                 // reads whatever state the frame settled on.
                 (
                     open_from_overlay
-                        .in_set(crate::ui_script::UiPress)
+                        .in_set(crate::ui_host::script::UiPress)
                         .after(crate::touch::TouchInputSet)
-                        .after(crate::ui_tradeskill::drain_trade_skill)
+                        .after(crate::windows::tradeskill::drain_trade_skill)
                         .before(take_typed)
-                        .before(crate::bindings::BindingSet),
+                        .before(crate::host::bindings::BindingSet),
                     take_typed
-                        .in_set(crate::ui_script::UiPress)
+                        .in_set(crate::ui_host::script::UiPress)
                         .before(take_taps)
-                        .before(crate::bindings::BindingSet),
+                        .before(crate::host::bindings::BindingSet),
                     take_taps
-                        .in_set(crate::ui_script::UiPress)
+                        .in_set(crate::ui_host::script::UiPress)
                         .before(crate::android_keyboard::toggle_keyboard)
-                        .before(crate::bindings::BindingSet),
-                    // No order of its own: it only writes the panel's keyboard height, which the
-                    // paint and the tap hit tests read later in the same frame or the next.
-                    track_ime.in_set(crate::ui_script::UiPress),
+                        .before(crate::host::bindings::BindingSet),
+                    // Its own order against every system it shares `AndroidSettings` with: last
+                    // in the modal band, ahead of the input pass, so the tap handlers settle
+                    // `open` before it reads it and the pass sees the height the frame chose.
+                    track_ime
+                        .in_set(crate::ui_host::script::UiPress)
+                        .after(open_from_overlay)
+                        .after(take_typed)
+                        .after(take_taps)
+                        .after(crate::touch::TouchInputSet)
+                        .after(crate::windows::tradeskill::drain_trade_skill)
+                        .after(crate::synth::apply)
+                        .before(crate::host::bindings::BindingSet),
                 ),
             )
             .add_systems(
                 PostUpdate,
                 paint
-                    .after(crate::cinematic::FadeLayer)
-                    .before(crate::cursor::SoftwareCursorPaint)
-                    .in_set(crate::screen_layer::LayerPaints)
+                    .after(crate::game_world::cinematic::FadeLayer)
+                    .before(crate::ui_host::cursor::SoftwareCursorPaint)
+                    .in_set(crate::ui_host::screen_layer::LayerPaints)
                     .in_set(crate::game_loop::RenderStep::Layers),
             );
         // The device boots into the panel: the server address, the HUD switch and the size step
@@ -201,7 +211,7 @@ impl AndroidSettings {
 /// the credentials from the saved ones.
 fn open_as_entry(
     mut settings: ResMut<AndroidSettings>,
-    realmlist: Res<crate::realmlist::Realmlist>,
+    realmlist: Res<benilla_session::realmlist::Realmlist>,
 ) {
     settings.buffer = realmlist.address().to_string();
     if let Some((user, pass)) = load_credentials() {
@@ -216,7 +226,7 @@ fn open_as_entry(
 /// modal claims them all — so this only ever opens.
 fn open_from_overlay(
     mut settings: ResMut<AndroidSettings>,
-    realmlist: Res<crate::realmlist::Realmlist>,
+    realmlist: Res<benilla_session::realmlist::Realmlist>,
     mut taps: MessageReader<OverlayTap>,
 ) {
     for tap in taps.read() {
@@ -307,16 +317,16 @@ fn track_ime(time: Res<Time>, mut settings: ResMut<AndroidSettings>, mut clock: 
 /// loses focus, because the keyboard never rises for another control.
 fn take_taps(
     mut settings: ResMut<AndroidSettings>,
-    mut realmlist: ResMut<crate::realmlist::Realmlist>,
+    mut realmlist: ResMut<benilla_session::realmlist::Realmlist>,
     mut prefs: ResMut<UiPrefs>,
     mut taps: MessageReader<SettingsTap>,
     mut requests: MessageWriter<crate::android_keyboard::SoftKeyboardRequest>,
     window: Query<&Window, With<PrimaryWindow>>,
     // An `Option`: the cvars plugin is not in every test app's build, the same shape the
     // arbiter's settings read takes.
-    mut cvars: Option<ResMut<crate::cvars::Cvars>>,
+    mut cvars: Option<ResMut<crate::host::cvars::Cvars>>,
     // An `Option`, the same posture: the login plugin is not in every test app's build either.
-    mut auto: Option<ResMut<crate::login::AutoSubmit>>,
+    mut auto: Option<ResMut<crate::glue::login::AutoSubmit>>,
 ) {
     for tap in taps.read() {
         if !settings.open {
@@ -372,7 +382,7 @@ fn take_taps(
             requests.write(crate::android_keyboard::SoftKeyboardRequest(false));
         } else if let Some(i) = l.render_index(at) {
             // The world's render scale rides the `renderScale` CVar whole: the set persists into
-            // Config.wtf and the observer ([`crate::world_backdrop::on_cvar`]) retargets the
+            // Config.wtf and the observer ([`crate::ui_host::world_backdrop::on_cvar`]) retargets the
             // world camera the same flush, so a pick is live before the panel closes.
             if let Some(cvars) = cvars.as_mut() {
                 let outcome = cvars.set("renderScale", &format!("{:.2}", RENDER_STEPS[i]));
@@ -397,7 +407,7 @@ fn take_taps(
                 prefs.save();
                 // The credentials the panel holds, saved whole — a blank account clears the
                 // file, the player's off switch — and handed to the login's one announced
-                // submit ([`crate::login::AutoSubmit`]), so the stock screen runs its connecting
+                // submit ([`crate::glue::login::AutoSubmit`]), so the stock screen runs its connecting
                 // dialog the way a typed login does.
                 if let Some(auto) = auto.as_mut() {
                     if settings.account.is_empty() {
@@ -442,7 +452,7 @@ const ROW_GAP: f32 = 4.0;
 const BUTTON_H: f32 = 48.0;
 
 /// The render-scale steps the panel offers: the world renders at window × step while the
-/// interface stays native ([`crate::world_backdrop::RenderScale`]'s range, the picks a thumb
+/// interface stays native ([`crate::ui_host::world_backdrop::RenderScale`]'s range, the picks a thumb
 /// can hit). The `renderScale` CVar holds the value, whatever the step list knows.
 const RENDER_STEPS: [f32; 4] = [1.0, 0.8, 0.65, 0.5];
 
@@ -609,7 +619,7 @@ fn paint(
     window: Query<&Window, With<PrimaryWindow>>,
     mut quads: ResMut<UiQuads>,
     // An `Option`: the cvars plugin is not in every test app's build.
-    cvars: Option<Res<crate::cvars::Cvars>>,
+    cvars: Option<Res<crate::host::cvars::Cvars>>,
 ) {
     if !settings.open {
         return;
@@ -751,7 +761,7 @@ fn paint(
                 spacing: 0.0,
                 wrap: benilla_ui::script::TextWrap::default(),
             },
-            crate::ui_text::TextSeat::Exact,
+            crate::ui_host::text::TextSeat::Exact,
         );
         drop(e);
         quads.overlays.extend(glyphs.into_iter().map(view));

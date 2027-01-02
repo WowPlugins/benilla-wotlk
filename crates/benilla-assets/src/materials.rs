@@ -18,8 +18,8 @@ use bevy::render::render_resource::{
     binding_types::{sampler, storage_buffer_read_only_sized, texture_2d, uniform_buffer},
     AsBindGroup, AsBindGroupError, BindGroupLayout, BindGroupLayoutEntries, BindGroupLayoutEntry,
     BindingResources, BlendComponent, BlendFactor, BlendOperation, BlendState, Buffer,
-    BufferInitDescriptor, BufferUsages, ColorWrites, CompareFunction, Face, OwnedBindingResource,
-    RenderPipelineDescriptor, SamplerBindingType, ShaderStages, ShaderType,
+    BufferInitDescriptor, BufferUsages, ColorWrites, CompareFunction, Face, FragmentState,
+    OwnedBindingResource, RenderPipelineDescriptor, SamplerBindingType, ShaderStages, ShaderType,
     SpecializedMeshPipelineError, TextureSampleType, TextureViewDimension, UnpreparedBindGroup,
 };
 use bevy::render::renderer::RenderDevice;
@@ -116,6 +116,9 @@ pub struct WowModelKey {
     rig: bool,
     /// The blend twin's re-applied cutout (`clutter_fade.z` bit 10).
     twin_cutout: bool,
+    /// Cut in the shadow maps though drawn opaque (`clutter_fade.z` bit 19,
+    /// `benilla_formats::ShadowRule::cutout`): the caster pipeline gets its fragment stage.
+    caster_cutout: bool,
     /// The far-clip wall compiled out (`clutter_fade.z` bit 14): a twin for a part wholly inside
     /// `farclip`, where the wall cannot cut. A reachable `discard` turns off a tile GPU's
     /// hidden-surface removal for the whole draw.
@@ -147,6 +150,7 @@ impl From<&WowModelMaterial> for WowModelKey {
             unlit_m2: e.model_flags.w > 0.5 && e.model_flags.x < 0.5,
             rig: e.sun_scale.x >= 1.5,
             twin_cutout: markers & 0x400 != 0,
+            caster_cutout: markers & 0x80000 != 0,
             no_far_wall: markers & 0x4000 != 0,
             ui_cell: e.anim_slots.w > 0.5,
             cull_mode: if m.base.double_sided {
@@ -366,7 +370,7 @@ impl Material for WowModelMaterial {
     ) -> Result<(), SpecializedMeshPipelineError> {
         // No world camera runs a prepass, so a prepass pipeline is a shadow map's.
         if key.mesh_key.contains(MeshPipelineKey::DEPTH_PREPASS) {
-            return specialize_shadow_caster(descriptor, layout);
+            return specialize_shadow_caster(descriptor, layout, key.bind_group_data.caster_cutout);
         }
         // Face culling matching `StandardMaterial::specialize` (respecting `INVERT_CULLING`).
         descriptor.primitive.cull_mode = match (
@@ -593,10 +597,12 @@ impl Material for WowModelMaterial {
 
 /// The model lane's shadow-map caster pipeline: `wow_model_shadow.wgsl`'s vertex locations (the
 /// main pass's position, UV and joints), no culling and no raster bias, as the reference renders
-/// its casters (`0x7bbc50`: culling off).
+/// its casters (`0x7bbc50`: culling off). Bevy gives an opaque material's caster no fragment stage;
+/// `caster_cutout` adds the alpha test's ([`WowModelKey::caster_cutout`]).
 fn specialize_shadow_caster(
     descriptor: &mut RenderPipelineDescriptor,
     layout: &MeshVertexBufferLayoutRef,
+    caster_cutout: bool,
 ) -> Result<(), SpecializedMeshPipelineError> {
     let mut attrs = Vec::with_capacity(4);
     for (attr, loc) in [
@@ -617,6 +623,14 @@ fn specialize_shadow_caster(
     if let Some(ds) = descriptor.depth_stencil.as_mut() {
         ds.bias.constant = 0;
         ds.bias.slope_scale = 0.0;
+    }
+    if caster_cutout && descriptor.fragment.is_none() {
+        descriptor.fragment = Some(FragmentState {
+            shader: descriptor.vertex.shader.clone(),
+            shader_defs: descriptor.vertex.shader_defs.clone(),
+            targets: Vec::new(),
+            ..default()
+        });
     }
     Ok(())
 }
@@ -660,7 +674,7 @@ pub struct LiquidExt {
     #[sampler(101, visibility(fragment))]
     pub frames: Handle<Image>,
     /// Which lanes of the shared light this surface reads:
-    /// - `x` = fullbright (magma, slime): the sheet is the opaque body.
+    /// - `x` = fullbright (magma, slime): the sheet times the vertex colour is the opaque body.
     /// - `y` = ocean: rows 15/16 (`Light.dbc` IntBand 14/15), else rows 13/14 (IntBand 16/17).
     /// - `z` = a WMO interior group's liquid, fogged with the interior block (rows 18/19): the
     ///   reference gates its fog on the same as the group's geometry.
@@ -671,7 +685,8 @@ pub struct LiquidExt {
     /// interior.
     #[uniform(102)]
     pub path: Vec4,
-    /// `y` = frame count, `z` = scroll flag, `w` = clock enable.
+    /// `x`, `z` = the seconds a magma or slime sheet takes to slide by one repeat across (u) and
+    /// along (v), 0 to stand still; `y` = frame count; `w` = clock enable.
     #[uniform(102)]
     pub anim: Vec4,
     /// The shared global light, read in both stages (the vertex stage evaluates the sun sheen).
@@ -708,11 +723,12 @@ impl MaterialExtension for LiquidExt {
 }
 
 /// Per-tile terrain splat, one material per ADT tile: each merged-mesh vertex carries its chunk's
-/// four layer indices (`COLOR`) and alpha layer (`UV1.x`), so a tile is one draw.
+/// four layer indices and flags (`COLOR`) and alpha layer (`UV1.x`), so a tile is one draw.
 ///
 /// One repeating sampler (105) serves every array, to stay under Metal's 16 fragment samplers;
 /// `terrain.wgsl` insets the alpha UVs by half a texel so they do not wrap at a chunk edge.
 #[derive(Asset, AsBindGroup, Clone, TypePath)]
+#[bind_group_data(TerrainKey)]
 pub struct TerrainExtension {
     #[texture(100, dimension = "2d_array", visibility(fragment))]
     #[sampler(105, visibility(fragment))]
@@ -728,13 +744,34 @@ pub struct TerrainExtension {
 
     // Binding 106's uniforms, in the field order of the WGSL `TerrainParams`.
     /// `x` = texture tiling factor (repeats per chunk); `y` = 1 on a big-alpha map, where the
-    /// layers blend as a weighted sum; other lanes unused.
+    /// layers blend as a weighted sum; `z` = 1 on a tile with a reflection base layer; `w` = 1 on
+    /// one with a layer that slides or takes no light.
     #[uniform(106)]
     pub params: Vec4,
 
     /// The shared global light, rows 0-5 (light, fog, farclip).
     #[storage(90, read_only, buffer)]
     pub light_buf: Buffer,
+
+    /// The far-clip wall compiled out ([`TerrainKey`]).
+    pub no_far_wall: bool,
+}
+
+/// Pipeline-specialization key for [`TerrainExtension`].
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TerrainKey {
+    /// The far-clip wall compiled out: the twin for a cell wholly inside `farclip`, as
+    /// [`WowModelKey`]'s.
+    no_far_wall: bool,
+}
+
+impl From<&TerrainExtension> for TerrainKey {
+    fn from(e: &TerrainExtension) -> Self {
+        Self {
+            no_far_wall: e.no_far_wall,
+        }
+    }
 }
 
 impl MaterialExtension for TerrainExtension {
@@ -759,8 +796,13 @@ impl MaterialExtension for TerrainExtension {
         _pipeline: &MaterialExtensionPipeline,
         descriptor: &mut RenderPipelineDescriptor,
         layout: &MeshVertexBufferLayoutRef,
-        _key: MaterialExtensionKey<Self>,
+        key: MaterialExtensionKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
+        if let Some(fragment) = descriptor.fragment.as_mut() {
+            if !key.bind_group_data.no_far_wall {
+                fragment.shader_defs.push("WOW_FAR_WALL".into());
+            }
+        }
         if layout.0.contains(crate::adt::ATTRIBUTE_TERRAIN_MCCV) {
             descriptor.vertex.shader_defs.push("TERRAIN_MCCV".into());
             let mccv = layout
@@ -802,7 +844,7 @@ mod tests {
     #[test]
     fn the_static_pass_sums_the_model_lamps_as_the_material_path() {
         let model = include_str!("shaders/wow_model.wgsl");
-        let gx = include_str!("../../benilla-world/src/shaders/static_gx.wgsl");
+        let gx = include_str!("../../benilla-scene/src/shaders/static_gx.wgsl");
         for name in ["fn lamp_in_cells(", "fn point_light_sum("] {
             let body = |src: &str| {
                 let at = src.find(name).expect("in both");
@@ -818,7 +860,7 @@ mod tests {
     #[test]
     fn a_model_takes_four_lamps_of_its_cells_and_clutter_three() {
         let model = include_str!("shaders/wow_model.wgsl");
-        let gx = include_str!("../../benilla-world/src/shaders/static_gx.wgsl");
+        let gx = include_str!("../../benilla-scene/src/shaders/static_gx.wgsl");
         assert!(model.contains("var slots = 4u;"));
         assert!(model.contains("lamp_in_cells(pos_range.xyz, anchor), slots == 4u"));
         let clutter = &model[model
@@ -851,6 +893,41 @@ mod tests {
         );
         let terrain = include_str!("shaders/terrain.wgsl");
         assert!(terrain.contains("shadow_lit = wow_shadow::terrain_term("));
+    }
+
+    /// `Terrain1.bls` lights each layer's texture before it blends them, leaves out the light of a
+    /// layer with MCLY `0x80` alone, and takes the shadow, the sheen and the fog after the blend, on
+    /// every layer. A cube's lookup takes no slide.
+    #[test]
+    fn a_ground_layer_is_lit_before_the_blend_and_shadowed_after() {
+        let src = include_str!("shaders/terrain.wgsl").replace('\r', "");
+        let light = "return select(primary, vec3<f32>(1.0), (flags & LAYER_UNLIT) != 0);";
+        assert!(src.contains(light));
+        assert!(src.contains("const LAYER_SLIDES: i32 = 0x40;"));
+        assert!(src.contains("const LAYER_UNLIT: i32 = 0x80;"));
+        assert!(src.contains("texel.rgb * layer_light(flags, primary), texel.a)"));
+        assert!(src.contains("env0.rgb * layer_light(flags.x, primary), env0.a)"));
+        assert!(src.contains("splat_samp, in.env_dir, max(-li.x - 1, 0)"));
+        // Both blends, three layers over the base.
+        let fragment = &src[src.find("fn fragment(").expect("the fragment stage")..];
+        for (index, flags) in [
+            ("li.y", "flags.y"),
+            ("li.z", "flags.z"),
+            ("li.w", "flags.w"),
+        ] {
+            let call = format!("layer_texel({index}, {flags}, tiled, ddx, ddy, primary)");
+            assert_eq!(fragment.matches(&call).count(), 2, "{call}");
+        }
+        let order = [
+            "layer_texel(li.w, flags.w,",
+            "let lit = texel.rgb;",
+            "let diffuse_term = lit * (0.3 * shadow_lit + 0.7);",
+            "clamp(diffuse_term + spec_term,",
+            "let factor = in.fog;",
+        ]
+        .map(|step| fragment.rfind(step).expect(step));
+        assert!(order.is_sorted(), "{order:?}");
+        assert!(!fragment.contains("* primary"), "the light is taken once");
     }
 
     /// The sky depth law for the WMO skybox, the one sky element on the model lane.
@@ -934,6 +1011,22 @@ mod tests {
         assert_eq!(at(0), shallow, "row 0 is the shallow endpoint verbatim");
     }
 
+    /// 12340's magma material (`0x8a6090`): the sheet times the vertex colour (`psLiquidMagma.bls`),
+    /// slid along both axes, and fogged by the program's own rate (`vsLiquidMagma.bls`) in a building
+    /// too. Water keeps its colours, and the linear fog of its interior arm.
+    #[test]
+    fn magma_multiplies_its_vertex_colour_slides_and_fogs_by_the_rate() {
+        let src = include_str!("shaders/liquid.wgsl").replace('\r', "");
+        let arm = &src[src.find("if (w.kind.x > 0.5) {").expect("the magma arm")..];
+        let arm = &arm[..arm.find("\n    }").expect("closed")];
+        assert!(arm.contains("let body = in.vcolor.rgb * detail.rgb;"));
+        assert!(arm.contains("apply_fog(body, in.fog, in.room_fog), 1.0)"));
+        assert!(src.contains("return uv + vec2<f32>(slide(w.anim.x), slide(w.anim.z));"));
+        // The vertex fog's rate: 1 on the fixed-function interior water arm, never on magma.
+        assert!(src.contains("let rate = select(own_rate, 1.0, fixed_function);"));
+        assert!(src.contains("        w.kind.z > 0.5 && w.kind.x < 0.5,\n"));
+    }
+
     /// A unified TRANS batch's two passes keep their own fogs (`0x7a9380`): the lit pass the scene
     /// fog (`0x7a9656`), the ambient pass the group's (`0x7a96ea`), never black (`0x7a9877` is the
     /// fixed-function fallback). Fogging the sum toward `MOCV.a × fog` sank a dark-MOCV surface to
@@ -947,6 +1040,23 @@ mod tests {
         );
         assert!(src.contains("mix(fog_rgb, pass_amb, factor)"));
         assert!(src.contains("mix(wow_light.fog_color.xyz, pass_lit, lit_factor)"));
+    }
+
+    /// A TRANS batch's two passes blend by SRC_ALPHA/ZERO and INV_SRC_ALPHA/ONE (blends 9 and 7,
+    /// `0x7a9680`, `0x7a9740`, `0x7accd1`, `0x7ace1e`), with the pixel shader's alpha: MOCV.a, times
+    /// the effect's where the batch names one. A batch without one is an opaque material's, whose
+    /// texel alpha never counts (`0x7a94e4`-`0x7a94f3`, `0x7acb5c`-`0x7acb6e`).
+    #[test]
+    fn a_trans_batch_weights_its_passes_by_its_effects_alpha() {
+        let src = include_str!("shaders/wow_model.wgsl");
+        assert!(src.contains("let pass_a = select(1.0, base.a, combined);"));
+        assert!(src.contains("case 84u: { e.texel = t0; }"));
+        assert!(src.contains("trans_w = mocv.a * pass_a;"), "unified");
+        assert!(
+            src.contains("lit_rgb = mix(baked_pass, lit_rgb, pass_a);")
+                && src.contains("baked = baked_pass * (1.0 - trans_a * pass_a);"),
+            "classic"
+        );
     }
 
     /// The caster gate (`0x834660`) reads the batch's whole alpha, the constant its material holds
@@ -989,5 +1099,30 @@ mod tests {
         let value = &src[at..][..src[at..].find(';').expect("closed")];
         let value: f32 = value.rsplit(' ').next().unwrap().parse().expect("a float");
         assert!(0.5 / 255.0 < value && value <= 1.0 / 255.0, "{value}");
+    }
+
+    /// A model's highlight is emission, which its batch colour doesn't multiply (`0x8201e6`-
+    /// `0x82033f`): a black batch under the mouse shows its texture in the highlight's colour, and a
+    /// lit one's colour goes in ahead of the one clamp. Mod and Mod2x take neither (`0x820229`-
+    /// `0x820237`).
+    #[test]
+    fn a_black_batch_still_shows_the_highlight() {
+        let src = include_str!("shaders/wow_model.wgsl").replace('\r', "");
+        assert!(src.contains("return tex * clamp(unlit_sum, vec3<f32>(0.0), vec3<f32>(1.0));"));
+        assert!(
+            !src.contains("wow_m2_unlit(base"),
+            "the unlit texel comes out of the coloured one again, which is 0 on a black batch"
+        );
+        let law = "return clamp(lit_model * c28 + highlight, vec3<f32>(0.0), vec3<f32>(1.0));";
+        let (vertex, fragment) = src.split_at(src.find("fn fragment(").expect("the fragment"));
+        assert!(vertex.contains(law));
+        let at = vertex.find("var c28 = inst_tint;").expect("the colour");
+        let colour = &vertex[at..vertex.find(law).unwrap()];
+        for part in ["if (highlighted) {", "vc.rgb", "m.tint.rgb", "matanim"] {
+            assert!(colour.contains(part), "{part}: {colour}");
+        }
+        assert!(fragment
+            .contains("if (highlighted && !is_wmo) {\n        lit_rgb = m2_tex * in.lit_primary;"));
+        assert!(fragment.contains("rgb = base.rgb * select(1.0, 0.5, is_mod2x);"));
     }
 }

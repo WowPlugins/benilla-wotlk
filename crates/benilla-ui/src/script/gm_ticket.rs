@@ -4,9 +4,10 @@
 //! `UPDATE_TICKET` event. The category list, the survey tables and the survey's answers
 //! (`0xc1e8c4`, `0xc1e8d8`, `0xc1e900`) are the app's, read and written at the call.
 
+use crate::script::binding_abi::text_of;
 use mlua::{Lua, MultiValue, Value};
 
-use super::binding_abi::{ftol, number_arg};
+use super::binding_abi::{chop, ftol, ftol_arg};
 
 /// One ticket verb's send, through its sender's gate.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,16 +142,6 @@ impl SurveyAnswers {
     }
 }
 
-/// `lua_isstring` then `lua_tolstring`: a string, or a number in its string form.
-fn ticket_text(lua: &Lua, v: Option<&Value>) -> mlua::Result<Option<String>> {
-    match v {
-        Some(v @ (Value::String(_) | Value::Integer(_) | Value::Number(_))) => {
-            Ok(lua.coerce_string(v.clone())?.map(|s| s.to_string_lossy()))
-        }
-        _ => Ok(None),
-    }
-}
-
 /// The send through the lent view, the text check's refusal shown inside the call (`0x5ac170`).
 fn send(lua: &Lua, intent: GmTicketIntent) {
     if let Some(key) = super::live::write_live(|l| l.gm_ticket_send(intent)).flatten() {
@@ -202,7 +193,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "NewGMTicket",
         lua.create_function(|lua, args: MultiValue| {
-            let text = ticket_text(lua, args.front())?;
+            let text = text_of(lua, args.front())?;
             let (Some(text), Some(&Value::Boolean(need_response))) = (text, args.get(1)) else {
                 return Err(mlua::Error::runtime(
                     "Usage: NewGMTicket(ticketDescription, needResponse)",
@@ -224,7 +215,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "UpdateGMTicket",
         lua.create_function(|lua, args: MultiValue| {
-            let Some(text) = ticket_text(lua, args.front())? else {
+            let Some(text) = text_of(lua, args.front())? else {
                 return Err(mlua::Error::runtime(
                     "Usage: UpdateGMTicket(ticketDescription)",
                 ));
@@ -241,7 +232,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "GMResponseNeedMoreHelp",
         lua.create_function(|lua, args: MultiValue| {
-            let Some(text) = ticket_text(lua, args.front())? else {
+            let Some(text) = text_of(lua, args.front())? else {
                 return Err(mlua::Error::runtime(
                     "Usage: GMResponseNeedMoreHelp(newTicketDescription)",
                 ));
@@ -271,7 +262,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "GMReportLag",
         lua.create_function(|lua, kind: Value| {
-            let kind = number_arg(lua, kind, "Usage: GMReportLag(number)")?;
+            let kind = ftol_arg(lua, kind, "Usage: GMReportLag(number)")?;
             let kind = (kind as u32).wrapping_sub(1);
             send(lua, GmTicketIntent::ReportLag { kind });
             Ok(())
@@ -282,7 +273,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "GMSurveyQuestion",
         lua.create_function(|lua, index: Value| {
-            let index = number_arg(lua, index, "Usage: GMSurveyGetQuestion(index)")?;
+            let index = ftol_arg(lua, index, "Usage: GMSurveyGetQuestion(index)")?;
             Ok(with_survey(|survey| {
                 let qid = survey.question(index)?;
                 survey
@@ -298,7 +289,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "GMSurveyNumAnswers",
         lua.create_function(|lua, index: Value| {
-            let index = number_arg(lua, index, "Usage: GMSurveyGetNumAnswers(questionIndex)")?;
+            let index = ftol_arg(lua, index, "Usage: GMSurveyGetNumAnswers(questionIndex)")?;
             Ok(with_survey(|survey| Some(survey.num_answers(index))).unwrap_or(0))
         })?,
     )?;
@@ -336,13 +327,13 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Nil);
             let q = lua.coerce_number(arg(0))?;
             let rank = lua.coerce_number(arg(1))?;
-            let comment = ticket_text(lua, args.get(2))?;
+            let comment = text_of(lua, args.get(2))?;
             let (Some(q), Some(rank), Some(comment)) = (q, rank, comment) else {
                 return Err(mlua::Error::runtime(
                     "Usage: GMSurveyAnswerSubmit(question, rank, comment)",
                 ));
             };
-            let slot = (ftol(q) as u32).wrapping_sub(1) as usize;
+            let slot = (chop(q) as u32).wrapping_sub(1) as usize;
             if slot >= SURVEY_QUESTIONS {
                 return Err(mlua::Error::runtime(format!(
                     "GMSurveyAnswerSubmit: Questions limited from 1 to {SURVEY_QUESTIONS}"
@@ -362,7 +353,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "GMSurveyCommentSubmit",
         lua.create_function(|lua, args: MultiValue| {
-            let Some(comment) = ticket_text(lua, args.front())? else {
+            let Some(comment) = text_of(lua, args.front())? else {
                 return Err(mlua::Error::runtime(
                     "Usage: GMSurveyCommentSubmit(comment)",
                 ));

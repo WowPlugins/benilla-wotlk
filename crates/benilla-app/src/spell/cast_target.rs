@@ -17,7 +17,7 @@
 //! `0x80` instead raises the local no-target/invalid-target refusal; STRING bit 13 remains
 //! unmodeled and refuses locally with "Invalid target".
 
-use crate::creature_anim::move_flags::MoveFlags;
+use crate::units::creature_anim::move_flags::MoveFlags;
 use benilla_formats::SpellDisplay;
 use benilla_ui::script::CastAt;
 use bevy::ecs::system::SystemParam;
@@ -25,12 +25,12 @@ use bevy::prelude::*;
 
 use super::bind_gates::{bind_gates, unit_alive};
 use super::group_relation::{GroupInputs, GroupRoster};
-use crate::creature_type::CreatureTypeSources;
-use crate::names::NameCache;
-use crate::net::{GuidIndex, ObjectStore, Reputations, SelfGuid, SelfPlayer};
 use crate::target::{can_assist, can_attack, Factions, Selection};
-use crate::unit_auras::UnitAuras;
+use crate::units::creature_type::CreatureTypeSources;
+use crate::units::names::NameCache;
+use crate::units::unit_auras::UnitAuras;
 use benilla_protocol::messages::OwnerFallback;
+use benilla_session::net::{GuidIndex, ObjectStore, Reputations, SelfGuid, SelfPlayer};
 
 /// `TARGET_FLAG_*` bits of the client's targeting flag word.
 const TF_UNIT: u32 = 0x0002;
@@ -89,6 +89,8 @@ pub(crate) enum CastWireTarget {
     SelfImplicit,
     /// Mask `TARGET_FLAG_UNIT` (0x2) and this guid, possibly the player's own.
     Unit(u64),
+    /// The target bind's corpse arm (`0x80c1e5`-`0x80c27f`): a corpse bit and its guid.
+    Corpse(u64, benilla_protocol::messages::CorpseTarget),
     /// Mask `TARGET_FLAG_ITEM` (0x10) and this item guid, sent on the press: only the main-hand
     /// imbue binds an item from the cast itself; every other item target comes from a click.
     Item(u64),
@@ -96,12 +98,9 @@ pub(crate) enum CastWireTarget {
     /// targeting check). Each click seam tests the word with its own mask, so one word can serve
     /// several: Opening and Pick Lock take a bag item or a world GameObject.
     Targeting(u32),
-    /// Do not send; show this client error.
+    /// Do not send; show this client error, once the range and inhibit checks pass (the resolve at `0x80d727`, its
+    /// refusals `0x80d73a`-`0x80d7ea`).
     Refused(u8),
-    /// A refusal the reference raises in its cast tail after the target resolve returns false. That
-    /// tail runs after the requirement validator, so it fires at the cursor-entry point in
-    /// [`super::send_spell_cast`], not at the resolver's return.
-    RefusedAtArm(u8),
 }
 
 /// Where the target resolve takes its candidate guid. The main hand is taken instead of the
@@ -185,17 +184,27 @@ pub(crate) struct CastContext<'a> {
     /// The caster's movement flags (the client's `[unit+0x7cc]`), read by the requirement
     /// validator's moving gate.
     pub(crate) self_move_flags: MoveFlags,
+    /// The caster's swim status, which the water refusal reads (`[unit+0xa30] & 0x200000`,
+    /// `0x739f7d`): ours [`crate::player::Player::swim_status`]; a pet's, whose bit we do not
+    /// keep, its movement word's SWIMMING.
+    pub(crate) self_swimming: bool,
     /// The auto-dismount check's verdict (`0x71b0c0`): a mounted cast dismounts instead of
     /// refusing.
     pub(crate) auto_dismount: bool,
+    /// The caster's stand state (`0x739ec3`), our own the client copy ([`AutoChecks::stand_state`]).
+    pub(crate) stand_state: u8,
     /// The auto-stand check (`0x71b090`).
     pub(crate) auto_stand: bool,
     /// The auto-unshift check (`0x71b130`).
     pub(crate) auto_unshift: bool,
     /// The caster's aura table: the toggle-cancel scans and the crowd-control exemption read it.
     pub(crate) self_auras: Option<&'a UnitAuras>,
+    /// The aura-262 waiver's table (`0x72aaf0`): the last known unit up the caster's `UNIT_FIELD_CREATEDBY` chain.
+    pub(crate) self_owner_auras: Option<&'a UnitAuras>,
     /// The cast's unit candidate's aura table, the target aura-spell legs' read.
     pub(crate) target_auras: Option<&'a UnitAuras>,
+    /// The current map's difficulty, at which the aura-spell legs read their spells (`0x802850`).
+    pub(crate) difficulty: Option<u32>,
     /// The caster's combo points on the cast's target, the finisher gate's read
     /// (`GetComboPoints(target)`, the player's at `0x80d518`, the pet's at `0x80d54e`).
     pub(crate) combo_points: u8,
@@ -264,19 +273,18 @@ pub(crate) struct CastTargeting<'w, 's> {
     /// The creature-type gate's template cache and form table; a harness without them resolves
     /// no type.
     names: Option<Res<'w, NameCache>>,
-    spells: Option<Res<'w, crate::ui_action::Spells>>,
+    spells: Option<Res<'w, crate::windows::action::Spells>>,
     self_transform: Query<'w, 's, &'static Transform, With<SelfPlayer>>,
     transforms: Query<'w, 's, &'static Transform>,
     /// `Option`: the body exists only in world, and the cast-result handler must fetch this param
     /// anywhere. With no body the moving gate passes and the server decides.
     player: Option<Res<'w, crate::player::Player>>,
-    /// `autoDismount` and `autoDismountFlying`; a harness without them reads the defaults.
-    auto_dismount: Option<Res<'w, AutoDismount>>,
     auto: AutoChecks<'w>,
     /// The caster's and the selection's reach and motion, for the range gate.
     range_units: super::RangeUnits<'w, 's>,
     /// The player's and the pet's combo banks; a harness without them holds none.
     combo: Option<Res<'w, super::ComboPoints>>,
+    difficulty: crate::windows::party::SpellDifficulty<'w>,
 }
 
 impl CastTargeting<'_, '_> {
@@ -337,17 +345,11 @@ impl CastTargeting<'_, '_> {
                 .player
                 .as_deref()
                 .map_or(MoveFlags::empty(), |p| p.move_flags()),
-            auto_dismount: {
-                let cvars = self.auto_dismount.as_deref().copied().unwrap_or_default();
-                super::validator::can_auto_dismount(
-                    self_store.map_or(0, |s| s.0.unit_flags()),
-                    self.player
-                        .as_deref()
-                        .map_or(MoveFlags::empty(), |p| p.move_flags()),
-                    cvars.ground,
-                    cvars.flying,
-                )
-            },
+            self_swimming: self.player.as_deref().is_some_and(|p| p.swim_status),
+            auto_dismount: self
+                .auto
+                .dismount(self_store.map_or(0, |s| s.0.unit_flags())),
+            stand_state: self_store.map_or(0, |s| self.auto.stand_state(s)),
             auto_stand: self.auto.stand(),
             auto_unshift: self_store.is_some_and(|s| {
                 let form = u32::from(s.0.unit_shapeshift_form());
@@ -355,9 +357,29 @@ impl CastTargeting<'_, '_> {
                 self.auto.unshift(s, row.map_or(0, |f| f.flags))
             }),
             self_auras: self.self_auras.iter().next(),
+            self_owner_auras: self
+                .creator_auras(self_store.map(|store| (store, self.self_auras.iter().next()))),
             target_auras: selected.and_then(|e| self.unit_auras.get(e).ok()),
+            difficulty: self.difficulty.index(),
             combo_points: self.combo_on(false, 0),
         }
+    }
+
+    /// `0x72aaf0`'s creator walk from `start` (`UNIT_FIELD_CREATEDBY`), the last known unit's aura table.
+    fn creator_auras<'a>(
+        &'a self,
+        start: Option<(&'a ObjectStore, Option<&'a UnitAuras>)>,
+    ) -> Option<&'a UnitAuras> {
+        let start = start?;
+        let unit = |guid: u64| -> Option<(&'a ObjectStore, Option<&'a UnitAuras>)> {
+            let e = *self.index.as_deref()?.0.get(&guid)?;
+            let store = self.stores.get(e).ok()?;
+            store
+                .0
+                .is_unit()
+                .then(|| (store, self.unit_auras.get(e).ok()))
+        };
+        crate::spell::aura_waiver::created_by_owner(start, unit).1
     }
 
     /// `GetComboPoints(target)` on the player's bank or the pet's (`0x513920`, `0x5d3520`), a 0
@@ -432,11 +454,16 @@ impl CastTargeting<'_, '_> {
         ctx.self_move_flags = entity
             .and_then(|e| self.range_units.move_flags(e))
             .unwrap_or(MoveFlags::empty());
+        ctx.self_swimming = ctx
+            .self_move_flags
+            .intersects(crate::units::creature_anim::move_flags::SWIMMING);
         // The auto checks answer for the active player alone (`0x71b090`, `0x71b0c0`, `0x71b130`).
+        ctx.stand_state = store.map_or(0, |s| s.0.unit_stand_state());
         ctx.auto_dismount = false;
         ctx.auto_stand = false;
         ctx.auto_unshift = false;
         ctx.self_auras = entity.and_then(|e| self.unit_auras.get(e).ok());
+        ctx.self_owner_auras = self.creator_auras(store.map(|store| (store, ctx.self_auras)));
         ctx.combo_points = self.combo_on(true, target.unwrap_or(0));
         ctx
     }
@@ -446,9 +473,9 @@ impl CastTargeting<'_, '_> {
     /// `vm` answering the focus and a name.
     pub(crate) fn aim(
         &self,
-        tokens: &crate::ui_unit::UnitTokens,
+        tokens: &crate::windows::unit::UnitTokens,
         at: &CastAt,
-        vm: crate::ui_unit::VmUnits<'_>,
+        vm: crate::windows::unit::VmUnits<'_>,
     ) -> Aim {
         match at {
             CastAt::Selection => Aim::Selection,
@@ -546,6 +573,35 @@ impl AutoChecks<'_> {
         self.posture.as_deref().copied().unwrap_or_default().stand
     }
 
+    /// Our stand state as the client keeps it (`0x6d64e0`, `[player+0x1920]`): set as it is sent,
+    /// ahead of the server's echo in `own`.
+    pub(crate) fn stand_state(&self, own: &ObjectStore) -> u8 {
+        let echoed = own.0.unit_stand_state();
+        self.player
+            .as_deref()
+            .map_or(echoed, |p| p.committed_stand_state(echoed))
+    }
+
+    /// Our mover's movement flags (`+0x44`), empty without the player resource.
+    pub(crate) fn move_flags(&self) -> MoveFlags {
+        self.player
+            .as_deref()
+            .map_or(MoveFlags::empty(), |p| p.move_flags())
+    }
+
+    /// The auto-dismount check (`0x71b0c0`) for our unit, carrying `unit_flags`.
+    pub(crate) fn dismount(&self, unit_flags: u32) -> bool {
+        let cvars = self.dismount.as_deref().copied().unwrap_or_default();
+        super::validator::can_auto_dismount(
+            unit_flags,
+            self.player
+                .as_deref()
+                .map_or(MoveFlags::empty(), |p| p.move_flags()),
+            cvars.ground,
+            cvars.flying,
+        )
+    }
+
     /// The auto-unshift check (`0x71b130`) for `own`, in a form whose row carries `form_flags`.
     pub(crate) fn unshift(&self, own: &ObjectStore, form_flags: u32) -> bool {
         super::validator::can_auto_unshift(
@@ -574,7 +630,7 @@ impl Default for SecureAbilityToggle {
 /// `autoSelfCast`'s, `autoDismount`'s, `autoDismountFlying`'s, `autoStand`'s, `autoUnshift`'s and
 /// `secureAbilityToggle`'s change callbacks: flags.
 pub(crate) fn on_cvar(
-    ev: On<crate::cvars::CvarChanged>,
+    ev: On<crate::host::cvars::CvarChanged>,
     mut auto: ResMut<AutoSelfCast>,
     mut dismount: ResMut<AutoDismount>,
     mut posture: ResMut<AutoPosture>,
@@ -712,7 +768,7 @@ pub(crate) fn resolve_cast_target(
             }
             // Empty hand: not a cursor. The cast tail re-tests the attribute, clears the word and
             // raises 0x2d, jumping over the cursor arm.
-            None => return CastWireTarget::RefusedAtArm(ERR_MAINHAND_EMPTY),
+            None => return CastWireTarget::Refused(ERR_MAINHAND_EMPTY),
             // A residual the item arm cannot clear waits at the cursor in the reference; no
             // shipped row has one (all 22 carry `Targets == 0x10`).
             Some(_) => {}
@@ -730,16 +786,29 @@ pub(crate) fn resolve_cast_target(
         }
         return CastWireTarget::Refused(ERR_INVALID_TARGET);
     }
+    // The target bind's corpse arm (`0x80c1e5`-`0x80c27f`): a corpse candidate binds its corpse bit
+    // and guid from the corpse's facts, never the unit arm's health and reaction reads.
+    let corpse_candidate = rel.target_store.is_some_and(|s| s.0.is_corpse());
+    if let (Some(guid), Some(store)) =
+        (cand.selection, rel.target_store.filter(|s| s.0.is_corpse()))
+    {
+        let facts = crate::spell::targeting::CorpseFacts::of(store, rel.factions, rel.self_store);
+        if let Some(bit) = crate::spell::targeting::bind_arm(word, facts) {
+            if word & !bit.target_flag() == 0 {
+                return CastWireTarget::Corpse(guid, bit);
+            }
+        }
+    }
     // The selection. A unit the gates or the relation checks refuse binds nothing, so the fallback
-    // below gets its turn.
-    if let Some(guid) = cand.selection {
+    // below gets its turn. A corpse candidate never takes the unit arm or its autoSelfCast fallback.
+    if let Some(guid) = cand.selection.filter(|_| !corpse_candidate) {
         let is_self = cand.caster == Some(guid);
         if unit_binds(Some(def), word, is_self, rel) {
             return CastWireTarget::Unit(guid);
         }
     }
     // The fallback: the active player, behind autoSelfCast, through the same gates.
-    if auto_self_cast {
+    if auto_self_cast && !corpse_candidate {
         if let Some(guid) = cand.caster {
             let self_rel = TargetRelations {
                 target_store: rel.self_store,
@@ -840,11 +909,11 @@ mod tests {
         // `UNIT_FIELD_FLAGS` bit 3 (player-controlled) on us alone selects the attack check's mixed
         // arm; with no catalog the reaction resolves neutral, so the enemy bit clears. Both carry
         // `UNIT_FIELD_HEALTH` (22): a store with none reads dead to the gates.
-        let me = crate::net::ObjectStore(ObjectFields::from_pairs(&[
+        let me = benilla_session::net::ObjectStore(ObjectFields::from_pairs(&[
             (benilla_protocol::field::FIELD_UNIT_HEALTH, 100),
             (benilla_protocol::field::FIELD_UNIT_FLAGS, 1 << 3),
         ]));
-        let it = crate::net::ObjectStore(ObjectFields::from_pairs(&[
+        let it = benilla_session::net::ObjectStore(ObjectFields::from_pairs(&[
             (benilla_protocol::field::FIELD_UNIT_HEALTH, 100),
             (benilla_protocol::field::FIELD_UNIT_FACTIONTEMPLATE, 0),
         ]));
@@ -853,7 +922,7 @@ mod tests {
             target_owner_store: None,
             self_store: Some(&me),
             factions: None,
-            reputations: &Reputations(Vec::new(), Vec::new()),
+            reputations: &Reputations::default(),
             types: Default::default(),
             group: Default::default(),
         };
@@ -929,7 +998,7 @@ mod tests {
             (benilla_protocol::field::FIELD_UNIT_FACTIONTEMPLATE, 35),
             (benilla_protocol::field::FIELD_UNIT_FLAGS, 0x1000),
         ]));
-        let reputations = Reputations(Vec::new(), Vec::new());
+        let reputations = Reputations::default();
         let rel = |target| TargetRelations {
             target_store: Some(target),
             target_owner_store: None,
@@ -1097,7 +1166,7 @@ mod tests {
                 true,
                 &rel_none()
             ),
-            CastWireTarget::RefusedAtArm(ERR_MAINHAND_EMPTY),
+            CastWireTarget::Refused(ERR_MAINHAND_EMPTY),
             "no main hand — \"Your weapon hand is empty\", never the item cursor"
         );
         // A stone, poison, oil or enchant: the same word without the attribute.
@@ -1145,7 +1214,11 @@ mod tests {
     }
 
     fn rel_none() -> TargetRelations<'static> {
-        static EMPTY: Reputations = Reputations(Vec::new(), Vec::new());
+        static EMPTY: Reputations = Reputations(
+            Vec::new(),
+            Vec::new(),
+            benilla_session::net::FactionSlots::ZERO,
+        );
         TargetRelations {
             target_store: None,
             target_owner_store: None,
@@ -1155,6 +1228,105 @@ mod tests {
             types: Default::default(),
             group: Default::default(),
         }
+    }
+
+    /// Our cast's context carries our body's swim status for the water refusal (`0x739f7d`), not
+    /// the movement word's SWIMMING.
+    #[test]
+    fn our_cast_s_context_carries_the_swim_status() {
+        use bevy::ecs::system::RunSystemOnce;
+        let swimming = |status: bool, word: MoveFlags| {
+            let mut world = World::new();
+            world.insert_resource(SelfGuid(Some(0x10)));
+            world.insert_resource(AutoSelfCast(true));
+            world.insert_resource(Reputations::default());
+            world.insert_resource(GuidIndex::default());
+            let mut player = crate::player::Player::with_move_flags(word);
+            player.swim_status = status;
+            world.insert_resource(player);
+            world
+                .run_system_once(|targeting: CastTargeting| targeting.context().self_swimming)
+                .expect("the targeting system runs")
+        };
+        let swim = crate::units::creature_anim::move_flags::SWIMMING;
+        assert!(
+            swimming(true, MoveFlags::empty()),
+            "the bit without the word"
+        );
+        assert!(!swimming(false, swim), "the word without the bit");
+    }
+
+    /// A pet cast's context carries the aura table of the last known unit up `UNIT_FIELD_CREATEDBY` (`0x72aaf0`).
+    #[test]
+    fn pet_context_finds_the_creators_aura_table() {
+        use crate::units::unit_auras::UnitAuras;
+        use bevy::ecs::system::RunSystemOnce;
+        const OWNER: u64 = 0x10;
+        const PET: u64 = 0x20;
+        let mut world = World::new();
+        world.insert_resource(SelfGuid(Some(OWNER)));
+        world.insert_resource(AutoSelfCast(true));
+        world.insert_resource(Reputations::default());
+        world.insert_resource(GuidIndex::default());
+        let owner = world
+            .spawn(ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[
+                (benilla_protocol::field::FIELD_OBJECT_TYPE, 0x19),
+            ])))
+            .id();
+        let pet = world
+            .spawn(ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[
+                (benilla_protocol::field::FIELD_OBJECT_TYPE, 0x9),
+                (benilla_protocol::field::FIELD_UNIT_CREATEDBY, OWNER as u32),
+                (benilla_protocol::field::FIELD_UNIT_CREATEDBY + 1, 0),
+            ])))
+            .id();
+        world
+            .resource_mut::<GuidIndex>()
+            .0
+            .extend([(OWNER, owner), (PET, pet)]);
+        let answers = |world: &mut World, mask: u32| {
+            let spells = crate::windows::action::Spells {
+                catalog: benilla_formats::SpellCatalog::from_displays(
+                    [(
+                        2620u32,
+                        SpellDisplay {
+                            spell_family: 7,
+                            effect_apply_aura: [262, 0, 0],
+                            effect_spell_class_mask: [[mask, 0, 0], [0; 3], [0; 3]],
+                            ..Default::default()
+                        },
+                    )]
+                    .into_iter()
+                    .collect(),
+                ),
+                ..crate::windows::action::Spells::empty_for_tests()
+            };
+            world
+                .run_system_once(move |targeting: CastTargeting| {
+                    let ctx = targeting.pet_context(PET, None, false);
+                    let asked = SpellDisplay {
+                        spell_family: 7,
+                        spell_family_flags: 1 << 5,
+                        ..Default::default()
+                    };
+                    crate::spell::aura_waiver::affected_by_aura(
+                        ctx.self_owner_auras,
+                        &spells.catalog,
+                        262,
+                        &asked,
+                    )
+                })
+                .expect("the targeting system runs")
+        };
+        assert!(!answers(&mut world, 1 << 5), "the owner holds no aura yet");
+        world
+            .entity_mut(owner)
+            .insert(UnitAuras::of(1, &[(0, 2620, 1)]));
+        assert!(answers(&mut world, 1 << 5), "the pet reaches its owner");
+        assert!(
+            !answers(&mut world, 1 << 6),
+            "the aura's mask must name the asked spell"
+        );
     }
 }
 
@@ -1190,9 +1362,9 @@ pub(crate) struct RangeFactsView<'w, 's> {
     factions: Option<Res<'w, Factions>>,
     reputations: Option<Res<'w, Reputations>>,
     /// The group the party and raid tables read at the call.
-    group: Option<Res<'w, crate::ui_party::GroupState>>,
+    group: Option<Res<'w, crate::windows::party::GroupState>>,
     names: Option<Res<'w, NameCache>>,
-    spells: Option<Res<'w, crate::ui_action::Spells>>,
+    spells: Option<Res<'w, crate::windows::action::Spells>>,
     self_transform: Query<'w, 's, &'static Transform, (With<SelfPlayer>, With<ObjectStore>)>,
     transforms: Query<'w, 's, &'static Transform, With<ObjectStore>>,
     range_units: super::RangeUnits<'w, 's>,

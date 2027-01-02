@@ -7,7 +7,8 @@ use benilla_protocol::messages::{ObjectType, SpeedKind, SplineMode};
 use benilla_protocol::{EntityKind, MoveSpeeds, ObjectFields, SessionEvent};
 use bevy::prelude::*;
 
-use crate::net::{GuidIndex, NetEvents, ObjectStore, UnitMoveModes, UnitSpeeds};
+use crate::net::UnitMoveModes;
+use benilla_session::net::{GuidIndex, NetEvents, ObjectStore, UnitSpeeds};
 
 const GUID: u64 = 0xF130_0000_1234_0001;
 
@@ -56,6 +57,7 @@ fn updates() -> Vec<SessionEvent> {
             guid: GUID,
             kind: SpeedKind::Run,
             speed: 14.0,
+            from_spline: false,
         },
         SessionEvent::SplineMoveMode {
             guid: GUID,

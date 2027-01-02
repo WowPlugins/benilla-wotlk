@@ -3,7 +3,7 @@
 //! behind Lua's `PlaySound`, hashes the name into this table.
 //!
 //! 30 fields and 120-byte records in 12340: 5875's 29, then `SoundEntriesAdvancedID`, set on
-//! 1,617 of the 12,941 rows and not read.
+//! 1,617 of the 12,941 rows ([`SoundKit::advanced_id`]).
 
 use std::collections::HashMap;
 
@@ -58,11 +58,23 @@ pub struct SoundKitCatalog {
     kits: HashMap<u32, SoundKit>,
     /// Lowercased `Name` to id: the reference's name hash ignores case.
     by_name: HashMap<String, u32>,
+    /// The highest row id (`0x4c9331` reads the table's max id for the intro cooldown array).
+    max_id: u32,
 }
 
 impl SoundKitCatalog {
     pub fn get(&self, id: u32) -> Option<&SoundKit> {
         self.kits.get(&id)
+    }
+
+    /// Every kit, in no order.
+    pub fn iter(&self) -> impl Iterator<Item = &SoundKit> {
+        self.kits.values()
+    }
+
+    /// The highest row id; `0x4c9330` takes max id + 1 as the intro cooldown array's length.
+    pub fn max_id(&self) -> u32 {
+        self.max_id
     }
 
     /// A kit by its `Name`, ignoring case, as the by-name play finds it.
@@ -83,6 +95,11 @@ impl SoundKitCatalog {
     /// An empty catalog for consumers' unit tests.
     pub fn empty_for_tests() -> Self {
         Self::from_kits(Vec::new())
+    }
+
+    /// A catalog of `rows`, for consumers' unit tests.
+    pub fn from_rows(rows: impl IntoIterator<Item = SoundKit>) -> Self {
+        Self::from_kits(rows.into_iter().collect())
     }
 
     /// A catalog of file-less kits, `(id, name)` in row order, for consumers' unit tests.
@@ -109,13 +126,19 @@ impl SoundKitCatalog {
     fn from_kits(rows: Vec<SoundKit>) -> Self {
         let mut kits = HashMap::with_capacity(rows.len());
         let mut by_name = HashMap::with_capacity(rows.len());
+        let mut max_id = 0;
         for kit in rows {
             if !kit.name.is_empty() {
                 by_name.insert(kit.name.to_ascii_lowercase(), kit.id);
             }
+            max_id = max_id.max(kit.id);
             kits.insert(kit.id, kit);
         }
-        Self { kits, by_name }
+        Self {
+            kits,
+            by_name,
+            max_id,
+        }
     }
 }
 

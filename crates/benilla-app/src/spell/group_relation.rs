@@ -14,8 +14,8 @@ use bevy::prelude::*;
 use benilla_protocol::messages::{ObjectType, OwnerFallback};
 
 use super::cast_target::TargetRelations;
-use crate::net::{ObjectStore, SelfGuid};
-use crate::ui_party::{raid_row_guids, GroupState};
+use crate::windows::party::{raid_row_guids, GroupState};
+use benilla_session::net::{ObjectStore, SelfGuid};
 
 /// `UNIT_FIELD_FLAGS & 0x8`, `UNIT_FLAG_PLAYER_CONTROLLED` (vmangos `UnitDefines.h:548`), which
 /// both predicates test on both units.
@@ -218,13 +218,13 @@ pub(crate) mod fixture {
 mod tests {
     use super::fixture::*;
     use super::*;
-    use crate::net::Reputations;
     use crate::spell::cast_target::{
         cast_target_mask, resolve_cast_target, unit_binds, CastCandidates, CastWireTarget,
     };
     use crate::spell::targeting::corpse_fixture as fx;
     use benilla_formats::SpellDisplay;
     use benilla_protocol::messages::GroupMemberEntry;
+    use benilla_session::net::Reputations;
     use bevy::ecs::system::RunSystemOnce;
 
     const ME: u64 = 1;
@@ -261,7 +261,7 @@ mod tests {
             target_owner_store: owner,
             self_store: Some(me),
             factions: None,
-            reputations: &Reputations(Vec::new(), Vec::new()),
+            reputations: &Reputations::default(),
             types: Default::default(),
             group: GroupInputs {
                 self_guid: Some(ME),
@@ -301,7 +301,7 @@ mod tests {
             target_owner_store: None,
             self_store: Some(&me),
             factions: None,
-            reputations: &Reputations(Vec::new(), Vec::new()),
+            reputations: &Reputations::default(),
             types: Default::default(),
             group: GroupInputs {
                 self_guid: Some(ME),
@@ -480,7 +480,7 @@ mod tests {
     #[test]
     fn the_party_and_raid_bits_clear_for_the_group_and_only_when_assistable() {
         let factions = fx::factions();
-        let reputations = Reputations(Vec::new(), Vec::new());
+        let reputations = Reputations::default();
         let roster = GroupRoster {
             party: vec![MEMBER, ORC_MEMBER],
             raid: vec![ME, MEMBER, RAIDER, ORC_MEMBER],
@@ -578,7 +578,7 @@ mod tests {
     #[test]
     fn a_raid_word_spell_pressed_on_a_party_member_binds_him() {
         let factions = fx::factions();
-        let reputations = Reputations(Vec::new(), Vec::new());
+        let reputations = Reputations::default();
         let roster = GroupRoster {
             party: vec![MEMBER],
             raid: Vec::new(),
@@ -639,7 +639,7 @@ mod tests {
         let mut chain = benilla_formats::open_chain(&data).expect("open chain");
         let catalog = benilla_formats::load_spell_catalog(&mut chain).expect("Spell.dbc");
         let factions = fx::factions();
-        let reputations = Reputations(Vec::new(), Vec::new());
+        let reputations = Reputations::default();
         let roster = GroupRoster {
             party: vec![MEMBER],
             raid: Vec::new(),
@@ -741,7 +741,7 @@ mod tests {
         // (`0x6d900a`).
         {
             let mut group = world.resource_mut::<GroupState>();
-            group.group_type = crate::ui_party::GROUPTYPE_RAID;
+            group.group_type = crate::windows::party::GROUPTYPE_RAID;
             group.members = vec![entry(MEMBER, 0), entry(RAIDER, 1), entry(STRANGER, 0)];
             group.reseat_party();
         }

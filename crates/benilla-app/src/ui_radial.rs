@@ -5,7 +5,7 @@
 //! ring is part of the pad, not of the game's interface. It must survive TOGGLEUI, an addon must
 //! not be able to move or break it, and a finger must never have to reach it through the Lua
 //! hit-test. It is the device layer's own surface, so it draws in the same append lane
-//! ([`crate::ui_pass::UiQuads::overlays`], cleared every frame) and in the same visual language as
+//! ([`crate::ui_host::pass::UiQuads::overlays`], cleared every frame) and in the same visual language as
 //! the stick and the overlay buttons: translucent discs, the game's own sun-gold for the pick.
 //!
 //! The shape is a dark wheel with a gold rim carrying one disc per entry — the entry's mark drawn
@@ -24,8 +24,9 @@ use bevy::window::PrimaryWindow;
 use benilla_ui::script::{JustifyH, JustifyV, Outline, TextWrap};
 
 use crate::pad::{PadMapper, RADIAL_ITEMS};
-use crate::ui_pass::{UiQuad, UiQuads};
-use crate::ui_text::{layout_text_quads, FontSpec, Justify, TextSeat, UiFontAtlas};
+use crate::ui_host::pass::{UiQuad, UiQuads};
+use benilla_ui::text::layout::FontSpec;
+use crate::ui_host::text::{layout_text_quads, Justify, TextSeat, UiFontAtlas};
 
 /// The ring's radius, a fraction of the window's shorter side: a third of the screen, so twelve
 /// names sit clear of each other and of a thumb resting at the middle.
@@ -92,9 +93,9 @@ impl Plugin for RadialHudPlugin {
             // rebuild, between the fading screen's layer and the cursor's. No cross-schedule
             // `.after` for the pad's poll — that runs in `Update`, and this in `PostUpdate`.
             drive_radial
-                .after(crate::cinematic::FadeLayer)
-                .before(crate::cursor::SoftwareCursorPaint)
-                .in_set(crate::screen_layer::LayerPaints)
+                .after(crate::game_world::cinematic::FadeLayer)
+                .before(crate::ui_host::cursor::SoftwareCursorPaint)
+                .in_set(crate::ui_host::screen_layer::LayerPaints)
                 .in_set(crate::game_loop::RenderStep::Layers),
         );
     }

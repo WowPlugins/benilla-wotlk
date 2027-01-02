@@ -4,7 +4,7 @@
 use mlua::{Lua, Value};
 
 use super::{CursorMoney, CursorPayload};
-use crate::script::binding_abi::{flag, number_arg};
+use crate::script::binding_abi::{chop_arg, flag, ftol_arg};
 use crate::script::Model;
 
 /// The coin icon for an amount of copper: `GetCoinIcon`'s table, thresholds signed. The loot
@@ -95,38 +95,12 @@ pub(crate) fn pickup_trade_money(model: &mut crate::script::ModelGuard<'_>, amou
     true
 }
 
-/// Signed currency breakdown (`0x7e7c70`): gold, silver, copper; negative amounts stay in copper.
-fn currency_parts(amount: i32) -> [i32; 3] {
-    let (gold, rem) = if amount >= 10_000 {
-        (amount / 10_000, amount % 10_000)
-    } else {
-        (0, amount)
-    };
-    let (silver, copper) = if rem >= 100 {
-        (rem / 100, rem % 100)
-    } else {
-        (0, rem)
-    };
-    [gold, silver, copper]
-}
-
-/// The coin text (`0x7e7d80`): each denomination present through `GOLD_AMOUNT`, `SILVER_AMOUNT`
-/// or `COPPER_AMOUNT`, gold first, joined by `separator`; "" for no coin.
-pub(crate) fn currency_text(lua: &Lua, copper: i32, separator: &str) -> String {
-    let [gold, silver, copper] = currency_parts(copper);
-    [
-        (gold, "GOLD_AMOUNT"),
-        (silver, "SILVER_AMOUNT"),
-        (copper, "COPPER_AMOUNT"),
-    ]
-    .into_iter()
-    .filter(|&(v, _)| v != 0)
-    .map(|(v, key)| {
-        let tmpl = crate::strings::global(lua, key).unwrap_or_default();
-        crate::strings::fill(&tmpl, &[crate::strings::Arg::D(v.into())])
+/// The coin text (`0x7e7d80`, [`crate::strings::coin_text`]) into a buffer of `size` bytes,
+/// each template through the engine's string lookup.
+pub(crate) fn currency_text(lua: &Lua, amount: i32, separator: &str, size: usize) -> String {
+    crate::strings::coin_text(amount, separator, size, &|key| {
+        crate::script::get_text::global_text(lua, key)
     })
-    .collect::<Vec<_>>()
-    .join(separator)
 }
 
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
@@ -152,7 +126,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "PickupPlayerMoney",
         lua.create_function(|lua, amount: Value| {
-            let n = number_arg(lua, amount, "Usage: PickupPlayerMoney(amount)")? as u32;
+            let n = chop_arg(lua, amount, "Usage: PickupPlayerMoney(amount)")? as u32;
             let mut model = crate::script::model_mut_of(lua);
             pickup_player_money(&mut model, n);
             Ok(())
@@ -177,7 +151,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "PickupTradeMoney",
         lua.create_function(|lua, amount: Value| {
-            let n = number_arg(lua, amount, "Usage: PickupTradeMoney(amount)")?;
+            let n = ftol_arg(lua, amount, "Usage: PickupTradeMoney(amount)")?;
             let mut model = crate::script::model_mut_of(lua);
             pickup_trade_money(&mut model, n);
             Ok(())
@@ -189,9 +163,10 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "GetCoinText",
         lua.create_function(|lua, (amount, separator): (Value, Option<mlua::String>)| {
-            let n = number_arg(lua, amount, "Usage: GetCoinText(amount [,separator])")?;
+            let n = chop_arg(lua, amount, "Usage: GetCoinText(amount [,separator])")?;
             let separator = separator.map_or_else(|| ", ".to_string(), |s| s.to_string_lossy());
-            Ok(currency_text(lua, n, &separator))
+            // The binding's buffer is 1024 bytes (`0x510ca4`).
+            Ok(currency_text(lua, n, &separator, 0x400))
         })?,
     )?;
     // GetCoinTextureString(amount [, fontHeight]) (`0x510d00` → `0x7e7e10`): each denomination
@@ -204,9 +179,12 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, args: mlua::MultiValue| {
             let mut args = args.into_iter();
             let amount = args.next().unwrap_or(Value::Nil);
-            let n = number_arg(lua, amount, "Usage: GetCoinText(amount, fontHeight)")?;
+            let n = chop_arg(lua, amount, "Usage: GetCoinText(amount, fontHeight)")?;
             let height = match args.next() {
-                Some(v) => lua.coerce_number(v)?.map_or(14, |h| h as i64 as i32),
+                // `_ftol2` (`0x510d4a`), where the amount is cast inline (`0x510d69`).
+                Some(v) => lua
+                    .coerce_number(v)?
+                    .map_or(14, crate::script::binding_abi::ftol),
                 None => 14,
             };
             let unit = |key: &str, v: i32| {
@@ -223,7 +201,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             if n == 0 {
                 return Ok(unit("COPPER_AMOUNT_TEXTURE", 0));
             }
-            let [gold, silver, copper] = currency_parts(n);
+            let [gold, silver, copper] = crate::strings::coin_parts(n);
             let parts: Vec<String> = [
                 (gold, "GOLD_AMOUNT_TEXTURE"),
                 (silver, "SILVER_AMOUNT_TEXTURE"),
@@ -239,7 +217,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "GetCoinIcon",
         lua.create_function(|lua, amount: Value| {
-            let n = number_arg(lua, amount, "Usage: GetCoinIcon(amount)")?;
+            let n = chop_arg(lua, amount, "Usage: GetCoinIcon(amount)")?;
             Ok(coin_icon(i64::from(n)))
         })?,
     )?;
@@ -265,6 +243,28 @@ mod tests {
         );
         assert_eq!(s.eval::<String>("return GetCoinText(0)").unwrap(), "");
         assert!(s.eval::<String>("return GetCoinText('x')").is_err());
+    }
+
+    /// `0x7e7dcb`: each template is the engine's string lookup (`0x819d40`, -1, 0): the plural
+    /// twin first, a number as its text; and the separator goes in only after a text
+    /// (`0x7e7dac`).
+    #[test]
+    fn coin_text_reads_its_templates_through_the_string_lookup() {
+        let s = crate::script::UiScript::new().unwrap();
+        s.run(
+            r#"GOLD_AMOUNT = "%d Gold" GOLD_AMOUNT_P1 = "%d Golds"
+               SILVER_AMOUNT = 7 COPPER_AMOUNT = "%d Copper""#,
+        )
+        .unwrap();
+        assert_eq!(
+            s.eval::<String>("return GetCoinText(20304)").unwrap(),
+            "2 Golds, 7, 4 Copper"
+        );
+        s.run(r#"GOLD_AMOUNT_P1 = "" "#).unwrap();
+        assert_eq!(
+            s.eval::<String>("return GetCoinText(20304)").unwrap(),
+            "7, 4 Copper"
+        );
     }
     use crate::script::cursor::CursorPayload;
     use crate::script::UiScript;

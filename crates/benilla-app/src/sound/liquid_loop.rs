@@ -10,7 +10,7 @@ use bevy::prelude::*;
 use benilla_assets::coords::{bevy_to_wow, wow_to_bevy};
 use benilla_assets::{LiquidTables, WorldAssets};
 
-use crate::net::{Embodied, SelfPlayer};
+use benilla_session::net::{Embodied, SelfPlayer};
 
 use super::kit::{
     play_kit_ext, set_source_kit_gain, source_kit_playing, stop_source_kit, KitRef, PlayExtras,
@@ -160,8 +160,8 @@ fn drive_liquid_loop(
                 l.at = at;
                 if let Ok((mut tf, mut global)) = emitters.get_mut(l.emitter) {
                     tf.translation = wow_to_bevy(at);
-                    // A root: its pose now, for the readers ahead of Bevy's pass.
-                    *global = crate::pass_now::propagated(None, &tf);
+                    // A root, placed by the step that moves it.
+                    *global = (*tf).into();
                 }
                 return;
             }
@@ -182,7 +182,7 @@ fn spawn_loop(kit: u32, at: [f32; 3], commands: &mut Commands) -> Loop {
     let emitter = commands
         .spawn((
             Transform::from_translation(wow_to_bevy(at)),
-            // Spawned after Bevy's transform pass: a root's pose is its own.
+            // Made in the render, past the animate: a root's place is its own.
             GlobalTransform::from_translation(wow_to_bevy(at)),
         ))
         .id();

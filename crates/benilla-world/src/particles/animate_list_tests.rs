@@ -21,7 +21,6 @@ fn sim_app() -> App {
         .init_resource::<crate::wmo_portal::CameraInteriorClaim>()
         .init_resource::<crate::liquid::Underwater>()
         .init_resource::<crate::liquid::WaterIndex>()
-        .init_resource::<avian3d::collider_tree::ColliderTrees>()
         .insert_resource(TimeUpdateStrategy::ManualDuration(
             std::time::Duration::from_millis(100),
         ))
@@ -57,17 +56,12 @@ fn spawn_host(app: &mut App, at: [f32; 3], linked: bool) -> Entity {
     let host = DoodadAnimHost {
         meshes: Vec::new(),
         fade: EmitterFade::sphere(1.0, center),
-        clip: None,
-        armed_at: 0.0,
-        window_hi: f32::NEG_INFINITY,
-        anim_id: None,
         linked,
         // The culls keep what stands ahead of the camera.
         kept: at[0] > 0.0,
         active: false,
         drawn: false,
         parked_at: 0.0,
-        fade_out: None,
     };
     app.world_mut()
         .spawn((host, GlobalTransform::from_translation(center)))
@@ -183,6 +177,341 @@ fn pool(app: &App, e: Entity) -> (usize, f32) {
 fn pushed(app: &App) -> usize {
     let q = app.world().resource::<buffer::EffectQuads>();
     q.verts.len() + q.particles.len()
+}
+
+/// The numbers of the stock water splash: 250 particles at once that live 0.3 s, whose next edge
+/// comes while they live, and one after that when they are gone.
+#[test]
+fn a_burst_fills_its_pool_and_adds_nothing_until_a_slot_is_free() {
+    let mut app = sim_app();
+    let host = spawn_host(&mut app, [10.0, 0.0, 0.0], true);
+    let e = spawn_on_host(&mut app, host);
+    {
+        let mut c = app.world_mut().get_mut::<ParticleEmitter>(e).unwrap();
+        c.def.flags |= 0x8000;
+        c.def.timing = benilla_formats::EmitTiming::constant(250.0);
+        c.def.params = benilla_formats::EmitParams::constant(ParamsNow {
+            lifespan: 0.3,
+            ..crate::testing::particle_params_now()
+        });
+    }
+    // The first update has no time to emit in.
+    app.update();
+    app.update();
+    let (live, first) = pool(&app, e);
+    assert_eq!(live, 86, "0.3 s x 250 x 1.15");
+    let rise = |app: &mut App| {
+        app.world_mut()
+            .get_mut::<ParticleEmitter>(e)
+            .unwrap()
+            .gate_prev = false;
+        app.update();
+    };
+    rise(&mut app);
+    let (live, second) = pool(&app, e);
+    assert_eq!(live, 86, "a second edge finds the pool full");
+    assert!(second > first, "and the same particles in it");
+    for _ in 0..4 {
+        app.update();
+    }
+    assert_eq!(pool(&app, e).0, 0, "the lost ones are not owed");
+    rise(&mut app);
+    assert_eq!(pool(&app, e).0, 86, "with free slots it bursts again");
+    app.world_mut()
+        .get_mut::<ParticleEmitter>(e)
+        .unwrap()
+        .def
+        .timing = benilla_formats::EmitTiming::constant(500.0);
+    app.update();
+    assert_eq!(cloud(&app, e).pool, 86, "it grows with a burst alone");
+    rise(&mut app);
+    assert_eq!(cloud(&app, e).pool, 172);
+}
+
+/// A burst whose particles are all gone while its track is off fires on the track's next edge: the
+/// off frame arms it (`0x830a47`-`0x830a49`) ahead of the skip of an idle emitter (`0x830c2f`).
+#[test]
+fn a_burst_gone_dark_with_no_particles_left_fires_on_its_next_edge() {
+    let mut app = sim_app();
+    let host = spawn_host(&mut app, [10.0, 0.0, 0.0], true);
+    let e = spawn_on_host(&mut app, host);
+    let time = |app: &mut App, on: f32| {
+        let track = benilla_formats::ScalarAnim {
+            period: 0.0,
+            step: true,
+            wrap: true,
+            gseq: false,
+            keys: vec![(0.0, on)],
+        };
+        let mut c = app.world_mut().get_mut::<ParticleEmitter>(e).unwrap();
+        c.def.timing = benilla_formats::EmitTiming::gated_slots(100.0, vec![Some(track)]);
+    };
+    {
+        let mut c = app.world_mut().get_mut::<ParticleEmitter>(e).unwrap();
+        c.def.flags |= 0x8000;
+        c.def.params = benilla_formats::EmitParams::constant(ParamsNow {
+            lifespan: 0.3,
+            ..crate::testing::particle_params_now()
+        });
+    }
+    time(&mut app, 1.0);
+    app.update();
+    app.update();
+    let burst = pool(&app, e).0;
+    assert!(burst > 0);
+    for _ in 0..5 {
+        app.update();
+    }
+    assert_eq!(pool(&app, e).0, 0, "one burst, its track still on");
+    time(&mut app, 0.0);
+    app.update();
+    time(&mut app, 1.0);
+    app.update();
+    assert_eq!(pool(&app, e).0, burst);
+}
+
+/// A pour that keeps more than 1024 particles alive.
+#[test]
+fn a_pours_pool_is_as_large_as_its_rate_needs() {
+    let mut app = sim_app();
+    let host = spawn_host(&mut app, [10.0, 0.0, 0.0], true);
+    let e = spawn_on_host(&mut app, host);
+    {
+        let mut c = app.world_mut().get_mut::<ParticleEmitter>(e).unwrap();
+        c.def.timing = benilla_formats::EmitTiming::constant(3000.0);
+        c.def.params = benilla_formats::EmitParams::constant(ParamsNow {
+            lifespan: 1.0,
+            ..crate::testing::particle_params_now()
+        });
+    }
+    for _ in 0..15 {
+        app.update();
+    }
+    let live = pool(&app, e).0;
+    assert!(
+        (2400..=3300).contains(&live),
+        "about a second's worth, {live}"
+    );
+    app.world_mut()
+        .get_mut::<ParticleEmitter>(e)
+        .unwrap()
+        .def
+        .timing = benilla_formats::EmitTiming::constant(10.0);
+    app.update();
+    assert_eq!(
+        cloud(&app, e).pool,
+        3449,
+        "a lower rate takes no slots away"
+    );
+}
+
+/// The cap is on the draw: the particles past it live on.
+#[test]
+fn an_emitter_draws_the_first_4096_of_its_particles() {
+    let mut app = sim_app();
+    let host = spawn_host(&mut app, [10.0, 0.0, 0.0], true);
+    let e = spawn_on_host(&mut app, host);
+    app.world_mut()
+        .get_mut::<ParticleEmitter>(e)
+        .unwrap()
+        .def
+        .timing = benilla_formats::EmitTiming::constant(6000.0);
+    for _ in 0..12 {
+        app.update();
+    }
+    let before = pushed(&app);
+    app.update();
+    let live = pool(&app, e).0;
+    assert!(live > 4500, "{live} live");
+    assert_eq!(pushed(&app) - before, 4096);
+}
+
+/// Of a depth-sorted emitter's particles the nearest stay undrawn, in the world's frame and in its
+/// model's.
+#[test]
+fn a_depth_sorted_emitter_draws_its_farthest_particles() {
+    for model_space in [false, true] {
+        let mut app = sim_app();
+        let host = spawn_host(&mut app, [10.0, 0.0, 0.0], true);
+        let e = spawn_on_host(&mut app, host);
+        {
+            let mut c = app.world_mut().get_mut::<ParticleEmitter>(e).unwrap();
+            c.def.flags |= 0x2;
+            if model_space {
+                c.def.flags |= 0x10;
+            }
+            assert_eq!(c.def.model_space(), model_space);
+            c.def.timing = benilla_formats::EmitTiming::constant(6000.0);
+        }
+        for _ in 0..12 {
+            app.update();
+        }
+        let c = cloud(&app, e);
+        // The camera looks along WoW's +X, Bevy's -Z.
+        let depth = |p: &Particle| {
+            if model_space {
+                p.pos.x
+            } else {
+                -p.pos.z
+            }
+        };
+        let (drawn, left) = c.particles.split_at(4096);
+        assert!(left.len() > 400, "{} undrawn", left.len());
+        let nearest = drawn.iter().map(depth).fold(f32::MAX, f32::min);
+        let farthest = left.iter().map(depth).fold(f32::MIN, f32::max);
+        assert!(nearest >= farthest, "{nearest} drawn, {farthest} not");
+    }
+}
+
+/// A child with a head and a tail quad draws half as many.
+#[test]
+fn a_child_emitter_draws_under_the_same_cap() {
+    let mut app = sim_app();
+    let host = spawn_host(&mut app, [10.0, 0.0, 0.0], true);
+    let e = spawn_on_host(&mut app, host);
+    {
+        let mut c = app.world_mut().get_mut::<ParticleEmitter>(e).unwrap();
+        let mut def = crate::testing::plain_particle_def();
+        def.flags |= 0x8000 | 0x40000;
+        def.timing = benilla_formats::EmitTiming::constant(4096.0);
+        let mut child = ChildEmitter::bare(def);
+        child.texture = c.texture.clone();
+        c.accumulator = 1.0;
+        c.children = vec![child];
+    }
+    app.update();
+    let before = pushed(&app);
+    app.update();
+    let c = cloud(&app, e);
+    let kids = c.children[0].particles.len();
+    assert!(kids > 2048, "{kids} live");
+    assert_eq!(pushed(&app) - before, c.live() + 2048);
+}
+
+/// A recursion model's emitter takes its pool from its parent's.
+#[test]
+fn a_child_emitter_bursts_no_more_than_its_pool() {
+    let mut app = sim_app();
+    let host = spawn_host(&mut app, [10.0, 0.0, 0.0], true);
+    let e = spawn_on_host(&mut app, host);
+    let mut def = crate::testing::plain_particle_def();
+    def.flags |= 0x8000;
+    def.timing = benilla_formats::EmitTiming::constant(250.0);
+    def.params = benilla_formats::EmitParams::constant(ParamsNow {
+        lifespan: 0.3,
+        ..crate::testing::particle_params_now()
+    });
+    let mut child = ChildEmitter::bare(def);
+    child.pool = 0;
+    {
+        let mut c = app.world_mut().get_mut::<ParticleEmitter>(e).unwrap();
+        // One slot: 0.9 x 1 x 1.15, truncated.
+        c.def.timing = benilla_formats::EmitTiming::constant(1.0);
+        c.def.params = benilla_formats::EmitParams::constant(ParamsNow {
+            lifespan: 0.9,
+            ..crate::testing::particle_params_now()
+        });
+        c.accumulator = 1.0;
+        c.children = vec![child];
+    }
+    app.update();
+    app.update();
+    let c = cloud(&app, e);
+    assert_eq!((c.pool, c.live()), (1, 1), "the parent's one particle");
+    assert_eq!(c.children[0].pool, 86);
+    assert_eq!(c.children[0].particles.len(), 86);
+}
+
+/// An emitter of 2 a second and its recursion model's of 2 a second for each particle of it: each
+/// starts 250 ms in, half its interval.
+#[test]
+fn a_pour_and_a_childs_pour_start_half_an_interval_in() {
+    let mut app = sim_app();
+    let host = spawn_host(&mut app, [10.0, 0.0, 0.0], true);
+    let e = spawn_on_host(&mut app, host);
+    let mut def = crate::testing::plain_particle_def();
+    def.timing = benilla_formats::EmitTiming::constant(2.0);
+    def.params = benilla_formats::EmitParams::constant(ParamsNow {
+        lifespan: 9.0,
+        ..crate::testing::particle_params_now()
+    });
+    {
+        let mut c = app.world_mut().get_mut::<ParticleEmitter>(e).unwrap();
+        c.def.timing = def.timing.clone();
+        c.def.params = def.params.clone();
+        c.children = vec![ChildEmitter::bare(def)];
+    }
+    let mut born = None;
+    let mut child_born = None;
+    for _ in 0..12 {
+        app.update();
+        let at = app.world().resource::<Time>().elapsed().as_millis();
+        let c = cloud(&app, e);
+        if c.live() > 0 {
+            born.get_or_insert(at);
+        }
+        if !c.children[0].particles.is_empty() {
+            child_born.get_or_insert(at);
+        }
+    }
+    assert_eq!(born, Some(300), "the step that passes 250 ms");
+    assert_eq!(child_born, Some(500), "250 ms of its parent's particle");
+}
+
+/// Births of an emitter of `rate` a second 100 yd off over 2 s, and of its child emitter of the
+/// same rate, marked [`FullEmissionRate`] or not.
+fn births_at_100_yd(marked: bool) -> (usize, usize) {
+    let mut app = sim_app();
+    let at = benilla_assets::coords::wow_to_bevy([100.0, 0.0, 0.0]);
+    let e = spawn_framed(&mut app, EmitterFrames::default(), at, None);
+    let mut def = crate::testing::plain_particle_def();
+    def.timing = benilla_formats::EmitTiming::constant(40.0);
+    def.params = benilla_formats::EmitParams::constant(ParamsNow {
+        lifespan: 60.0,
+        ..crate::testing::particle_params_now()
+    });
+    {
+        let mut c = app.world_mut().get_mut::<ParticleEmitter>(e).unwrap();
+        c.def.timing = def.timing.clone();
+        c.def.params = def.params.clone();
+        c.children = vec![ChildEmitter::bare(def)];
+    }
+    if marked {
+        app.world_mut().entity_mut(e).insert(FullEmissionRate);
+    }
+    // The first update steps no time.
+    for _ in 0..21 {
+        app.update();
+    }
+    let c = cloud(&app, e);
+    (c.live(), c.children[0].particles.len())
+}
+
+/// The distance factor is 0.25 at 100 yd (`0x97d8dc`-`0x97d919`), and an emitter with the flag
+/// skips it (`0x97d8cf`).
+#[test]
+fn a_full_rate_emitter_keeps_its_rate_at_100_yd() {
+    let (marked, _) = births_at_100_yd(true);
+    let (unmarked, _) = births_at_100_yd(false);
+    assert_eq!((marked, unmarked), (80, 20));
+}
+
+/// A recursion model's emitters never take the flag from their parent's, which `0x6f75f0` walks
+/// alone: a particle of either parent births at the factor's quarter.
+#[test]
+fn a_full_rate_emitters_children_still_thin_out() {
+    let (marked, marked_child) = births_at_100_yd(true);
+    let (unmarked, unmarked_child) = births_at_100_yd(false);
+    // Four times the parents, so about four times the children, never sixteen.
+    let per_parent = |child: usize, parent: usize| child as f32 / parent as f32;
+    let (a, b) = (
+        per_parent(marked_child, marked),
+        per_parent(unmarked_child, unmarked),
+    );
+    assert!(
+        (a / b - 1.0).abs() < 0.1,
+        "{marked_child}/{marked} against {unmarked_child}/{unmarked}"
+    );
 }
 
 /// A baked attachment visibility table whose id 0 holds a constant `shown` byte.
@@ -315,6 +644,49 @@ fn a_hidden_attached_models_emitter_freezes_until_shown() {
     );
 }
 
+/// An attached model's cloud sorts at the depth of the model at the head of its chain
+/// (`0x82e371`), an unattached one's at its own model's. Within that depth both sort by the
+/// emitter's own place on its own model (`0x822c46`-`0x822ca2`).
+#[test]
+fn an_attached_models_cloud_sorts_at_its_hosts_origin() {
+    let at = |x: f32| benilla_assets::coords::wow_to_bevy([x, 0.0, 0.0]);
+    for attached in [false, true] {
+        let mut app = sim_app();
+        let mut spawn = |x| {
+            app.world_mut()
+                .spawn(GlobalTransform::from_translation(at(x)))
+                .id()
+        };
+        let (unit, item) = (spawn(12.0), spawn(10.0));
+        spawn_framed(
+            &mut app,
+            EmitterFrames {
+                owner: Some((item, [0.0; 3])),
+                anchor: Some(item),
+                sort_group: Some(unit.to_bits()),
+                sort_host: attached.then_some(unit),
+                ..default()
+            },
+            at(10.0),
+            None,
+        );
+        for _ in 0..4 {
+            app.update();
+        }
+        let quads = app.world().resource::<buffer::EffectQuads>();
+        let sort = quads.draws.last().and_then(|d| d.sort).expect("it draws");
+        assert_eq!(sort.origin, at(if attached { 12.0 } else { 10.0 }));
+        let own =
+            benilla_assets::coords::wow_to_bevy(crate::testing::plain_particle_def().position);
+        assert_ne!(own, Vec3::ZERO, "off its model's origin");
+        assert!(
+            sort.center.distance(at(10.0) + own) < 1e-3,
+            "{:?}",
+            sort.center
+        );
+    }
+}
+
 /// A destroyed owner frees its emitter whatever the animate list says: an unlinked emitter whose
 /// pool is frozen still despawns with its owner (`0x828a00` decides the update, never the free).
 #[test]
@@ -432,7 +804,7 @@ fn an_attachment_visibility_track_freezes_the_childs_emitter_until_shown() {
 
 /// The scene gate hides and shows a child root ahead of the frame's draw: the
 /// emitters' visibility check reads this frame's `Visibility` writes, not the previous frame's
-/// propagated flag, so a just-shown child emits on that frame.
+/// flag, so a just-shown child emits on that frame.
 #[test]
 fn a_just_shown_child_root_is_visible_this_frame() {
     use bevy::camera::visibility::Visibility;
@@ -470,23 +842,16 @@ fn a_just_shown_child_root_is_visible_this_frame() {
 /// `0x82b280`), so an upper-body overlay's node on bone 1 wins over a heavier base on bone 0.
 #[test]
 fn an_attachment_visibility_track_samples_the_record_bones_overlay_sequence() {
-    use bevy::animation::graph::AnimationNodeIndex;
+    use crate::rig_anim::{AnimClock, AnimPlayer};
     use bevy::ecs::system::RunSystemOnce;
 
-    let base = AnimationNodeIndex::new(0);
-    let upper = AnimationNodeIndex::new(1);
-    // Bone 0 is the leg outside the upper subtree (mask group 2); bone 1 is in it.
-    let mut pose = benilla_assets::PoseSource {
-        bone_masks: vec![1 << 2, 0],
+    let pose = benilla_assets::PoseSource {
+        bone_parents: vec![-1, 0],
         ..Default::default()
     };
-    pose.set_node(base, 0, 0);
-    pose.set_node(upper, 1, 1 << 2);
-    pose.set_node_seq(base, 0);
-    let clip = |node, seq_index| benilla_assets::AnimClip {
+    let clip = |seq_index| benilla_assets::AnimClip {
         anim_id: 0,
         seq_index,
-        node,
         looping: true,
         duration: 4.0,
         move_speed: 0.0,
@@ -496,25 +861,23 @@ fn an_attachment_visibility_track_samples_the_record_bones_overlay_sequence() {
         bounds_min: Vec3::ZERO,
         bounds_max: Vec3::ZERO,
         events: Vec::new().into(),
-        arm_nodes: None,
-        upper_node: None,
         frequency: 0,
         replay: (0, 0),
         poses_bones: false,
+        outgoing_clamps: false,
     };
     let anims = benilla_assets::ModelAnimations {
-        graph: Handle::default(),
-        clips: vec![clip(base, 0), clip(upper, 1)],
-        hand_close: [None, None],
+        clips: vec![clip(0), clip(1)],
         playable_animation_lookup: Vec::new(),
         animation_lookup: Vec::new(),
         global_bones: Vec::new(),
         first_seq: None,
         pose: std::sync::Arc::new(pose),
     };
-    let mut player = AnimationPlayer::default();
-    player.play(base).set_weight(8.0);
-    player.play(upper).set_weight(1.0);
+    let mut player = AnimPlayer::default();
+    let clock = AnimClock::default();
+    player.arm_held(0, 0, &anims.clips[0], 0, &clock);
+    player.arm_held(1, 1, &anims.clips[1], 0, &clock);
     let track = |base_shown: bool, overlay_shown: bool| {
         let constant = |v: bool| benilla_formats::KeyAnim {
             period: 0.0,
@@ -557,23 +920,15 @@ fn an_attachment_visibility_track_samples_the_record_bones_overlay_sequence() {
 /// so an upper-body overlay's node on bone 1 wins over a heavier base on bone 0.
 #[test]
 fn an_emitters_clock_samples_the_overlay_on_its_own_bone() {
-    use bevy::animation::graph::AnimationNodeIndex;
+    use crate::rig_anim::{AnimClock, AnimPlayer};
 
-    let base = AnimationNodeIndex::new(0);
-    let upper = AnimationNodeIndex::new(1);
-    // Bone 0 is the leg outside the upper subtree (mask group 2); bone 1 is in it.
-    let mut pose = benilla_assets::PoseSource {
-        bone_masks: vec![1 << 2, 0],
+    let pose = benilla_assets::PoseSource {
+        bone_parents: vec![-1, 0],
         ..Default::default()
     };
-    pose.set_node(base, 0, 0);
-    pose.set_node(upper, 1, 1 << 2);
-    pose.set_node_seq(base, 0);
-    pose.set_node_seq(upper, 1);
-    let clip = |node, seq_index| benilla_assets::AnimClip {
+    let clip = |seq_index| benilla_assets::AnimClip {
         anim_id: seq_index as u16,
         seq_index,
-        node,
         looping: true,
         duration: 4.0,
         move_speed: 0.0,
@@ -583,27 +938,23 @@ fn an_emitters_clock_samples_the_overlay_on_its_own_bone() {
         bounds_min: Vec3::ZERO,
         bounds_max: Vec3::ZERO,
         events: Vec::new().into(),
-        arm_nodes: None,
-        upper_node: None,
         frequency: 0,
         replay: (0, 0),
         poses_bones: false,
+        outgoing_clamps: false,
     };
     let anims = benilla_assets::ModelAnimations {
-        graph: Handle::default(),
-        clips: vec![clip(base, 0), clip(upper, 1)],
-        hand_close: [None, None],
+        clips: vec![clip(0), clip(1)],
         playable_animation_lookup: Vec::new(),
         animation_lookup: Vec::new(),
         global_bones: Vec::new(),
         first_seq: None,
         pose: std::sync::Arc::new(pose),
     };
-    let mut player = AnimationPlayer::default();
-    player.play(base).set_weight(8.0);
-    player.animation_mut(base).unwrap().seek_to(0.5);
-    player.play(upper).set_weight(1.0);
-    player.animation_mut(upper).unwrap().seek_to(0.1);
+    let mut player = AnimPlayer::default();
+    let clock = AnimClock::default();
+    player.arm_held(0, 0, &anims.clips[0], 500, &clock);
+    player.arm_held(1, 1, &anims.clips[1], 100, &clock);
 
     let mut app = sim_app();
     let host = app.world_mut().spawn((player, anims)).id();
@@ -684,23 +1035,16 @@ fn an_emitters_clock_samples_the_overlay_on_its_own_bone() {
 /// times stride `0xac` into the array at model `+0x94`) holds the base, and `0x82b280` reads it.
 #[test]
 fn an_emitter_on_a_bone_outside_the_overlay_keeps_the_gaits_sequence() {
-    use bevy::animation::graph::AnimationNodeIndex;
+    use crate::rig_anim::{AnimClock, AnimPlayer};
 
-    let gait = AnimationNodeIndex::new(0);
-    let overlay = AnimationNodeIndex::new(1);
-    // Bone 0 is the hip, in the overlay's subtree (mask group 3); bone 1 is a foot outside it.
-    let mut pose = benilla_assets::PoseSource {
-        bone_masks: vec![0, 1 << 3],
+    // Bone 0 is the root (gait), bone 1 is a foot (inherits bone 0), bone 2 is the upper body.
+    let pose = benilla_assets::PoseSource {
+        bone_parents: vec![-1, 0, 0],
         ..Default::default()
     };
-    pose.set_node(gait, 0, 0);
-    pose.set_node(overlay, 1, 1 << 3);
-    pose.set_node_seq(gait, 4);
-    pose.set_node_seq(overlay, 7);
-    let clip = |node, seq_index| benilla_assets::AnimClip {
+    let clip = |seq_index| benilla_assets::AnimClip {
         anim_id: seq_index as u16,
         seq_index,
-        node,
         looping: true,
         duration: 2.0,
         move_speed: 0.0,
@@ -710,25 +1054,23 @@ fn an_emitter_on_a_bone_outside_the_overlay_keeps_the_gaits_sequence() {
         bounds_min: Vec3::ZERO,
         bounds_max: Vec3::ZERO,
         events: Vec::new().into(),
-        arm_nodes: None,
-        upper_node: None,
         frequency: 0,
         replay: (0, 0),
         poses_bones: false,
+        outgoing_clamps: false,
     };
     let anims = benilla_assets::ModelAnimations {
-        graph: Handle::default(),
-        clips: vec![clip(gait, 4), clip(overlay, 7)],
-        hand_close: [None, None],
+        clips: vec![clip(4), clip(7)],
         playable_animation_lookup: Vec::new(),
         animation_lookup: Vec::new(),
         global_bones: Vec::new(),
         first_seq: None,
         pose: std::sync::Arc::new(pose),
     };
-    let mut player = AnimationPlayer::default();
-    player.play(gait).set_weight(1.0);
-    player.play(overlay).set_weight(5.0);
+    let mut player = AnimPlayer::default();
+    let clock = AnimClock::default();
+    player.arm_held(0, 0, &anims.clips[0], 0, &clock);
+    player.arm_held(2, 1, &anims.clips[1], 0, &clock);
 
     let mut app = sim_app();
     let host = app.world_mut().spawn((player, anims)).id();
@@ -793,55 +1135,58 @@ fn scalar_linear(v: f32) -> benilla_formats::ScalarAnim {
 /// cross-fade from slot 0 to slot 1 reads a gravity between the two slots' values.
 #[test]
 fn an_emitters_float_params_blend_the_secondary_sequence() {
-    use bevy::animation::graph::AnimationNodeIndex;
-    use bevy::animation::transition::AnimationTransitions;
-    use std::time::Duration;
+    use crate::rig_anim::{AnimClock, AnimPlayer, ArmParams};
 
-    let old = AnimationNodeIndex::new(0);
-    let new = AnimationNodeIndex::new(1);
-    let mut pose = benilla_assets::PoseSource::default();
-    pose.set_node(old, 0, 0);
-    pose.set_node(new, 1, 0);
-    pose.set_node_seq(old, 0);
-    pose.set_node_seq(new, 1);
-    let clip = |node, seq_index| benilla_assets::AnimClip {
+    let pose = benilla_assets::PoseSource {
+        bone_parents: vec![-1],
+        ..Default::default()
+    };
+    let clip = |seq_index| benilla_assets::AnimClip {
         anim_id: seq_index as u16,
         seq_index,
-        node,
         looping: true,
         duration: 4.0,
         move_speed: 0.0,
-        blend_time: 0.0,
+        blend_time: 1.0,
         bounds_center: Vec3::ZERO,
         bounds_radius: 0.0,
         bounds_min: Vec3::ZERO,
         bounds_max: Vec3::ZERO,
         events: Vec::new().into(),
-        arm_nodes: None,
-        upper_node: None,
         frequency: 0,
         replay: (0, 0),
         poses_bones: false,
+        outgoing_clamps: false,
     };
     let anims = benilla_assets::ModelAnimations {
-        graph: Handle::default(),
-        clips: vec![clip(old, 0), clip(new, 1)],
-        hand_close: [None, None],
+        clips: vec![clip(0), clip(1)],
         playable_animation_lookup: Vec::new(),
         animation_lookup: Vec::new(),
         global_bones: Vec::new(),
         first_seq: None,
         pose: std::sync::Arc::new(pose),
     };
-    let mut player = AnimationPlayer::default();
-    let mut transitions = AnimationTransitions::new();
-    transitions.play(&mut player, old, Duration::from_secs(1));
-    transitions.play(&mut player, new, Duration::from_secs(1));
-    player.animation_mut(old).unwrap().set_weight(0.25);
-    player.animation_mut(new).unwrap().set_weight(0.75);
+    let mut player = AnimPlayer::default();
+    let clock = AnimClock::default();
+    player.arm_bone(0, 0, &anims.clips[0], ArmParams::default(), &clock);
+    player.arm_bone(
+        0,
+        1,
+        &anims.clips[1],
+        ArmParams {
+            blend: true,
+            ..ArmParams::default()
+        },
+        &clock,
+    );
+    // Hold the outgoing blend weight at 0.25 across the 0.3 s test window.
+    let state = player.bone_mut(0).unwrap();
+    state.blend_end_ms = 1_000_000;
+    state.inv_blend_ms = 1.0 / 1_000_000.0;
+    state.amplitude = 0.25;
 
     let mut app = sim_app();
-    let host = app.world_mut().spawn((player, anims, transitions)).id();
+    let host = app.world_mut().spawn((player, anims)).id();
     let center = benilla_assets::coords::wow_to_bevy([10.0, 0.0, 0.0]);
     let texture = app
         .world_mut()
@@ -1303,7 +1648,7 @@ fn a_child_cloud_never_reads_the_hosts_full_alpha_hold() {
 }
 
 /// A recursion model holding only `emitters`, as the loader hands it to [`wire_child_emitters`].
-fn recursion_model(emitters: Vec<ModelEmitter>) -> benilla_assets::M2Model {
+pub(crate) fn recursion_model(emitters: Vec<ModelEmitter>) -> benilla_assets::M2Model {
     benilla_assets::M2Model {
         submeshes: Vec::new(),
         bounds: None,
@@ -1589,4 +1934,196 @@ fn a_left_out_doodads_emitter_in_view_is_not_drawn() {
     keep(&mut app, true);
     assert!(cloud(&app, e).drawn(), "kept, it draws that frame");
     assert!(pushed(&app) > 0);
+}
+
+/// An ended effect's particles keep composing onto their parent model (`0x82f25c`-`0x82f279`):
+/// they follow the parent's alpha after their own model is gone, times that model's last factor.
+/// One that took no parent alpha takes none. With the parent gone too they keep the last alpha,
+/// which is Benilla's choice and not a rule of the reference.
+#[test]
+fn an_ended_effects_particles_follow_its_parents_alpha() {
+    use crate::model_fade::{ModelAlpha, OwnAlpha, ParentModel};
+
+    let center = benilla_assets::coords::wow_to_bevy([10.0, 0.0, 0.0]);
+    for (own_alpha, [alive, shown]) in [(false, [0.125, 0.5]), (true, [0.5, 0.5])] {
+        let mut app = sim_app();
+        let at = GlobalTransform::from_translation(center);
+        let parent = app.world_mut().spawn((ModelAlpha(0.25), at)).id();
+        let model = app
+            .world_mut()
+            .spawn((ModelAlpha(0.5), ParentModel(parent), at))
+            .id();
+        if own_alpha {
+            app.world_mut().entity_mut(model).insert(OwnAlpha);
+        }
+        let e = spawn_framed(
+            &mut app,
+            EmitterFrames {
+                owner: Some((model, [0.0; 3])),
+                anchor: Some(model),
+                alpha: Some(model),
+                on_owner_loss: OwnerLoss::Drain,
+                ..default()
+            },
+            center,
+            None,
+        );
+        for _ in 0..4 {
+            app.update();
+        }
+        assert_eq!(cloud(&app, e).alpha, alive, "its model lives");
+        app.world_mut().entity_mut(model).despawn();
+        app.update();
+        assert!(pool(&app, e).0 > 0, "its particles outlive it");
+        assert_eq!(cloud(&app, e).alpha, alive, "its model is gone");
+        app.world_mut().entity_mut(parent).insert(ModelAlpha(1.0));
+        app.update();
+        assert_eq!(cloud(&app, e).alpha, shown, "the parent shows again");
+        app.world_mut().entity_mut(parent).despawn();
+        app.update();
+        assert!(pool(&app, e).0 > 0, "they are still in the air");
+        assert_eq!(
+            cloud(&app, e).alpha,
+            shown,
+            "the parent is gone too: Benilla's choice"
+        );
+    }
+}
+
+/// A frame scene's model on a booth's layer: a unit under the frame's root, a joint with no
+/// visibility of its own under the unit and a kit model hung there, a cloud on the unit's body
+/// and one on the kit model, both in the frame's scene. Returns `(root, unit, [body, kit])`.
+fn frame_model_clouds(app: &mut App) -> (Entity, Entity, [Entity; 2]) {
+    use crate::scene_list::FrameSceneMember;
+    use bevy::camera::visibility::RenderLayers;
+    let layer = RenderLayers::layer(5);
+    app.world_mut().spawn((
+        bevy::camera::Camera3d::default(),
+        Camera::default(),
+        GlobalTransform::IDENTITY,
+        layer.clone(),
+    ));
+    let center = benilla_assets::coords::wow_to_bevy([10.0, 0.0, 0.0]);
+    let at = GlobalTransform::from_translation(center);
+    let root = app.world_mut().spawn((at, Visibility::Visible)).id();
+    let unit = app
+        .world_mut()
+        .spawn((at, Visibility::Inherited, ChildOf(root)))
+        .id();
+    let joint = app.world_mut().spawn((at, ChildOf(unit))).id();
+    let kit = app
+        .world_mut()
+        .spawn((at, Visibility::Inherited, ChildOf(joint)))
+        .id();
+    let clouds = [unit, kit].map(|model| {
+        let e = spawn_framed(
+            app,
+            EmitterFrames {
+                owner: Some((model, [0.0; 3])),
+                anchor: Some(model),
+                alpha: Some(model),
+                on_owner_loss: OwnerLoss::Free,
+                ..default()
+            },
+            center,
+            None,
+        );
+        app.world_mut()
+            .entity_mut(e)
+            .insert((layer.clone(), FrameSceneMember));
+        e
+    });
+    (root, unit, clouds)
+}
+
+/// The draws `e` made since the stream was last emptied.
+fn draws_of(app: &App, e: Entity) -> usize {
+    let q = app.world().resource::<buffer::EffectQuads>();
+    q.draws.iter().filter(|d| d.main_entity == e).count()
+}
+
+fn empty_stream(app: &mut App) {
+    *app.world_mut().resource_mut::<buffer::EffectQuads>() = buffer::EffectQuads::default();
+}
+
+/// A frame scene's model out of its frame's walk (a select record another one replaced:
+/// `0x827560` at `0x4e3d1c`/`0x4e3d3e`; the walk `0x828a00`, children at `0x828f30`-`0x828f5e`)
+/// neither ticks nor draws its clouds, its kit model's under a joint included, though its booth
+/// camera draws. Back in the walk, its first animate steps them by the whole time it was away
+/// (scene time less `model+0x8c`, `0x828ccc`-`0x828cfe`), in tenths up to their lifespan
+/// (`0x97acb0`): a one-second cloud away three seconds comes back as if it had run all along.
+#[test]
+fn a_frame_models_clouds_out_of_its_walk_hold_and_catch_up_on_return() {
+    let mut app = sim_app();
+    let (_, unit, clouds) = frame_model_clouds(&mut app);
+    for _ in 0..4 {
+        app.update();
+    }
+    let held = clouds.map(|e| pool(&app, e));
+    for (live, age) in held {
+        assert!(
+            live > 0 && age > 0.0,
+            "in the walk they emit ({live}, {age})"
+        );
+    }
+    assert!(clouds.iter().all(|&e| draws_of(&app, e) > 0), "and draw");
+    assert!(
+        clouds.iter().all(|&e| cloud(&app, e).walked_in_frame()),
+        "the click's frame may withdraw what they drew"
+    );
+    app.world_mut().entity_mut(unit).insert(Visibility::Hidden);
+    empty_stream(&mut app);
+    for _ in 0..30 {
+        app.update();
+    }
+    for (e, was) in clouds.iter().zip(held) {
+        assert_eq!(pool(&app, *e), was, "out of the walk, pool and age hold");
+        assert_eq!(draws_of(&app, *e), 0, "and nothing draws");
+        assert!(!cloud(&app, *e).walked_in_frame(), "nothing to withdraw");
+    }
+    app.world_mut()
+        .entity_mut(unit)
+        .insert(Visibility::Inherited);
+    empty_stream(&mut app);
+    app.update();
+    for (&e, (_, age)) in clouds.iter().zip(held) {
+        let (live, oldest) = pool(&app, e);
+        // 3.1 s at a one-second life: ten tenths, every held particle gone, a full second of
+        // births at ten a second.
+        assert!(
+            live >= 9 && oldest > 0.8,
+            "back, it stepped by the time away ({live} live, oldest {oldest}, was {age})"
+        );
+        assert!(draws_of(&app, e) > 0, "and draws that frame");
+        assert!(cloud(&app, e).walked_in_frame());
+    }
+}
+
+/// A model under a stage whose art is still coming is passed over with all on it (`0x828a0c`-
+/// `0x828a12`): its clouds hold, then catch up once the stage stands.
+#[test]
+fn a_frame_models_clouds_hold_on_a_stage_still_loading() {
+    let mut app = sim_app();
+    let (root, _, clouds) = frame_model_clouds(&mut app);
+    app.world_mut()
+        .entity_mut(root)
+        .insert(crate::scene_list::FrameUnloaded);
+    for _ in 0..6 {
+        app.update();
+    }
+    for e in clouds {
+        assert_eq!(pool(&app, e), (0, 0.0), "on a loading stage nothing emits");
+        assert_eq!(draws_of(&app, e), 0, "or draws");
+    }
+    app.world_mut()
+        .entity_mut(root)
+        .remove::<crate::scene_list::FrameUnloaded>();
+    app.update();
+    for e in clouds {
+        let (live, oldest) = pool(&app, e);
+        assert!(
+            live >= 4 && oldest > 0.3,
+            "the stage up, they step by the wait ({live} live, oldest {oldest})"
+        );
+    }
 }

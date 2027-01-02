@@ -31,6 +31,7 @@ fn campfire(trail: bool) -> M2Model {
             texture: None,
             blend: benilla_formats::ParticleBlend::Add,
             blend_mode: None,
+            fogged: true,
             color: RibbonTrack::constant([1.0; 3]),
             alpha: track(1.0),
             height_above: track(1.0),
@@ -75,8 +76,11 @@ fn campfire(trail: bool) -> M2Model {
             collision_box_max: [0.0; 3],
             vert_max_from_origin: 1.0,
             pivot_z: None,
-            stand_box_z: 2.0,
             swim_pivot_drop: 0.0,
+            stand_state_pivot_drops: [0.0; 9],
+            mount_pivot_drop: 0.0,
+            seat_z: None,
+            fly_seat_drop: 0.0,
         }),
         collision: None,
         hull: Default::default(),
@@ -127,7 +131,6 @@ fn app(model: M2Model, lane: Lane, eye: f32) -> App {
         .init_resource::<crate::terrain_stream::StreamActivity>()
         .init_resource::<crate::terrain_stream::ViewFocus>()
         .init_resource::<ModelForms>()
-        .init_resource::<HullWelds>()
         .init_resource::<StaticMerge>();
     // A device that draws nothing backs the shared light, which the spawner only binds.
     let (device, _queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor::default());

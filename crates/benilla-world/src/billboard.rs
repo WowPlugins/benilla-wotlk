@@ -109,6 +109,39 @@ impl BillboardCard {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn stamp_gseq_for_test(&mut self, ms: u32) {
+        self.gseq_attach_ms = Some(ms);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gseq_attach_for_test(&self) -> Option<u32> {
+        self.gseq_attach_ms
+    }
+
+    /// Goes on at `now_ms` from where the card stood at `since_ms`, the span its model frame's
+    /// scene stood ([`crate::rig_anim::resume_scene`]): the pulse's attach anchor and the bob's
+    /// arm move on, one set while it stood from the standing time. The ms cursors wrap as the
+    /// placement's do.
+    pub(crate) fn resume_clock(&mut self, since_ms: i64, now_ms: i64) {
+        let (since, now) = (since_ms as u32, now_ms as u32);
+        // How far `t` moves: from the later of `t` and the standing time, to now (wrapping, as
+        // every cursor here does).
+        let shift = |t: u32| {
+            let from = if t.wrapping_sub(since) as i32 > 0 {
+                t
+            } else {
+                since
+            };
+            now.wrapping_sub(from)
+        };
+        if let Some(a) = &mut self.gseq_attach_ms {
+            *a = a.wrapping_add(shift(*a));
+        }
+        let arm = self.arm_neg_ms.wrapping_neg();
+        self.arm_neg_ms = arm.wrapping_add(shift(arm)).wrapping_neg();
+    }
+
     /// Arms the first-sequence translation loop (a quest marker's bob) at `arm_ms`, so it opens on
     /// its first key, as the reference arms it when the quest status arrives.
     pub fn with_seq_translation(mut self, anim: Option<BoneScaleAnim>, arm_ms: u32) -> Self {
@@ -127,7 +160,7 @@ impl BillboardCard {
 
     /// The entity this card follows. A card is a world root, so a walk over its model's tree (the
     /// self fade, the shade push) recognises it through this, and the visibility authority
-    /// (`model_render::visibility`) draws it only while this entity is visible.
+    /// (`benilla-scene`'s `model_visibility`) draws it only while this entity is visible.
     pub fn follows(&self) -> Option<Entity> {
         self.follow
     }
@@ -243,165 +276,7 @@ pub fn billboard_basis(
     Quat::from_mat3(&Mat3::from_cols(-by, bz, -bx))
 }
 
-/// A rigged host's billboard and parent-arm bones, beside its `AnimationPlayer`. The reference
-/// billboards the bone palette, where children multiply onto the replaced matrix, so geometry
-/// skinned to a billboard bone's child (the frost-armor sheets) inherits the facing.
-#[derive(Component)]
-pub struct BillboardJointRig {
-    /// The host root, the model's own frame `[model+0xfc]` that the `flags & 0x7` arm builds from.
-    root: Entity,
-    joints: Vec<Entity>,
-    parents: Vec<i16>,
-    kinds: Vec<Option<BillboardKind>>,
-    /// Bone flags `0x1/0x2/0x4` per joint: the HandArrow/Bullet helpers, every mount's rider seat.
-    arms: Vec<Option<benilla_formats::ParentArm>>,
-    /// Each bone's bind local translation, the pivot the arm preserves; the animated local is not
-    /// interchangeable, as the reference rotates it by the new basis.
-    binds: Vec<Vec3>,
-}
-
-impl BillboardJointRig {
-    /// The host root: the collapsed-rig world pass leaves a nested rig's interior to it.
-    pub(crate) fn root(&self) -> Entity {
-        self.root
-    }
-
-    /// For a rig under host `root`; `None` when no bone billboards or has a `flags & 0x7` arm.
-    pub fn new(
-        skeleton: &benilla_assets::ModelSkeleton,
-        joints: &[Entity],
-        root: Entity,
-    ) -> Option<Self> {
-        if skeleton
-            .joints
-            .iter()
-            .all(|j| j.billboard.is_none() && j.parent_arm.is_none())
-        {
-            return None;
-        }
-        Some(Self {
-            root,
-            joints: joints.to_vec(),
-            parents: skeleton.joints.iter().map(|j| j.parent).collect(),
-            kinds: skeleton.joints.iter().map(|j| j.billboard).collect(),
-            arms: skeleton.joints.iter().map(|j| j.parent_arm).collect(),
-            binds: skeleton
-                .joints
-                .iter()
-                .map(|j| j.local_translation)
-                .collect(),
-        })
-    }
-}
-
-/// The palette half of the billboard law: each billboard joint's world rotation becomes the camera
-/// basis, keeping scale and translation, and its descendants re-compose on it, so skinned geometry
-/// and riding emitters inherit the facing. Every palette consumer must read after this pass:
-/// avian's physics sync re-propagates from locals in the fixed loop, so an Update read sees the
-/// un-billboarded pose. The walk never enters a nested rig, not even its root (a spell effect on an
-/// attach bone), so no rig overwrites another's frames. M2 bones are parent-sorted; a malformed
-/// child whose parent follows it keeps its propagated pose.
-pub fn billboard_joint_palette(
-    cam: Query<&GlobalTransform, With<WorldCamera>>,
-    hosts: Query<&BillboardJointRig>,
-    // A parked host (frozen off-frustum) is not re-faced but stays in the do-not-enter set.
-    parked: Query<Has<crate::rig_anim::AnimParked>>,
-    mut joints: Query<(&Transform, &mut GlobalTransform), crate::view::SceneObject>,
-    children: Query<&Children>,
-) {
-    let Ok(cam_tf) = cam.single() else {
-        return;
-    };
-    let (fwd, right, up) = (*cam_tf.forward(), *cam_tf.right(), *cam_tf.up());
-    // Every rig root: the walk's do-not-enter set.
-    let rig_roots: bevy::platform::collections::HashSet<Entity> =
-        hosts.iter().map(|r| r.root).collect();
-    for rig in hosts
-        .iter()
-        .filter(|r| !parked.get(r.root).unwrap_or(false))
-    {
-        // The model's own frame `[model+0xfc]`, which the `flags & 0x7` arm builds from.
-        let root_affine = joints
-            .get(rig.root)
-            .map(|(_, g)| g.affine())
-            .unwrap_or_default();
-        let n = rig.joints.len();
-        let mut replaced: Vec<Option<GlobalTransform>> = vec![None; n];
-        for i in 0..n {
-            let pidx = usize::try_from(rig.parents[i]).ok().filter(|&p| p < i);
-            let parent_new = pidx.and_then(|p| replaced[p]);
-            let arm = rig.arms[i];
-            if parent_new.is_none() && rig.kinds[i].is_none() && arm.is_none() {
-                continue; // untouched: the propagated pose stands
-            }
-            // An armed bone under an untouched parent reads the parent's propagated frame.
-            let parent_world = if arm.is_some() {
-                parent_new.or_else(|| {
-                    let e = pidx.map_or(rig.root, |p| rig.joints[p]);
-                    joints.get(e).ok().map(|(_, g)| *g)
-                })
-            } else {
-                parent_new
-            };
-            let Ok((local, mut global)) = joints.get_mut(rig.joints[i]) else {
-                continue;
-            };
-            let mut g = match (arm, parent_world) {
-                // `flags & 0x7` rewrites the parent; the billboard switch below still runs.
-                (Some(a), Some(pw)) => GlobalTransform::from(parent_arm_matrix(
-                    a,
-                    pw.affine(),
-                    root_affine,
-                    rig.binds[i],
-                ))
-                .mul_transform(*local),
-                (_, Some(pw)) => pw.mul_transform(*local),
-                (_, None) => *global,
-            };
-            if let Some(kind) = rig.kinds[i] {
-                let (scale, rot, translation) = g.to_scale_rotation_translation();
-                g = GlobalTransform::from(Transform {
-                    translation,
-                    rotation: billboard_basis(kind, rot, fwd, right, up),
-                    scale,
-                });
-            }
-            replaced[i] = Some(g);
-            *global = g;
-        }
-        // Rigid children under a rewritten joint (held items, the nocked arrow) were propagated
-        // before the rewrite: re-compose them, skipping joints, which the loop above owns.
-        let joint_set: bevy::platform::collections::HashSet<Entity> =
-            rig.joints.iter().copied().collect();
-        let mut stack: Vec<(Entity, GlobalTransform)> = Vec::new();
-        for (&joint, g) in rig
-            .joints
-            .iter()
-            .zip(&replaced)
-            .filter_map(|(j, r)| r.map(|g| (j, g)))
-        {
-            if let Ok(cs) = children.get(joint) {
-                stack.extend(
-                    cs.iter()
-                        .filter(|c| !joint_set.contains(c) && !rig_roots.contains(c))
-                        .map(|c| (c, g)),
-                );
-            }
-        }
-        while let Some((e, parent_g)) = stack.pop() {
-            let Ok((local, mut global)) = joints.get_mut(e) else {
-                continue;
-            };
-            let g = parent_g.mul_transform(*local);
-            *global = g;
-            if let Ok(cs) = children.get(e) {
-                stack.extend(cs.iter().filter(|c| !rig_roots.contains(c)).map(|c| (c, g)));
-            }
-        }
-    }
-}
-
-/// The billboard placement pass: PostUpdate, after transform propagation and before visibility,
+/// The billboard placement pass: PostUpdate, after the animate and before visibility,
 /// so placement reads this frame's pose. Card re-seaters (the quest markers) order before it.
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BillboardPlace;
@@ -409,7 +284,8 @@ pub struct BillboardPlace;
 /// Faces each card to the camera about its pivot and applies its scale pulse, first re-seating a
 /// following card from its owner, or despawning it with the owner. Cards are world roots, so the
 /// direct `GlobalTransform` write is exact. A `Visibility` write here would be lost: this set is
-/// not ordered before visibility propagation, and [`crate::model_render::visibility`] owns it.
+/// not ordered before visibility propagation, and `benilla-scene`'s `model_visibility` owns it.
+/// Then each model frame's cards, to that frame's camera ([`face_frame_cards`]).
 #[allow(clippy::type_complexity)] // the card tuple, commented inline
 pub(crate) fn face_billboards(
     commands: ParallelCommands,
@@ -431,14 +307,57 @@ pub(crate) fn face_billboards(
             // This frame's draw verdict: the model `Visibility` authority runs in `Update`.
             Ref<Visibility>,
         ),
-        crate::view::SceneObject,
+        // A model frame's cards face its own camera, not the world's.
+        (
+            crate::view::SceneObject,
+            Without<crate::scene_list::FrameSceneMember>,
+        ),
     >,
+    mut frames: FrameCards,
 ) {
-    let Ok(cam_tf) = cam.single() else {
-        return;
-    };
-    let (fwd, right, up) = (*cam_tf.forward(), *cam_tf.right(), *cam_tf.up());
     let elapsed_ms = time.elapsed().as_millis() as u32;
+    if let Ok(cam_tf) = cam.single() {
+        face_world_cards(
+            &commands,
+            &owners,
+            (&scene, &mut bodies),
+            &mut cards,
+            cam_tf,
+            elapsed_ms,
+        );
+    }
+    // After the world's, as the frame's own walk follows the world's: its despawns land after
+    // the world's at the same sync point (`frames.commands` is applied after `commands`).
+    face_frame_cards(&mut frames, elapsed_ms);
+}
+
+/// The world's cards (see [`face_billboards`]), faced to the world camera on the compute pool.
+#[allow(clippy::type_complexity)] // face_billboards' own params
+fn face_world_cards(
+    commands: &ParallelCommands,
+    owners: &Query<&GlobalTransform, (Without<WorldCamera>, Without<BillboardCard>)>,
+    (scene, bodies): (
+        &crate::scene_draw::SceneShown,
+        &mut Local<crate::scene_draw::BodyVerdicts>,
+    ),
+    cards: &mut Query<
+        (
+            Entity,
+            &mut BillboardCard,
+            &mut Transform,
+            &mut GlobalTransform,
+            Option<&bevy::mesh::MeshTag>,
+            Ref<Visibility>,
+        ),
+        (
+            crate::view::SceneObject,
+            Without<crate::scene_list::FrameSceneMember>,
+        ),
+    >,
+    cam_tf: &GlobalTransform,
+    elapsed_ms: u32,
+) {
+    let (fwd, right, up) = (*cam_tf.forward(), *cam_tf.right(), *cam_tf.up());
     bodies.begin();
     let bodies = &*bodies;
     // Each card writes only itself and reads its owner's frame, so the ~7,700 of a city run on the
@@ -526,17 +445,139 @@ pub(crate) fn face_billboards(
                 rotation,
                 scale: card.scale * pulse,
             };
-            // The local takes no change mark: the direct global write below is the pose, and a marked
-            // local would only send next frame's propagation to re-copy it.
+            // The local takes no change mark: the global written below is the pose.
             if *tf != placed {
                 *tf.bypass_change_detection() = placed;
             }
-            // Propagation already ran this frame: the direct global write is what renders.
+            // Past the animate, which places no card: this write is what renders.
             let placed_global = GlobalTransform::from(placed);
             if *global != placed_global {
                 *global = placed_global;
             }
         });
+}
+
+/// Turns one of a model frame's cards to its camera's basis about its pivot, with its scale pulse
+/// and armed bob: the placement the world's pass writes in its own loop. The world's keeps its
+/// text there because a call costs it: with this function called per card, the city's 7,700
+/// cards took 0.405 ms a frame against main's 0.341 ms (median, play profile, 8 cores), and with
+/// the text in the loop 0.331 ms, the same cards placed the same.
+fn place_card(
+    card: &mut Mut<'_, BillboardCard>,
+    tf: &mut Mut<'_, Transform>,
+    global: &mut Mut<'_, GlobalTransform>,
+    elapsed_ms: u32,
+    (fwd, right, up): (Vec3, Vec3, Vec3),
+) {
+    // The gseq attach anchor, stamped on the first placement pass (model `+0x68`). Written
+    // once: a `get_or_insert` through the `Mut` would mark the card changed every frame.
+    let attach_ms = match card.gseq_attach_ms {
+        Some(ms) => ms,
+        None => {
+            card.gseq_attach_ms = Some(elapsed_ms);
+            elapsed_ms
+        }
+    };
+    let card = &*card;
+    let rotation = billboard_basis(card.kind, card.placement_rot, fwd, right, up);
+    // The global-sequence scale pulse on the instance's anchored cursor, `sceneNow − attach`.
+    let pulse = card.scale_anim.as_ref().map_or(Vec3::ONE, |a| {
+        Vec3::from_array(a.sample(elapsed_ms.wrapping_sub(attach_ms)))
+    });
+    // The armed bob on the arm cursor `elapsed − arm_ms`, turned and sized by the placement.
+    let bob = card.seq_translation.as_ref().map_or(Vec3::ZERO, |a| {
+        card.placement_rot
+            * (Vec3::from_array(a.sample(elapsed_ms.wrapping_add(card.arm_neg_ms))) * card.scale)
+    });
+    let placed = Transform {
+        translation: card.world_pivot + bob,
+        rotation,
+        scale: card.scale * pulse,
+    };
+    // The local takes no change mark: the global written below is the pose.
+    if **tf != placed {
+        *tf.bypass_change_detection() = placed;
+    }
+    // Past the animate, which places no card: this write is what renders.
+    let placed_global = GlobalTransform::from(placed);
+    if **global != placed_global {
+        **global = placed_global;
+    }
+}
+
+/// A model frame's cards and what places them: the cameras drawing their layers and their owners.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct FrameCards<'w, 's> {
+    commands: Commands<'w, 's>,
+    #[allow(clippy::type_complexity)]
+    cams: Query<
+        'w,
+        's,
+        (
+            &'static GlobalTransform,
+            &'static bevy::camera::visibility::RenderLayers,
+            &'static Camera,
+        ),
+        (Without<WorldCamera>, Without<BillboardCard>),
+    >,
+    owners: Query<'w, 's, &'static GlobalTransform, (Without<Camera>, Without<BillboardCard>)>,
+    #[allow(clippy::type_complexity)]
+    cards: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static mut BillboardCard,
+            &'static mut Transform,
+            &'static mut GlobalTransform,
+            &'static bevy::camera::visibility::RenderLayers,
+            Option<&'static crate::rig_anim::SceneStopped>,
+        ),
+        (
+            crate::view::SceneObject,
+            With<crate::scene_list::FrameSceneMember>,
+        ),
+    >,
+}
+
+/// Faces a model frame's cards to that frame's camera, the camera drawing their layer: a frame
+/// draws its own scene with its own camera (`0x960280` → `0x95ff39`), and the frame's cards are
+/// placed against it with the world's placement. The frame draws every model in its scene, so
+/// no world cull holds a card back; an owner gone takes its card with it. A step of
+/// [`face_billboards`], not a system of its own: with no frame open it costs an empty query, not
+/// a dispatch and a sync point a frame.
+fn face_frame_cards(frames: &mut FrameCards, elapsed_ms: u32) {
+    let FrameCards {
+        commands,
+        cams,
+        owners,
+        cards,
+    } = frames;
+    for (entity, mut card, mut tf, mut global, layers, stopped) in cards {
+        let Some((cam, _, _)) = cams
+            .iter()
+            .find(|(_, l, c)| c.is_active && l.intersects(layers))
+        else {
+            continue;
+        };
+        if let Some(owner) = card.follow {
+            let Ok(gt) = owners.get(owner) else {
+                commands.entity(entity).despawn();
+                continue;
+            };
+            let pivot = card.local_pivot;
+            let placement = gt.compute_transform();
+            if !card.is_placed_at(placement, pivot) {
+                card.re_place(placement, pivot);
+            }
+        }
+        let basis = (*cam.forward(), *cam.right(), *cam.up());
+        // A frame's scene that stands (a hidden pane's, a round portrait's) places its cards at
+        // the time it stood: a still's pulse and bob hold their first frame, a hidden pane's
+        // where they stopped.
+        let at = stopped.map_or(elapsed_ms, |s| s.since_ms() as u32);
+        place_card(&mut card, &mut tf, &mut global, at, basis);
+    }
 }
 
 /// Registers the [`BillboardPlace`] pass; the model spawn sites spawn cards, in Update.
@@ -546,7 +587,6 @@ impl Plugin for BillboardPlugin {
     fn build(&self, app: &mut App) {
         // The set holds the ordering, so the particle and ribbon sims other plugins add get it too.
         use crate::schedule::{SceneStep, SkyDraw};
-        use bevy::camera::visibility::VisibilitySystems;
         app.configure_sets(
             PostUpdate,
             (
@@ -555,9 +595,6 @@ impl Plugin for BillboardPlugin {
                     // effects on the joints, the camera-anchored sky.
                     .in_set(crate::schedule::WorldWork::Scene)
                     .after(bevy::transform::TransformSystems::Propagate)
-                    // The view's frustum (`0x984240` at `0x79a8d4`) and the scene's cull
-                    // (`0x79a790` at `0x79aa56`) come first in the scene render.
-                    .after(VisibilitySystems::UpdateFrusta)
                     .before(crate::scene_draw::ViewFill),
                 (
                     SceneStep::Pose,
@@ -579,18 +616,8 @@ impl Plugin for BillboardPlugin {
                     .in_set(SceneStep::Sky),
             ),
         )
-        .add_systems(
-            PostUpdate,
-            (
-                billboard_joint_palette,
-                // The collapsed-rig world pass, between the joint rewrite and the card facing:
-                // cards on a unit's billboard-bone anchor read the replaced frame.
-                crate::rig_anim::finalize_rig_worlds,
-                face_billboards,
-            )
-                .chain()
-                .in_set(SceneStep::Pose),
-        );
+        // The cards on a bone's anchor read the frame the animate left there.
+        .add_systems(PostUpdate, face_billboards.in_set(SceneStep::Pose));
     }
 }
 
@@ -781,7 +808,7 @@ mod tests {
     }
 
     /// A card re-faced to a turning camera writes its global directly and its local without a
-    /// change mark: a marked local would send next frame's propagation to re-copy the same pose.
+    /// change mark, as the card's own step places it.
     #[test]
     fn a_refaced_card_leaves_its_local_unmarked() {
         #[derive(Resource, Default)]
@@ -860,6 +887,116 @@ mod tests {
             "a new card sits at its pivot, not at the origin: {:?}",
             tf.translation
         );
+    }
+
+    /// A model frame's card faces its frame's camera, so the world's pass leaves it where it is,
+    /// beside a world card of the same owner that it places.
+    #[test]
+    fn the_worlds_card_pass_leaves_a_frame_scenes_card() {
+        use benilla_assets::coords::wow_to_bevy;
+        let mut app = App::new();
+        app.init_resource::<Time>();
+        app.add_systems(Update, face_billboards);
+        app.world_mut()
+            .spawn((crate::view::WorldCamera, GlobalTransform::IDENTITY));
+        app.update();
+        let root = app
+            .world_mut()
+            .spawn(GlobalTransform::from_translation(Vec3::new(3.0, 1.5, 0.0)))
+            .id();
+        let pivot = wow_to_bevy([-0.012, 0.162, -0.060]);
+        let card = |app: &mut App| {
+            app.world_mut()
+                .spawn((
+                    BillboardCard::frame_following(BillboardKind::Spherical, pivot, root),
+                    Transform::IDENTITY,
+                ))
+                .id()
+        };
+        let world = card(&mut app);
+        let frame = card(&mut app);
+        app.world_mut()
+            .entity_mut(frame)
+            .insert(crate::scene_list::FrameSceneMember);
+        app.update();
+        let at = |e: Entity| {
+            app.world()
+                .entity(e)
+                .get::<Transform>()
+                .unwrap()
+                .translation
+        };
+        assert!(
+            (at(world) - (Vec3::new(3.0, 1.5, 0.0) + pivot)).length() < 1e-5,
+            "the world's card is placed: {:?}",
+            at(world)
+        );
+        assert_eq!(
+            at(frame),
+            Vec3::ZERO,
+            "the frame's card is not the world's to place"
+        );
+    }
+
+    /// A frame draws its scene with its own camera (`0x960280` → `0x95ff39`), so a frame's card
+    /// is seated on its owner and turned to the camera drawing its layer, with the world's
+    /// placement: a card under a frame camera turned a quarter from the world's faces that camera,
+    /// and the world's card beside it still faces the world's. A frame card no active camera draws
+    /// is left alone, and one whose owner is gone goes with it.
+    #[test]
+    fn a_frames_card_faces_its_frames_camera_with_the_worlds_placement() {
+        use bevy::camera::visibility::RenderLayers;
+        let mut app = App::new();
+        app.init_resource::<Time>();
+        app.add_systems(Update, face_billboards);
+        app.world_mut()
+            .spawn((crate::view::WorldCamera, GlobalTransform::IDENTITY));
+        let turned = Transform::from_rotation(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2));
+        let layer = RenderLayers::layer(9);
+        app.world_mut().spawn((
+            Camera::default(),
+            GlobalTransform::from(turned),
+            layer.clone(),
+        ));
+        let at = Vec3::new(3.0, 1.5, 0.0);
+        let root = app
+            .world_mut()
+            .spawn(GlobalTransform::from_translation(at))
+            .id();
+        let card = |app: &mut App, layers: Option<RenderLayers>| {
+            let mut e = app.world_mut().spawn((
+                BillboardCard::frame_following(BillboardKind::Spherical, Vec3::ZERO, root),
+                Transform::IDENTITY,
+            ));
+            if let Some(l) = layers {
+                e.insert((l, crate::scene_list::FrameSceneMember));
+            }
+            e.id()
+        };
+        let world = card(&mut app, None);
+        let frame = card(&mut app, Some(layer));
+        let undrawn = card(&mut app, Some(RenderLayers::layer(10)));
+        app.update();
+        let tf = |app: &App, e: Entity| *app.world().entity(e).get::<Transform>().unwrap();
+        let face = |cam: Transform| {
+            billboard_basis(
+                BillboardKind::Spherical,
+                Quat::IDENTITY,
+                *cam.forward(),
+                *cam.right(),
+                *cam.up(),
+            )
+        };
+        assert!(tf(&app, frame).translation.distance(at) < 1e-5);
+        // The same turn, either sign: `angle_between`'s acos is too coarse in f32 near zero.
+        let same = |a: Quat, b: Quat| a.dot(b).abs() > 1.0 - 1e-5;
+        assert!(same(tf(&app, frame).rotation, face(turned)));
+        assert!(same(tf(&app, world).rotation, face(Transform::IDENTITY)));
+        assert!(!same(face(turned), face(Transform::IDENTITY)));
+        assert_eq!(tf(&app, undrawn), Transform::IDENTITY, "no camera draws it");
+        app.world_mut().despawn(root);
+        app.update();
+        assert!(app.world().get_entity(frame).is_err(), "its owner took it");
     }
 
     /// The R14 PVP shoulder (`LShoulder_Mail_PVPAlliance_C_01`): billboard bone 1's pivot and its
@@ -966,7 +1103,7 @@ mod tests {
                 Transform::IDENTITY,
                 // The cull has already hidden it: no window admits this model.
                 Visibility::Hidden,
-                crate::exterior_cull::ExteriorScene,
+                crate::wmo_portal::ExteriorScene,
             ))
             .id();
         app.update();
@@ -983,94 +1120,6 @@ mod tests {
                 .translation,
             Vec3::new(5.0, 1.7, 0.0),
             "standing down from the visibility write must not stop the card being PLACED"
-        );
-    }
-
-    /// A lock-Z joint takes the camera basis, keeping its pivot and scale, and its child joint
-    /// re-composes on it; the host's yaw does not reach the result.
-    #[test]
-    fn palette_pass_faces_joints_and_recomposes_children() {
-        let mut app = App::new();
-        app.add_systems(Update, billboard_joint_palette);
-        app.world_mut().spawn((
-            crate::view::WorldCamera,
-            GlobalTransform::from(Transform::from_translation(Vec3::new(0.0, 0.0, 10.0))),
-        ));
-        let mut spawn_host = |yaw: f32| {
-            let host_rot = Quat::from_rotation_y(yaw);
-            let j0_global = GlobalTransform::from(Transform {
-                translation: Vec3::new(5.0, 1.0, 0.0),
-                rotation: host_rot,
-                scale: Vec3::splat(2.0),
-            });
-            let j0 = app.world_mut().spawn((Transform::IDENTITY, j0_global)).id();
-            let j1_local = Transform::from_translation(Vec3::Y).with_scale(Vec3::splat(0.5));
-            let j1 = app
-                .world_mut()
-                .spawn((j1_local, j0_global.mul_transform(j1_local)))
-                .id();
-            let skeleton = benilla_assets::ModelSkeleton {
-                joints: vec![
-                    benilla_assets::ModelJoint {
-                        parent: -1,
-                        local_translation: Vec3::ZERO,
-                        billboard: Some(BillboardKind::LockZ),
-                        parent_arm: None,
-                    },
-                    benilla_assets::ModelJoint {
-                        parent: 0,
-                        local_translation: Vec3::Y,
-                        billboard: None,
-                        parent_arm: None,
-                    },
-                ],
-                spine_bone: None,
-                head_bone: None,
-                wheel_bones: [None; 8],
-            };
-            let host = app
-                .world_mut()
-                .spawn((Transform::IDENTITY, GlobalTransform::IDENTITY))
-                .id();
-            let rig =
-                BillboardJointRig::new(&skeleton, &[j0, j1], host).expect("has a billboard bone");
-            app.world_mut().spawn(rig);
-            (j0, j1)
-        };
-        let (a0, a1) = spawn_host(0.0);
-        let (b0, _) = spawn_host(std::f32::consts::PI); // faces the other way
-        app.update();
-        let g0 = *app.world().entity(a0).get::<GlobalTransform>().unwrap();
-        let (s0, r0, t0) = g0.to_scale_rotation_translation();
-        assert_eq!(t0, Vec3::new(5.0, 1.0, 0.0), "the pivot stays put");
-        assert!((s0 - Vec3::splat(2.0)).length() < 1e-5, "scale preserved");
-        assert!((r0 * Vec3::Y).dot(Vec3::Y) > 0.999, "kept axis upright");
-        assert!((r0 * -Vec3::Z).dot(Vec3::Z) > 0.999, "faces the camera");
-        let (_, rb, _) = app
-            .world()
-            .entity(b0)
-            .get::<GlobalTransform>()
-            .unwrap()
-            .to_scale_rotation_translation();
-        assert!(
-            rb.angle_between(r0) < 1e-4,
-            "host yaw must not change the facing"
-        );
-        // The child re-composed on the replaced parent: one parent-scaled unit above the pivot,
-        // composed scale 2·0.5 = 1.
-        let (s1, _, t1) = app
-            .world()
-            .entity(a1)
-            .get::<GlobalTransform>()
-            .unwrap()
-            .to_scale_rotation_translation();
-        assert!(
-            (t1 - Vec3::new(5.0, 3.0, 0.0)).length() < 1e-4,
-            "child rides the new frame"
-        );
-        assert!(
-            (s1 - Vec3::ONE).length() < 1e-5,
-            "the grow-in scale chain survives"
         );
     }
 
@@ -1142,218 +1191,6 @@ mod tests {
             pivot,
         );
         assert!((Vec3::from(moved.translation) - Vec3::new(0.0, 5.0, 0.0)).length() < 1e-5);
-    }
-
-    /// Bone flag 0x04 (the HandArrow/Bullet helpers): the pivot rides the parent, the rotation
-    /// resets to the host root's, and a rigid child (the nocked arrow) re-composes onto it.
-    #[test]
-    fn ignore_parent_rotation_joint_keeps_the_model_frame() {
-        let mut app = App::new();
-        app.add_systems(Update, billboard_joint_palette);
-        app.world_mut().spawn((
-            crate::view::WorldCamera,
-            GlobalTransform::from(Transform::from_translation(Vec3::new(0.0, 0.0, 10.0))),
-        ));
-        // The host root, yawed 90°: the frame every flag-0x04 joint lands on.
-        let host_rot = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
-        let host = app
-            .world_mut()
-            .spawn((
-                Transform::IDENTITY,
-                GlobalTransform::from(Transform::from_rotation(host_rot)),
-            ))
-            .id();
-        // Joint 0: the animated hand, with a roll about X the arrow must not inherit.
-        let hand_rot = host_rot * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
-        let j0_global = GlobalTransform::from(Transform {
-            translation: Vec3::new(1.0, 2.0, 3.0),
-            rotation: hand_rot,
-            scale: Vec3::ONE,
-        });
-        let j0 = app.world_mut().spawn((Transform::IDENTITY, j0_global)).id();
-        // Joint 1: the flag-0x04 attach helper, one local unit up the hand's frame.
-        let j1_local = Transform::from_translation(Vec3::Y);
-        let j1 = app
-            .world_mut()
-            .spawn((j1_local, j0_global.mul_transform(j1_local)))
-            .id();
-        // The rigid arrow under the helper, propagated before the pass with the twisted frame.
-        let arrow_local = Transform::from_translation(Vec3::X);
-        let arrow = app
-            .world_mut()
-            .spawn((
-                arrow_local,
-                j0_global.mul_transform(j1_local).mul_transform(arrow_local),
-            ))
-            .id();
-        app.world_mut().entity_mut(j1).add_child(arrow);
-        let skeleton = benilla_assets::ModelSkeleton {
-            joints: vec![
-                benilla_assets::ModelJoint {
-                    parent: -1,
-                    local_translation: Vec3::ZERO,
-                    billboard: None,
-                    parent_arm: None,
-                },
-                benilla_assets::ModelJoint {
-                    parent: 0,
-                    local_translation: Vec3::Y,
-                    billboard: None,
-                    parent_arm: Some(benilla_formats::ParentArm {
-                        ignore_translate: false,
-                        basis: benilla_formats::ParentBasis::RootDirection,
-                    }),
-                },
-            ],
-            spine_bone: None,
-            head_bone: None,
-            wheel_bones: [None; 8],
-        };
-        let rig = BillboardJointRig::new(&skeleton, &[j0, j1], host)
-            .expect("has an ignore-parent-rotation bone");
-        app.world_mut().spawn(rig);
-        app.update();
-
-        let (_, r1, t1) = app
-            .world()
-            .entity(j1)
-            .get::<GlobalTransform>()
-            .unwrap()
-            .to_scale_rotation_translation();
-        let expected_pivot = Vec3::new(1.0, 2.0, 3.0) + hand_rot * Vec3::Y;
-        assert!(
-            (t1 - expected_pivot).length() < 1e-5,
-            "the pivot rides the parent's full matrix"
-        );
-        assert!(
-            r1.angle_between(host_rot) < 1e-3,
-            "the rotation resets to the model root's frame"
-        );
-        let (_, ra, ta) = app
-            .world()
-            .entity(arrow)
-            .get::<GlobalTransform>()
-            .unwrap()
-            .to_scale_rotation_translation();
-        assert!(
-            (ta - (expected_pivot + host_rot * Vec3::X)).length() < 1e-5,
-            "the rigid child rides the replaced frame"
-        );
-        assert!(
-            ra.angle_between(host_rot) < 1e-3,
-            "the child inherits the flat model-space orientation"
-        );
-    }
-
-    /// A rig nested under another's rewritten joint (a spell impact on an attach helper) keeps its
-    /// root's propagated frame and its own billboard, in either spawn order.
-    #[test]
-    fn nested_rig_interior_is_owned_by_its_own_pass() {
-        for nested_first in [false, true] {
-            let mut app = App::new();
-            app.add_systems(Update, billboard_joint_palette);
-            app.world_mut().spawn((
-                crate::view::WorldCamera,
-                GlobalTransform::from(Transform::from_translation(Vec3::new(0.0, 0.0, 10.0))),
-            ));
-            // The outer host: yawed 90°, one flag-0x04 attach helper whose propagated global
-            // carries an animated twist the reset erases.
-            let host_rot = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
-            let host = app
-                .world_mut()
-                .spawn((
-                    Transform::IDENTITY,
-                    GlobalTransform::from(Transform::from_rotation(host_rot)),
-                ))
-                .id();
-            let j0_global = GlobalTransform::from(Transform {
-                translation: Vec3::new(1.0, 2.0, 3.0),
-                rotation: host_rot * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
-                scale: Vec3::ONE,
-            });
-            let j0 = app.world_mut().spawn((Transform::IDENTITY, j0_global)).id();
-            let outer_skeleton = benilla_assets::ModelSkeleton {
-                joints: vec![benilla_assets::ModelJoint {
-                    parent: -1,
-                    local_translation: Vec3::ZERO,
-                    billboard: None,
-                    parent_arm: Some(benilla_formats::ParentArm {
-                        ignore_translate: false,
-                        basis: benilla_formats::ParentBasis::RootDirection,
-                    }),
-                }],
-                spine_bone: None,
-                head_bone: None,
-                wheel_bones: [None; 8],
-            };
-            // The nested effect: its root one local X under the helper, its one joint a spherical
-            // billboard whose propagated global still carries the host twist.
-            let fx_local = Transform::from_translation(Vec3::X);
-            let fx_root = app
-                .world_mut()
-                .spawn((fx_local, j0_global.mul_transform(fx_local)))
-                .id();
-            app.world_mut().entity_mut(j0).add_child(fx_root);
-            let fj0 = app
-                .world_mut()
-                .spawn((Transform::IDENTITY, j0_global.mul_transform(fx_local)))
-                .id();
-            app.world_mut().entity_mut(fx_root).add_child(fj0);
-            let nested_skeleton = benilla_assets::ModelSkeleton {
-                joints: vec![benilla_assets::ModelJoint {
-                    parent: -1,
-                    local_translation: Vec3::ZERO,
-                    billboard: Some(BillboardKind::Spherical),
-                    parent_arm: None,
-                }],
-                spine_bone: None,
-                head_bone: None,
-                wheel_bones: [None; 8],
-            };
-            let outer_rig = BillboardJointRig::new(&outer_skeleton, &[j0], host).unwrap();
-            let nested_rig = BillboardJointRig::new(&nested_skeleton, &[fj0], fx_root).unwrap();
-            if nested_first {
-                app.world_mut().spawn(nested_rig);
-                app.world_mut().spawn(outer_rig);
-            } else {
-                app.world_mut().spawn(outer_rig);
-                app.world_mut().spawn(nested_rig);
-            }
-            app.update();
-
-            let expected = j0_global.mul_transform(fx_local);
-            let (_, rr, rt) = app
-                .world()
-                .entity(fx_root)
-                .get::<GlobalTransform>()
-                .unwrap()
-                .to_scale_rotation_translation();
-            let (_, er, et) = expected.to_scale_rotation_translation();
-            assert!(
-                (rt - et).length() < 1e-5,
-                "nested root keeps its propagated seat (nested_first={nested_first})"
-            );
-            assert!(
-                rr.angle_between(er) < 1e-3,
-                "nested root keeps the animated attach rotation (nested_first={nested_first})"
-            );
-            let (_, rj, _) = app
-                .world()
-                .entity(fj0)
-                .get::<GlobalTransform>()
-                .unwrap()
-                .to_scale_rotation_translation();
-            // The spherical basis at this camera: Bevy-local −Z (WoW X) toward the viewer, +Y (WoW
-            // Z) screen-up, the camera-born plane.
-            assert!(
-                (rj * -Vec3::Z).dot(Vec3::Z) > 0.999,
-                "the nested billboard faces the camera (nested_first={nested_first})"
-            );
-            assert!(
-                (rj * Vec3::Y).dot(Vec3::Y) > 0.999,
-                "the nested billboard's screen-up axis holds (nested_first={nested_first})"
-            );
-        }
     }
 
     /// Armed at t=0 and sampled at the loop's midpoint, the card sits at the middle key's offset.

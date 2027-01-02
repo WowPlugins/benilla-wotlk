@@ -1,6 +1,6 @@
 //! What the player is pointing at: the identity of every pickable world thing ([`WorldObject`]),
 //! the world click gestures, and the ray caster ([`pick`]), which casts against resident geometry
-//! so colliderless props that a physics ray misses still pick.
+//! so props that nothing collides with still pick.
 //!
 //! The consolidated render lanes draw many placements with no entity per placement, so a pick
 //! declaration takes three shapes: [`PickMesh`] or [`PickBox`] on an entity, [`PickBlob`] members
@@ -9,6 +9,7 @@
 use bevy::platform::collections::HashSet;
 use bevy::prelude::*;
 
+use crate::camera_step::WorldRect;
 use crate::model_render::ModelKind;
 
 mod pick;
@@ -63,7 +64,7 @@ pub struct WorldPick<'w, 's> {
     objects: Query<'w, 's, &'static WorldObject>,
     /// The retained static pass; `None` when `WOW_STATIC_GX=0` keeps every placement on the entity
     /// path. The static merge's blobs are entities and answer through [`PickBlob`].
-    gx: Option<Res<'w, crate::static_gx::StaticGx>>,
+    gx: Option<Res<'w, crate::static_gx::StaticGxHandle>>,
 }
 
 impl WorldPick<'_, '_> {
@@ -88,18 +89,20 @@ impl WorldPick<'_, '_> {
         )
     }
 
-    /// The identified cast through a screen pixel.
+    /// The identified cast through a point of the window, `None` outside the world's `rect`.
     pub fn at_cursor(
         &self,
         cursor: Vec2,
         camera: &Camera,
         cam_tf: &GlobalTransform,
+        rect: &WorldRect,
         pickable: &HashSet<Entity>,
     ) -> Option<ObjectHit> {
         pick_object_at_cursor(
             cursor,
             camera,
             cam_tf,
+            rect,
             pickable,
             &self.parts,
             &self.objects,
@@ -137,7 +140,7 @@ pub struct DoodadOccluders<'w, 's> {
             Option<&'static bevy::camera::primitives::Aabb>,
         ),
     >,
-    gx: Option<Res<'w, crate::static_gx::StaticGx>>,
+    gx: Option<Res<'w, crate::static_gx::StaticGxHandle>>,
 }
 
 impl DoodadOccluders<'_, '_> {

@@ -10,6 +10,7 @@
 //! `Blizzard_AuctionUI.lua:1078`), and the hover compare runs from `OnTooltipSetItem`
 //! (`GameTooltip.xml`, `ItemRef.xml`), which every builder fires before its show.
 
+use crate::script::binding_abi::NumArg;
 use mlua::{Lua, MultiValue, Table, Value};
 
 use super::item_link::{item_hyperlink, reference_atoi, ItemLinkFields};
@@ -23,6 +24,7 @@ use super::{ItemRecordWait, ItemTemplateView};
 
 mod names;
 mod render;
+mod restrictions;
 mod set_count;
 mod socket_tips;
 mod sockets;
@@ -31,7 +33,7 @@ mod wait;
 #[cfg(test)]
 pub(super) use render::bind_key;
 pub(super) use render::Sell;
-use render::{render_view, BuilderFlags, Requester};
+use render::{render_view, BuilderFlags, ChargeSource, Requester};
 use wait::{note_item_miss, retrieving};
 pub(crate) use wait::{note_name_miss, wrap_setters, ItemRender, ItemWait};
 
@@ -204,6 +206,29 @@ pub(super) fn render_by_id(lua: &Lua, this: &Table, item_id: u32, sell: Sell) ->
     render_item(lua, this, item_id, flags, None)
 }
 
+/// An action slot's item (`0x631000`): the found copy's price and charges, and `cooldown_ms` left of
+/// its cooldown, 0 for none. A `macro_item` (`0x630eb8`) counts the charges of every copy.
+pub(super) fn render_action_item(
+    lua: &Lua,
+    this: &Table,
+    item_id: u32,
+    cooldown_ms: u32,
+    macro_item: bool,
+) -> mlua::Result<()> {
+    let (sell, copy) = carried_sell(lua, item_id);
+    let flags = BuilderFlags {
+        sell,
+        cooldown_ms,
+        charges: match copy {
+            Some(_) if macro_item => ChargeSource::Carried(item_id),
+            Some(guid) => ChargeSource::Left(guid),
+            None => ChargeSource::Object,
+        },
+        ..Default::default()
+    };
+    render_item(lua, this, item_id, flags, None)
+}
+
 /// Clear, build `item_id` from its template and `inst`, or the retrieving line, then show.
 fn render_item(
     lua: &Lua,
@@ -312,7 +337,7 @@ fn render_reward(lua: &Lua, this: &Table, item_id: u32, count: u32) -> mlua::Res
 /// An action-bar item's money source: the copy `SetAction` (`0x631000`) finds through the
 /// reference's item-of-type lookup: a worn copy of equipment, else the first carried stack, else
 /// the template.
-pub(super) fn carried_sell(lua: &Lua, item_id: u32) -> Sell {
+fn carried_sell(lua: &Lua, item_id: u32) -> (Sell, Option<u64>) {
     let model = lua
         .app_data_ref::<crate::script::ModelCell>()
         .expect("model app_data");
@@ -323,11 +348,12 @@ pub(super) fn carried_sell(lua: &Lua, item_id: u32) -> Sell {
                 .inv_slot("player", slot)
                 .filter(|s| s.item_id == item_id)
             {
-                return Sell::Object {
+                let sell = Sell::Object {
                     stack: s.count,
                     repair_cost: model.inv_repair_cost(slot),
                     worn: true,
                 };
+                return (sell, Some(s.guid));
             }
         }
     }
@@ -337,7 +363,7 @@ pub(super) fn carried_sell(lua: &Lua, item_id: u32) -> Sell {
         };
         for slot in 1..=c.num_slots {
             if let Some(s) = c.slots.get(&slot).filter(|s| s.item_id == item_id) {
-                return Sell::Object {
+                let sell = Sell::Object {
                     stack: s.count.max(1),
                     repair_cost: crate::script::merchant::repair_cost(
                         &model,
@@ -345,41 +371,29 @@ pub(super) fn carried_sell(lua: &Lua, item_id: u32) -> Sell {
                     ),
                     worn: false,
                 };
+                return (sell, Some(s.guid));
             }
         }
     }
-    Sell::ONE
+    (Sell::ONE, None)
 }
 
 fn set_quest_item_view(
     lua: &Lua,
     this: &Table,
-    item: Option<crate::script::quest::QuestItemView>,
+    it: crate::script::quest::QuestItemView,
     requester: Requester,
 ) -> mlua::Result<()> {
-    match item {
-        // The count as the link-info stack (`0x62e670`, `0x62e790`).
-        Some(it) => {
-            let flags = BuilderFlags {
-                sell: Sell::Block {
-                    stack: it.count,
-                    max: None,
-                },
-                requester,
-                ..Default::default()
-            };
-            render_item(lua, this, it.item_id, flags, None)
-        }
-        None => {
-            let h = frame_handle_of(lua, this)?;
-            {
-                let mut model = crate::script::model_mut_of(lua);
-                clear_content(&mut model, h);
-            }
-            super::tooltip::show_or_hide_empty(lua, h);
-            Ok(())
-        }
-    }
+    // The count as the link-info stack (`0x62e670`, `0x62e790`).
+    let flags = BuilderFlags {
+        sell: Sell::Block {
+            stack: it.count,
+            max: None,
+        },
+        requester,
+        ..Default::default()
+    };
+    render_item(lua, this, it.item_id, flags, None)
 }
 
 /// An InventoryType's compare candidate slots, as `GetInventorySlotInfo` ids: the reference's mask
@@ -611,6 +625,7 @@ fn set_item_link(
     let flags = BuilderFlags {
         sell: Sell::ONE,
         requester: Requester::Zero,
+        charges: ChargeSource::Hidden,
         ..Default::default()
     };
     match view_of(lua, id) {
@@ -773,7 +788,11 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                 if !has_player {
                     return Ok(Value::Nil);
                 }
-                let offset = lua.coerce_number(offset)?.map_or(0, |n| n as i64 - 1);
+                // The inline chop's low dword less one (`0x631c58`), an i32 that wraps; no
+                // number is offset 0.
+                let offset = lua.coerce_number(offset)?.map_or(0, |n| {
+                    i64::from(crate::script::binding_abi::chop(n).wrapping_sub(1))
+                });
                 let shift = super::binding_abi::bool_or_default(Some(&shift), false);
                 let Some(offered) = view_of(lua, item_id) else {
                     return Ok(Value::Nil);
@@ -826,34 +845,62 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
 
     // GameTooltip:SetQuestItem(type, index) / SetQuestLogItem(type, index)
     // (`QuestFrameTemplates.xml:148`, `QuestLogFrame.xml:113`), no returns. `type` is
-    // `GetQuestItemInfo`'s; an unknown type or index leaves the tooltip empty, as in the reference.
+    // `GetQuestItemInfo`'s; an unknown type, an index past the rows or an empty row looks up item
+    // id 0, which raises the error as a bad argument does (`0x62e6f6`, `0x62e813`).
     m.set(
         "SetQuestItem",
-        lua.create_function(|lua, (this, kind, index): (Table, String, usize)| {
+        lua.create_function(|lua, (this, kind, index): (Table, Value, NumArg)| {
+            // `is-string` and `is-number`, else the error (a number passes as the type); the
+            // index `_ftol2` (`0x62e6dd`) less 1, its 32 bits as they are.
+            let (Some(kind), Some(index)) = (
+                super::binding_abi::optional_string(lua, &kind),
+                super::binding_abi::number_of(lua, index)?,
+            ) else {
+                return Err(mlua::Error::runtime(
+                    r#"Invalid quest item in SetQuestItem("type", index)"#,
+                ));
+            };
+            let index = super::binding_abi::ftol(index) as u32 as usize;
             let item = {
                 let model = lua
                     .app_data_ref::<crate::script::ModelCell>()
                     .expect("model app_data");
                 model.quest.as_ref().and_then(|q| {
                     crate::script::quest::item_vec(q, &kind)
-                        .and_then(|v| index.checked_sub(1).and_then(|n| v.get(n)))
+                        .and_then(|v| v.get(index.wrapping_sub(1)))
                         .cloned()
                 })
             };
+            let Some(it) = item.filter(|it| it.item_id as i32 > 0) else {
+                return Err(mlua::Error::runtime(
+                    r#"Invalid quest item in SetQuestItem("type", index)"#,
+                ));
+            };
             // The panel's row read first, its miss leaving the panel's callback (`0x62e71e` -> `0x58d26d`).
-            if let Some(it) = item.as_ref() {
+            {
                 let mut model = crate::script::model_mut_of(lua);
                 if item_record(&model, it.item_id).is_none() {
                     wait_item_record(&mut model, it.item_id, ItemRecordWait::QuestItem);
                 }
             }
             // The quest giver as requester (`0x62e754`).
-            set_quest_item_view(lua, &this, item, Requester::Object)
+            set_quest_item_view(lua, &this, it, Requester::Object)
         })?,
     )?;
     m.set(
         "SetQuestLogItem",
-        lua.create_function(|lua, (this, kind, index): (Table, String, usize)| {
+        lua.create_function(|lua, (this, kind, index): (Table, Value, NumArg)| {
+            // `is-string` and `is-number`, else the error (a number passes as the type); the
+            // index `_ftol2` (`0x62e7fa`) less 1, its 32 bits as they are.
+            let (Some(kind), Some(index)) = (
+                super::binding_abi::optional_string(lua, &kind),
+                super::binding_abi::number_of(lua, index)?,
+            ) else {
+                return Err(mlua::Error::runtime(
+                    r#"Invalid quest item in SetQuestLogItem("type", index)"#,
+                ));
+            };
+            let index = super::binding_abi::ftol(index) as u32 as usize;
             let item = {
                 let model = lua
                     .app_data_ref::<crate::script::ModelCell>()
@@ -864,12 +911,16 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                         "reward" => Some(&d.rewards),
                         _ => None,
                     };
-                    v.and_then(|v| index.checked_sub(1).and_then(|n| v.get(n)))
-                        .cloned()
+                    v.and_then(|v| v.get(index.wrapping_sub(1))).cloned()
                 })
             };
+            let Some(it) = item.filter(|it| it.item_id as i32 > 0) else {
+                return Err(mlua::Error::runtime(
+                    r#"Invalid quest item in SetQuestLogItem("type", index)"#,
+                ));
+            };
             // A zero requester (`0x62e8cf`).
-            set_quest_item_view(lua, &this, item, Requester::Zero)
+            set_quest_item_view(lua, &this, it, Requester::Zero)
         })?,
     )?;
 
@@ -880,8 +931,8 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
         "SetLFGDungeonReward",
         lua.create_function(|lua, (this, id, index): (Table, Value, Value)| {
             let usage = "Usage: Tooltip:SetLFGDungeonReward(dungeonID, lootIndex)";
-            let id = crate::script::binding_abi::number_arg(lua, id, usage)?;
-            let index = crate::script::binding_abi::number_arg(lua, index, usage)?;
+            let id = crate::script::binding_abi::tointeger_arg(lua, id, usage)?;
+            let index = crate::script::binding_abi::tointeger_arg(lua, index, usage)?;
             let item = {
                 let model = lua
                     .app_data_ref::<crate::script::ModelCell>()
@@ -902,7 +953,7 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
     m.set(
         "SetLFGCompletionReward",
         lua.create_function(|lua, (this, index): (Table, Value)| {
-            let index = crate::script::binding_abi::number_arg(
+            let index = crate::script::binding_abi::tointeger_arg(
                 lua,
                 index,
                 "Usage: Tooltip:SetLFGCompletionReward(lootIndex)",
@@ -912,7 +963,7 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                     .app_data_ref::<crate::script::ModelCell>()
                     .expect("model app_data");
                 crate::script::lfg::with(&model, |lfg| {
-                    usize::try_from(index - 1)
+                    usize::try_from(index.wrapping_sub(1))
                         .ok()
                         .and_then(|i| lfg.reward.items.get(i).copied())
                 })
@@ -1032,12 +1083,25 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                 } else {
                     Sell::ONE
                 };
+                // Our own item object's cooldown (`0x62e294`-`0x62e2ce`); the compare setters pass
+                // none (`0x6319bf`, `0x631b0c`).
+                let cooldown = if unit.eq_ignore_ascii_case("player") && !currently_equipped {
+                    let model = crate::script::model_mut_of(lua);
+                    super::item_search::use_spell(&model, item_id)
+                        .or_else(|| super::item_search::first_use_enchant(&inst.enchants))
+                        .and_then(|spell| super::item_verbs::item_cooldown(&model, spell, item_id))
+                } else {
+                    None
+                };
+                let cooldown_ms = super::action::cooldown_left_ms(lua, cooldown);
                 let flags = BuilderFlags {
                     currently_equipped,
                     name_only,
                     sell,
                     minimum_level: false,
                     requester: Requester::Object,
+                    cooldown_ms,
+                    charges: ChargeSource::Object,
                 };
                 {
                     let mut model = crate::script::model_mut_of(lua);
@@ -1051,14 +1115,11 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                 show_or_hide_empty(lua, h);
                 Ok(MultiValue::from_vec(vec![
                     Value::Integer(1),
-                    // hasCooldown is the builder's `[ebp-0x38]`, set by four lines:
-                    // LOCKED_WITH_ITEM, the temporary-enchant countdown, the item's duration and
-                    // ITEM_COOLDOWN_TIME. Only the duration is answered here.
-                    if inst.duration_ms.is_some() {
-                        Value::Boolean(true)
-                    } else {
-                        Value::Nil
-                    },
+                    // hasCooldown is the builder's `[ebp-0x24]`, set by five lines:
+                    // LOCKED_WITH_ITEM, the temporary-enchant countdown, the item's duration,
+                    // ITEM_COOLDOWN_TIME and COOLDOWN_ON_LEAVE_COMBAT. Only the item's duration and
+                    // ITEM_COOLDOWN_TIME are answered here.
+                    super::binding_abi::flag(cooldown_ms > 0 || inst.duration_ms.is_some()),
                     Value::Integer(i64::from(repair_cost)),
                 ]))
             },
@@ -1069,7 +1130,7 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
     m.set(
         "SetQuestLogSpecialItem",
         lua.create_function(|lua, (this, index): (Table, Value)| {
-            let index = super::binding_abi::number_arg(
+            let index = super::binding_abi::chop_arg(
                 lua,
                 index,
                 "Usage: GameTooltip:SetQuestLogSpecialItem(index)",
@@ -1082,9 +1143,19 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
     // hover, an item object to the money block. repairCost shows in repair mode.
     m.set(
         "SetBagItem",
-        lua.create_function(|lua, (this, bag, slot): (Table, i64, u32)| {
+        lua.create_function(|lua, (this, bag, slot): (Table, NumArg, NumArg)| {
+            // A failed `is-number` answers nothing (`0x62f420`); both `_ftol2` (`0x62f499`,
+            // `0x62f4fc`), as the container bindings read them.
+            let (Some(bag), Some(slot)) = (
+                super::binding_abi::number_of(lua, bag)?,
+                super::binding_abi::number_of(lua, slot)?,
+            ) else {
+                return Ok(MultiValue::new());
+            };
+            let bag = i64::from(super::binding_abi::ftol(bag));
+            let slot = super::binding_abi::ftol(slot) as u32;
             let h = frame_handle_of(lua, &this)?;
-            let (item_id, count, has_cd, inst, repair_cost) = {
+            let (item_id, count, cooldown, inst, repair_cost) = {
                 let model = crate::script::model_mut_of(lua);
                 let cost = Some(crate::script::merchant::repair_cost(
                     &model,
@@ -1094,25 +1165,22 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                 match crate::script::container::index_slot(&model, bag, slot)
                     .filter(|s| s.item_id != 0)
                 {
-                    // The reference takes the p6=1 leg iff the cooldown query reports enable, start
-                    // and duration all non-zero; that one boolean is both the `hasCooldown` return
-                    // and the inverse of the openable gate.
-                    Some(s) => {
-                        let has_cd = s
-                            .cooldown
-                            .is_some_and(|(start, dur, en)| en && start > 0 && dur > 0);
-                        (
-                            s.item_id,
-                            s.count.max(1),
-                            has_cd,
-                            // p6 = 0 iff no cooldown runs; mid-cooldown the reference shows
-                            // ITEM_COOLDOWN_TIME instead, which is not built.
-                            slot_instance(&s, !has_cd),
-                            cost.unwrap_or(0),
-                        )
-                    }
+                    Some(s) => (
+                        s.item_id,
+                        s.count.max(1),
+                        s.cooldown.map(crate::script::clock::ms_triple),
+                        slot_instance(&s, true),
+                        cost.unwrap_or(0),
+                    ),
                     None => return Ok(MultiValue::from_vec(vec![Value::Nil])),
                 }
+            };
+            // The reference takes the p6=1 leg iff a cooldown runs (`0x62f597`-`0x62f5f1`): the
+            // cooldown line then shows and the open line does not.
+            let cooldown_ms = super::action::cooldown_left_ms(lua, cooldown);
+            let inst = render::ItemInstance {
+                openable_source: cooldown_ms == 0,
+                ..inst
             };
             {
                 let mut model = crate::script::model_mut_of(lua);
@@ -1127,6 +1195,7 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                             repair_cost,
                             worn: false,
                         },
+                        cooldown_ms,
                         ..Default::default()
                     };
                     render_view(lua, &this, &v, flags, Some(&inst))?;
@@ -1135,8 +1204,8 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
             }
             show_or_hide_empty(lua, h);
             Ok(MultiValue::from_vec(vec![
-                // The builder's `[ebp-0x38]`: a running cooldown or the item's duration line.
-                Value::Boolean(has_cd || inst.duration_ms.is_some()),
+                // The builder's `[ebp-0x24]`: a running cooldown or the item's duration line.
+                super::binding_abi::flag(cooldown_ms > 0 || inst.duration_ms.is_some()),
                 Value::Integer(i64::from(repair_cost)),
             ]))
         })?,
@@ -1148,7 +1217,17 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
     for (name, player_side) in [("SetTradePlayerItem", true), ("SetTradeTargetItem", false)] {
         m.set(
             name,
-            lua.create_function(move |lua, (this, slot): (Table, usize)| {
+            lua.create_function(move |lua, (this, slot): (Table, NumArg)| {
+                // `is-number` or the error; the slot is the double less 1, cast inline
+                // (`0x62f059`, `0x62f24c`), tested unsigned against 0..=6.
+                let Some(slot) = super::binding_abi::number_of(lua, slot)? else {
+                    return Err(mlua::Error::runtime(if player_side {
+                        "Invalid trade slot in SetTradePlayerItem"
+                    } else {
+                        "Invalid trade slot in SetTradeTargetItem"
+                    }));
+                };
+                let slot = super::binding_abi::chop(slot - 1.0) as u32 as usize + 1;
                 let h = frame_handle_of(lua, &this)?;
                 let item = crate::script::trade::shown_slot(lua, player_side, slot);
                 let Some(item) = item.filter(|i| i.item_id != 0) else {
@@ -1174,8 +1253,15 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                         max: None,
                     }
                 };
+                // Ours passes its object's first on-use charges, theirs the wire's (`0x62f380`).
+                let charges = if player_side {
+                    ChargeSource::FirstUse(item.guid)
+                } else {
+                    ChargeSource::Block(item.charges)
+                };
                 let flags = BuilderFlags {
                     sell,
+                    charges,
                     ..Default::default()
                 };
                 match view_of(lua, item.item_id) {
@@ -1196,15 +1282,18 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
         "SetLootItem",
         lua.create_function(|lua, (this, slot): (Table, Value)| {
             let h = frame_handle_of(lua, &this)?;
-            let slot = crate::script::binding_abi::number_arg(
-                lua,
-                slot,
-                "Invalid loot slot in SetInventoryItem",
-            )?;
+            // The double less one, cast inline (`0x62e56d`): 0.5 is the first slot.
+            let slot = crate::script::binding_abi::chop(
+                crate::script::binding_abi::number_value(
+                    lua,
+                    slot,
+                    "Invalid loot slot in SetInventoryItem",
+                )? - 1.0,
+            );
             let found = {
                 let model = crate::script::model_mut_of(lua);
                 crate::script::loot::window(&model).and_then(|l| {
-                    let idx = usize::try_from(slot - 1).ok()?;
+                    let idx = usize::try_from(slot).ok()?;
                     let row = l.rows.get(idx)?.clone()?;
                     (!row.is_coin && row.item_id != 0).then_some((row, l.source_level))
                 })
@@ -1256,8 +1345,12 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
             else {
                 return Err(mlua::Error::runtime(BAD));
             };
-            // The slot read at the call (`0x5a4c10`).
-            let (tab, slot) = ((tab - 1.0) as i64, (slot - 1.0) as i64);
+            // Each has 1.0 taken off as a double, then the inline chop keeps the qword's low
+            // dword (`0x630518`, `0x63053e`), which the slot read at the call takes unsigned
+            // (`0x5a4c10`: tab below 6, slot below the tab's count). A u32 past a u8 is past
+            // both.
+            let chopped = |n: f64| crate::script::binding_abi::chop(n - 1.0) as u32;
+            let (tab, slot) = (chopped(tab), chopped(slot));
             let s = u8::try_from(tab)
                 .ok()
                 .zip(u8::try_from(slot).ok())
@@ -1288,6 +1381,7 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                     max: None,
                 },
                 requester: Requester::Zero,
+                charges: ChargeSource::Block(s.charges.into()),
                 ..Default::default()
             };
             match view_of(lua, s.item_id) {
@@ -1312,7 +1406,9 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                     frame_name(lua, h)
                 )));
             };
-            let roll_id = roll_id as i64 as i32;
+            // The inline chop's low dword (`0x630120`), matched as a dword against the rolls'
+            // ids (`0x6fb150`): an id with its top bit set is found too.
+            let roll_id = crate::script::binding_abi::chop(roll_id) as u32;
             let entry = {
                 let model = crate::script::model_mut_of(lua);
                 crate::script::loot_roll::find(&model, i64::from(roll_id))
@@ -1479,7 +1575,28 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
     for (method, buyback) in [("SetMerchantItem", false), ("SetBuybackItem", true)] {
         m.set(
             method,
-            lua.create_function(move |lua, (this, index): (Table, usize)| {
+            lua.create_function(move |lua, (this, index): (Table, NumArg)| {
+                // Both cast inline. The vendor row is the double less 1 (`0x62edd4`), tested
+                // signed, a non-number `Invalid merchant slot in SetMerchantItem`; the buyback row
+                // is the cast less 1 (`0x62fffe`), tested unsigned, a non-number the usage error.
+                let index = match (super::binding_abi::number_of(lua, index)?, buyback) {
+                    (Some(n), false) => usize::try_from(super::binding_abi::chop(n - 1.0)).ok(),
+                    (Some(n), true) => {
+                        Some((super::binding_abi::chop(n) as u32).wrapping_sub(1) as usize)
+                    }
+                    (None, false) => {
+                        return Err(mlua::Error::runtime(
+                            "Invalid merchant slot in SetMerchantItem",
+                        ))
+                    }
+                    (None, true) => {
+                        let h = frame_handle_of(lua, &this)?;
+                        return Err(mlua::Error::runtime(format!(
+                            "Usage: {}:SetBuybackItem(slot)",
+                            super::tooltip::display_name(lua, h)
+                        )));
+                    }
+                };
                 let h = frame_handle_of(lua, &this)?;
                 let row = {
                     let model = crate::script::model_mut_of(lua);
@@ -1488,7 +1605,7 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                     } else {
                         crate::script::MerchantList::Items
                     };
-                    let Some(index) = index.checked_sub(1) else {
+                    let Some(index) = index else {
                         return Ok(());
                     };
                     crate::script::merchant::merchant_row(&model, list, index, false)
@@ -1532,18 +1649,18 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
     }
 
     // GameTooltip:SetMerchantCostItem(index, itemIndex) (`0x62ee70`): the itemIndex-th item a
-    // row's extended cost asks for, built with the sell price skipped. A non-number argument
-    // raises; an invalid row or item index leaves the tooltip as it is.
+    // row's extended cost asks for, built with the sell price skipped. An argument that fails
+    // `is-number` raises; an invalid row or item index leaves the tooltip as it is. Each index
+    // has 1.0 taken off as a double before the inline cast under the chop control word
+    // (`0x62eece`/`0x62eee9`, `0x62eef7`/`0x62ef14`: truncation, the qword's low dword), and
+    // both are signed: the row in [0, count), the item matched by equality.
     m.set(
         "SetMerchantCostItem",
         lua.create_function(|lua, (this, index, item_index): (Table, Value, Value)| {
-            let as_index = |v: &Value| match v {
-                Value::Integer(i) => Some(*i as f64),
-                Value::Number(n) => Some(*n),
-                Value::String(s) => s.to_str().ok().and_then(|s| s.trim().parse::<f64>().ok()),
-                _ => None,
-            };
-            let (Some(index), Some(item_index)) = (as_index(&index), as_index(&item_index)) else {
+            use crate::script::binding_abi::{chop, number_of};
+            let (Some(index), Some(item_index)) =
+                (number_of(lua, index)?, number_of(lua, item_index)?)
+            else {
                 return Err(mlua::Error::runtime(
                     "Invalid merchant slot in SetMerchantCostItem",
                 ));
@@ -1552,7 +1669,7 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                 let model = lua
                     .app_data_ref::<crate::script::ModelCell>()
                     .expect("model app_data");
-                let at = |n: f64| usize::try_from((n - 1.0).round() as i64).ok();
+                let at = |n: f64| usize::try_from(chop(n - 1.0)).ok();
                 at(index).zip(at(item_index)).and_then(|(row, item)| {
                     crate::script::merchant::merchant_row(
                         &model,
@@ -1579,17 +1696,20 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
         "SetInboxItem",
         lua.create_function(|lua, (this, index, attach): (Table, Value, Value)| {
             let h = frame_handle_of(lua, &this)?;
-            let index = lua.coerce_number(index)?.ok_or_else(|| {
-                mlua::Error::RuntimeError(
-                    "Usage: GameTooltip:SetInboxItem(messageIndex, attachmentIndex)".into(),
-                )
-            })?;
+            // The usage names the tooltip (`0x62fa38`, `%s` from the frame's name).
+            let Some(index) = crate::script::binding_abi::number_of(lua, index)? else {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "Usage: {}:SetInboxItem(messageIndex, attachmentIndex)",
+                    super::tooltip::display_name(lua, h)
+                )));
+            };
+            // Both arguments are cast inline (`0x62fa52`, `0x62faa7`).
             let slot = match lua
                 .coerce_number(attach)?
-                .map(crate::script::binding_abi::ftol)
+                .map(crate::script::binding_abi::chop)
             {
                 Some(n) if n != 0 => {
-                    let s = (n - 1) as u32;
+                    let s = n.wrapping_sub(1) as u32;
                     if s as usize >= crate::script::MAIL_ATTACHMENT_SLOTS {
                         return Ok(Value::Nil);
                     }
@@ -1597,7 +1717,7 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                 }
                 _ => None,
             };
-            let index = usize::try_from(crate::script::binding_abi::ftol(index)).unwrap_or(0);
+            let index = usize::try_from(crate::script::binding_abi::chop(index)).unwrap_or(0);
             let attachment = {
                 let model = crate::script::model_mut_of(lua);
                 crate::script::mail::inbox_attachment(lua, &model, index, slot)
@@ -1606,6 +1726,7 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                 return Ok(Value::Nil);
             };
             let (item_id, link, name, stack) = (a.item_id, a.link, a.name, a.count);
+            let charges = ChargeSource::Block(a.spell_charges);
             {
                 let mut model = crate::script::model_mut_of(lua);
                 clear_content(&mut model, h);
@@ -1617,6 +1738,7 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
             let flags = BuilderFlags {
                 sell: Sell::Block { stack, max: None },
                 requester: Requester::Zero,
+                charges,
                 ..Default::default()
             };
             match view_of(lua, item_id) {
@@ -1633,13 +1755,25 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
     // item-object gate those lines hang off fails.
     m.set(
         "SetAuctionItem",
-        lua.create_function(|lua, (this, kind, index): (Table, String, usize)| {
+        lua.create_function(|lua, (this, kind, index): (Table, Value, NumArg)| {
             let h = frame_handle_of(lua, &this)?;
-            let (item_id, link, name) = {
+            // `is-string` and `is-number`, else the usage error; the index cast inline (`0x62fd7f`),
+            // its 32 bits as they are.
+            let (Some(kind), Some(index)) = (
+                super::binding_abi::optional_string(lua, &kind),
+                super::binding_abi::number_of(lua, index)?,
+            ) else {
+                return Err(mlua::Error::runtime(format!(
+                    "Usage: {}:SetAuctionItem(\"type\", index)",
+                    super::tooltip::display_name(lua, h)
+                )));
+            };
+            let index = super::binding_abi::chop(index) as u32 as usize;
+            let (item_id, link, name, charges) = {
                 let model = crate::script::model_mut_of(lua);
                 match super::auction::row_for_tooltip(&model, &kind, index) {
-                    Some(r) => (r.item_id, r.link, r.name),
-                    None => (0, None, None),
+                    Some(r) => (r.item_id, r.link, r.name, r.spell_charges),
+                    None => (0, None, None, 0),
                 }
             };
             if item_id == 0 {
@@ -1653,8 +1787,12 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
             // A block source (p6=1) carrying the listing's roll: no placeholder.
             let inst = block_instance(name, link.as_deref());
             // A listing skips the sell price (`0x62fcf0`).
+            let flags = BuilderFlags {
+                charges: ChargeSource::Block(charges),
+                ..Default::default()
+            };
             match view_of(lua, item_id) {
-                Some(v) => render_view(lua, &this, &v, BuilderFlags::default(), Some(&inst))?,
+                Some(v) => render_view(lua, &this, &v, flags, Some(&inst))?,
                 None => retrieving(lua, &this)?,
             }
             show_or_hide_empty(lua, h);
@@ -1709,7 +1847,7 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
         lua.create_function(|lua, (this, index): (Table, Value)| {
             let h = frame_handle_of(lua, &this)?;
             let slot = match lua.coerce_number(index)? {
-                Some(n) => crate::script::binding_abi::ftol(n - 1.0) as u32 as usize,
+                Some(n) => crate::script::binding_abi::chop(n - 1.0) as u32 as usize,
                 None => 0,
             };
             let (item_id, stack) = {
@@ -1747,7 +1885,8 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
 
     // GameTooltip:SetTradeSkillItem(skillIndex [, reagentIndex]) (`0x62eae0`): the reagent's
     // item, else the product with its made counts, else the recipe's own spell; a header or a bad
-    // reagent raises.
+    // reagent raises. The reagent is `_ftol2` (`0x62ecaf`), walked 1-based (`0x62ecc0`), so NaN
+    // and every number past the i32 range are no reagent and raise.
     m.set(
         "SetTradeSkillItem",
         lua.create_function(
@@ -1758,7 +1897,9 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                     )
                 };
                 let index = lua.coerce_number(skill_index)?.ok_or_else(invalid)? as i64;
-                let reagent = lua.coerce_number(reagent_index)?.map(|n| n as i64);
+                let reagent = lua
+                    .coerce_number(reagent_index)?
+                    .map(|n| i64::from(crate::script::binding_abi::ftol(n)));
                 enum Hover {
                     Item(u32, Sell),
                     Spell(u32),

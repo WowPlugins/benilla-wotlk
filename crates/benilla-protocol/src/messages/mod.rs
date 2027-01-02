@@ -88,8 +88,8 @@ pub use action_bar::{
     ACTION_KIND_ITEM, ACTION_KIND_MACRO, ACTION_KIND_SPELL,
 };
 pub use addons::{
-    hidden_from_reply, AddonInfoRecord, BannedAddon, SecureAddon, STANDARD_MODULUS_CRC,
-    STOCK_SECURE_ADDONS, STOCK_SECURE_ADDONS_WOTLK,
+    banned_from_reply, hidden_from_reply, AddonInfoRecord, AddonReply, BannedAddon, SecureAddon,
+    STANDARD_MODULUS_CRC, STOCK_SECURE_ADDONS, STOCK_SECURE_ADDONS_WOTLK,
 };
 pub use area_trigger::area_trigger;
 pub use arena_team::{
@@ -261,7 +261,7 @@ pub use mirror_timer::{
 pub use move_flags::MoveFlags;
 pub use movement::{
     JumpInfo, MoveMode, MovementInfo, RelayVerb, SpeedKind, SplineMode, TransportPose,
-    FLAG2_ALWAYS_ALLOW_PITCHING, FLAG2_CAN_TRANSITION_BETWEEN_SWIM_AND_FLY,
+    TransportTime, FLAG2_ALWAYS_ALLOW_PITCHING, FLAG2_CAN_TRANSITION_BETWEEN_SWIM_AND_FLY,
 };
 pub use notices::{
     accept_level_grant, realm_split, DanceRecord, InebriationThreshold, OverrideLight, RWhois,
@@ -349,8 +349,8 @@ pub use talents::{
     LearnedTalent, TalentGroupInfo, TalentsInfo,
 };
 pub use taxi::{
-    activate_taxi, activate_taxi_express, taxi_node_status_query, taxi_query_available_nodes,
-    taxi_reply, TaxiMask,
+    activate_taxi, activate_taxi_express, enable_taxi, taxi_node_status_query,
+    taxi_query_available_nodes, taxi_reply, TaxiMask,
 };
 pub use threat::ThreatUpdate;
 pub use totem::{totem_destroyed, TotemCreated};
