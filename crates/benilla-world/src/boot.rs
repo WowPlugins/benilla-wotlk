@@ -88,13 +88,6 @@ pub fn tuned_default_plugins(primary_window: Window) -> PluginGroupBuilder {
     // gamepad support at all (a deviation, `crate::pad`).
     #[cfg(target_os = "android")]
     let plugins = plugins.disable::<bevy::gilrs::GilrsPlugin>();
-    // Bevy's own picking serves the dev build's debug panel alone; the game picks through
-    // `crate::interact`.
-    #[cfg(not(feature = "dev"))]
-    let plugins = plugins
-        .disable::<bevy::picking::input::PointerInputPlugin>()
-        .disable::<bevy::picking::PickingPlugin>()
-        .disable::<bevy::picking::InteractionPlugin>();
     plugins
 }
 
