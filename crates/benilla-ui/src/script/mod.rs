@@ -1782,15 +1782,18 @@ impl UiScript {
         let quiet = self.visual_epoch();
         let solves = self.model_ref().layout_solves;
         self.resolve_and_measure();
+        tick::legs_mark("R:size");
         event::fire_size_changes(&self.lua);
         // The EditBox's own `OnSizeChanged` runs after the script fire and re-seats a resized box's
         // text, which the reference's drain resolves in the same pass.
+        tick::legs_mark("R:reseat");
         let reseated = editbox::reseat_resized(&mut self.model_mut());
         if reseated {
             self.resolve_and_measure();
         }
         // The scroll-range pump reads the fresh rects; a handler's bar update moves the scroll
         // child, which this frame then draws where the reference would.
+        tick::legs_mark("R:range");
         if scrollframe::fire_range_changes(&self.lua) {
             self.resolve_and_measure();
             event::fire_size_changes(&self.lua);
@@ -1803,11 +1806,14 @@ impl UiScript {
     /// Resolve, and with a font engine installed ([`Self::set_text_measurer`]) measure what the
     /// solve revealed and solve again, so a FontString's box is right in the frame its text was set.
     fn resolve_and_measure(&mut self) {
+        tick::legs_mark("R:lay");
         {
             let mut model = self.model_mut();
             Self::resolve_layout(&mut model);
         }
+        tick::legs_mark("R:fm");
         if self.fill_measures() {
+            tick::legs_mark("R:lay2");
             let mut model = self.model_mut();
             Self::resolve_layout(&mut model);
         }

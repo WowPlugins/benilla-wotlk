@@ -736,6 +736,29 @@ impl Plugin for GameLoopPlugin {
         app.edit_schedule(PostUpdate, |schedule| {
             schedule.add_build_pass(EngineAroundRender);
         });
+        // TEMP-DIAG (frame time): WOW_FRAME_PROF=1 charges each wall-clock stretch between the
+        // loop's set boundaries and prints one line every 5 s: the frame's total, its per-segment
+        // averages and the runner's gap outside the schedules. Remove with the measurement.
+        if frame_prof::enabled() {
+            app.init_resource::<frame_prof::FrameProf>();
+            app.add_systems(
+                Update,
+                (
+                    frame_prof::frame_start.before(GameLoop::Timers),
+                    frame_prof::mark(0).before(GameLoop::Paint),
+                ),
+            );
+            app.add_systems(
+                PostUpdate,
+                (
+                    frame_prof::mark(1).before(RenderStep::Ahead),
+                    frame_prof::mark(2).before(PostPaint::WorldUpdate),
+                    frame_prof::mark(3).before(PostPaint::Render),
+                    frame_prof::mark(4).before(PostPaint::Present),
+                    frame_prof::frame_end.after(PostPaint::Present),
+                ),
+            );
+        }
     }
 
     fn finish(&self, app: &mut App) {
@@ -798,6 +821,115 @@ pub(crate) fn flush_after_render<A: bevy::asset::Asset>(app: &mut App) {
 /// The present's asset flushes ([`flush_after_render`]), the last of the paint's tail.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct PresentFlush;
+
+/// TEMP-DIAG (frame time): the whole frame's wall clock, split at the loop's set boundaries.
+/// Segments, in charge order: `update` (Timers..Idle), `paint` (the Update paint set), `ahead`
+/// ([`RenderStep::Ahead`]), `world+scene` ([`PostPaint::WorldUpdate`]+[`PostPaint::Scene`]),
+/// `render` ([`PostPaint::Render`]), `present` ([`PostPaint::Present`]). The runner's stretch
+/// outside the schedules (Bevy's `First`/`PreUpdate`, the event pump, the `Last`) is printed as
+/// `gap`. Remove with the measurement.
+mod frame_prof {
+    use super::*;
+
+    const SEG_NAMES: [&str; 5] = ["update", "paint", "ahead", "world+scene", "render"];
+
+    #[derive(Resource)]
+    pub(crate) struct FrameProf {
+        last: Option<std::time::Instant>,
+        frame_start: Option<std::time::Instant>,
+        prev_end: Option<std::time::Instant>,
+        segs: [u64; 6],
+        frames: u32,
+        total_us: u64,
+        max_us: u64,
+        gap_us: u64,
+        printed_at: Option<std::time::Instant>,
+    }
+
+    impl Default for FrameProf {
+        fn default() -> Self {
+            Self {
+                last: None,
+                frame_start: None,
+                prev_end: None,
+                segs: [0; 6],
+                frames: 0,
+                total_us: 0,
+                max_us: 0,
+                gap_us: 0,
+                printed_at: None,
+            }
+        }
+    }
+
+    pub(crate) fn enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("WOW_FRAME_PROF").as_deref() == Ok("1"))
+    }
+
+    impl FrameProf {
+        fn charge(&mut self, seg: usize) {
+            let now = std::time::Instant::now();
+            if let Some(at) = self.last {
+                self.segs[seg] += u64::try_from((now - at).as_micros()).unwrap_or(0);
+            }
+            self.last = Some(now);
+        }
+    }
+
+    pub(crate) fn frame_start(mut p: ResMut<FrameProf>) {
+        let now = std::time::Instant::now();
+        if let Some(end) = p.prev_end {
+            p.gap_us += u64::try_from((now - end).as_micros()).unwrap_or(0);
+        }
+        p.frame_start = Some(now);
+        p.last = Some(now);
+    }
+
+    pub(crate) fn mark(seg: usize) -> impl FnMut(ResMut<FrameProf>) {
+        move |mut p: ResMut<FrameProf>| p.charge(seg)
+    }
+
+    pub(crate) fn frame_end(mut p: ResMut<FrameProf>) {
+        let now = std::time::Instant::now();
+        p.charge(5);
+        if let Some(start) = p.frame_start {
+            let total = u64::try_from((now - start).as_micros()).unwrap_or(0);
+            p.total_us += total;
+            p.max_us = p.max_us.max(total);
+            p.frames += 1;
+        }
+        p.prev_end = Some(now);
+        if p.printed_at.is_none_or(|t| t.elapsed().as_secs() >= 5) {
+            let frames = p.frames.max(1) as f64;
+            let segs: String = SEG_NAMES
+                .iter()
+                .enumerate()
+                .map(|(i, n)| format!("{}={:.1}", n, p.segs[i] as f64 / frames / 1000.0))
+                .collect::<Vec<_>>()
+                .join(" ");
+            eprintln!(
+                "[ui-frame] 5s: frames={} total={:.1}ms max={:.1}ms  {segs}  present={:.1}ms  gap={:.1}ms",
+                p.frames,
+                p.total_us as f64 / frames / 1000.0,
+                p.max_us as f64 / 1000.0,
+                p.segs[5] as f64 / frames / 1000.0,
+                p.gap_us as f64 / frames / 1000.0,
+            );
+            *p = FrameProf {
+                last: p.last,
+                frame_start: p.frame_start,
+                prev_end: p.prev_end,
+                segs: [0; 6],
+                frames: 0,
+                total_us: 0,
+                max_us: 0,
+                gap_us: 0,
+                printed_at: Some(std::time::Instant::now()),
+            };
+        }
+    }
+}
 
 /// Bevy's and its plugins' own `Update` systems (the window close, the terminal's exit, the
 /// screenshots' trigger, the collider constructors, the render's checks) are no 12340 work and sit

@@ -103,16 +103,142 @@ fn gather(lua: &Lua, after: Option<(Strata, u16)>) -> Vec<Entry> {
     out
 }
 
+/// TEMP-DIAG (frame time): under the legs meter, attribute the walk's μs — the `OnUpdate` fire
+/// (its handlers and every engine work they provoke, nested resolves included), the animation
+/// update, the kind work per family, the roster gather, and the loop's residual. Prints one
+/// `[ui-walk]` line every 5 s. Remove with the measurement.
+pub(crate) struct WalkProf {
+    pub(crate) fire: u64,
+    pub(crate) anim: u64,
+    pub(crate) anim_calls: u64,
+    pub(crate) anim_groups: u64,
+    pub(crate) a_with: u64,
+    pub(crate) a_mm: u64,
+    pub(crate) awith_n: u64,
+    pub(crate) fire_lookup: u64,
+    pub(crate) fire_wrap: u64,
+    pub(crate) fire_run: u64,
+    pub(crate) fire_n: u64,
+    pub(crate) fire_rows: std::collections::HashMap<(u32, String), (u64, u64)>,
+    pub(crate) fire_desc: std::collections::HashMap<u32, String>,
+    pub(crate) gather: u64,
+    pub(crate) walk_us: u64,
+    pub(crate) walks: u32,
+    pub(crate) k_edit: u64,
+    pub(crate) k_cooldown: u64,
+    pub(crate) k_tooltip: u64,
+    pub(crate) k_minimap: u64,
+    pub(crate) k_world: u64,
+    pub(crate) k_message: u64,
+    pub(crate) k_model: u64,
+    printed_at: Option<std::time::Instant>,
+}
+
+fn walk_prof(f: impl FnOnce(&mut WalkProf)) {
+    WALK_PROF.with(|p| f(&mut p.borrow_mut()));
+}
+
+/// [`walk_prof`] for sibling modules (`anim::run`'s counters).
+pub(crate) fn walk_prof_pub(f: impl FnOnce(&mut WalkProf)) {
+    walk_prof(f);
+}
+
+thread_local! {
+    static WALK_PROF: std::cell::RefCell<WalkProf> = std::cell::RefCell::new(WalkProf {
+        fire: 0,
+        anim: 0,
+        anim_calls: 0,
+        anim_groups: 0,
+        a_with: 0,
+        a_mm: 0,
+        awith_n: 0,
+        fire_lookup: 0,
+        fire_wrap: 0,
+        fire_run: 0,
+        fire_n: 0,
+        fire_rows: std::collections::HashMap::new(),
+        fire_desc: std::collections::HashMap::new(),
+        gather: 0,
+        walk_us: 0,
+        walks: 0,
+        k_edit: 0,
+        k_cooldown: 0,
+        k_tooltip: 0,
+        k_minimap: 0,
+        k_world: 0,
+        k_message: 0,
+        k_model: 0,
+        printed_at: None,
+    });
+}
+
+fn walk_prof_print(p: &mut WalkProf) {
+    p.walks = p.walks.max(1);
+    if !p.printed_at.is_none_or(|t| t.elapsed().as_secs() >= 5) {
+        return;
+    }
+    p.printed_at = Some(std::time::Instant::now());
+    eprintln!(
+        "[ui-walk] 5s: walks={} us={}  fire={} anim={} acalls={} agrps={} gather={}  kinds: edit={} cd={} tt={} mm={} world={} msg={} model={}  anim-with: {} calls {} us (fetch {} us)",
+        p.walks, p.walk_us, p.fire, p.anim, p.anim_calls, p.anim_groups, p.gather,
+        p.k_edit, p.k_cooldown, p.k_tooltip, p.k_minimap, p.k_world, p.k_message, p.k_model,
+        p.awith_n, p.a_with, p.a_mm,
+    );
+    eprintln!(
+        "[ui-fire] 5s: n={} lookup={} us wrap={} us run={} us",
+        p.fire_n, p.fire_lookup, p.fire_wrap, p.fire_run,
+    );
+    let mut rows: Vec<_> = p.fire_rows.iter().collect();
+    rows.sort_unstable_by_key(|(_, (_, us))| std::cmp::Reverse(*us));
+    for ((id, name), (n, us)) in rows.iter().take(8) {
+        let desc = p.fire_desc.get(id).map(String::as_str).unwrap_or("");
+        eprintln!("[ui-fire]   id={id} script={name} n={n} us={us} {desc}");
+    }
+    p.fire_rows.clear();
+    *p = WalkProf {
+        fire: 0,
+        anim: 0,
+        anim_calls: 0,
+        anim_groups: 0,
+        a_with: 0,
+        a_mm: 0,
+        awith_n: 0,
+        fire_lookup: 0,
+        fire_wrap: 0,
+        fire_run: 0,
+        fire_n: 0,
+        fire_rows: std::collections::HashMap::new(),
+        fire_desc: std::collections::HashMap::new(),
+        gather: 0,
+        walk_us: 0,
+        walks: 0,
+        k_edit: 0,
+        k_cooldown: 0,
+        k_tooltip: 0,
+        k_minimap: 0,
+        k_world: 0,
+        k_message: 0,
+        k_model: 0,
+        printed_at: p.printed_at,
+    };
+}
+
 impl UiScript {
     /// Run the walk; `sweep` fires the `OnUpdate`s, absent when its tables failed to build. With
     /// the epoch trace on, the mutation count its `OnUpdate` handlers moved.
     pub(super) fn update_walk(&mut self, elapsed: f32, sweep: Option<&event::UpdateSweep>) -> u64 {
         let lua = &self.lua;
+        let prof = super::tick::legs_enabled();
         let mut in_handlers = 0u64;
         super::anim::run::begin_pass(lua);
         let tracing = super::epoch_trace::enabled();
+        let gather_at = prof.then(std::time::Instant::now);
         let mut list = gather(lua, None);
+        if let Some(t) = gather_at {
+            walk_prof(|p| p.gather += t.elapsed().as_micros() as u64);
+        }
         let mut epoch = walk_epoch(lua);
+        let loop_at = prof.then(std::time::Instant::now);
         let mut i = 0;
         while i < list.len() {
             let level = (list[i].key.0, list[i].key.1);
@@ -139,6 +265,13 @@ impl UiScript {
                 epoch = now;
             }
         }
+        if let Some(t) = loop_at {
+            walk_prof(|p| {
+                p.walk_us += t.elapsed().as_micros() as u64;
+                p.walks += 1;
+                walk_prof_print(p);
+            });
+        }
         in_handlers
     }
 
@@ -152,12 +285,17 @@ impl UiScript {
         tracing: bool,
     ) -> u64 {
         let lua = &self.lua;
+        let prof = super::tick::legs_enabled();
         let roster = walk_epoch(lua).1;
         let mut in_handler = 0;
         if let (Some(id), Some(sweep)) = (entry.on_update, sweep) {
+            let fire_at = prof.then(std::time::Instant::now);
             let before = tracing.then(|| self.visual_epoch());
             if let Err(e) = sweep.fire(lua, id, elapsed) {
                 self.push_error(e);
+            }
+            if let Some(t) = fire_at {
+                walk_prof(|p| p.fire += t.elapsed().as_micros() as u64);
             }
             if let Some(before) = before {
                 in_handler = self.visual_epoch().wrapping_sub(before);
@@ -166,7 +304,11 @@ impl UiScript {
         }
         // A group the handler started animates in this slot too.
         if entry.animated || walk_epoch(lua).1 != roster {
+            let anim_at = prof.then(std::time::Instant::now);
             super::anim::run::update_frame(lua, entry.h, elapsed);
+            if let Some(t) = anim_at {
+                walk_prof(|p| p.anim += t.elapsed().as_micros() as u64);
+            }
         }
         let kind = {
             let m = lua
@@ -178,6 +320,7 @@ impl UiScript {
             }
         };
         let before = tracing.then(|| self.visual_epoch());
+        let kind_at = prof.then(std::time::Instant::now);
         match kind {
             // The box's flush follows its `OnUpdate` (`0x967670`), so the events an edit raised
             // fire in its place in the walk.
@@ -198,6 +341,19 @@ impl UiScript {
             }
             k if k.is_model() => self.advance_model_clock(entry.h, elapsed),
             _ => {}
+        }
+        if let Some(t) = kind_at {
+            let us = t.elapsed().as_micros() as u64;
+            walk_prof(|p| match kind {
+                FrameKind::EditBox => p.k_edit += us,
+                FrameKind::Cooldown => p.k_cooldown += us,
+                FrameKind::GameTooltip => p.k_tooltip += us,
+                FrameKind::Minimap => p.k_minimap += us,
+                FrameKind::WorldFrame => p.k_world += us,
+                FrameKind::MessageFrame | FrameKind::ScrollingMessageFrame => p.k_message += us,
+                k if k.is_model() => p.k_model += us,
+                _ => {}
+            });
         }
         if let Some(before) = before {
             super::epoch_trace::note_leg("kind update", self.visual_epoch().wrapping_sub(before));

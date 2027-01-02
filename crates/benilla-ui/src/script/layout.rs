@@ -1387,8 +1387,11 @@ impl UiScript {
         // the writes since the first; `None` walks every region.
         let ledger = model.measure_dirty.take();
         model.measure_dirty = Some(Vec::new());
+        let full = ledger.is_none();
+        let mut dirty_len = 0usize;
         let needy: Vec<RegionHandle> = match ledger {
             Some(mut dirty) => {
+                dirty_len = dirty.len();
                 dirty.sort_unstable_by_key(|rh| rh.fingerprint_bits());
                 dirty.dedup();
                 dirty.retain(|&rh| stale_measure_key(&model, rh).is_some());
@@ -1435,8 +1438,48 @@ impl UiScript {
         if out.is_empty() {
             model.set_epoch(quiet);
         }
+        tally_measure_sweep(full, if full { model.region_data.len() } else { dirty_len }, out.len());
         out
     }
+}
+
+/// TEMP-DIAG (frame time): under the legs meter, tally the measure sweep's shape — a `None`
+/// ledger walks every region each time it appears, so its frequency and scan size name an
+/// O(roster) resolve cost, and the needy count names repeated re-measures. Prints one
+/// `[ui-measure]` line every 5 s. Remove with the measurement.
+fn tally_measure_sweep(full: bool, scanned: usize, needy: usize) {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+    if !super::tick::legs_enabled() {
+        return;
+    }
+    static FULL_WALKS: AtomicU64 = AtomicU64::new(0);
+    static DIRTY_WALKS: AtomicU64 = AtomicU64::new(0);
+    static FULL_SCANNED: AtomicUsize = AtomicUsize::new(0);
+    static DIRTY_SCANNED: AtomicUsize = AtomicUsize::new(0);
+    static NEEDY: AtomicUsize = AtomicUsize::new(0);
+    static PRINTED_AT: std::sync::Mutex<Option<std::time::Instant>> =
+        std::sync::Mutex::new(None);
+    if full {
+        FULL_WALKS.fetch_add(1, Relaxed);
+        FULL_SCANNED.fetch_add(scanned, Relaxed);
+    } else {
+        DIRTY_WALKS.fetch_add(1, Relaxed);
+        DIRTY_SCANNED.fetch_add(scanned, Relaxed);
+    }
+    NEEDY.fetch_add(needy, Relaxed);
+    let Ok(mut last) = PRINTED_AT.lock() else { return };
+    if !last.is_none_or(|t| t.elapsed().as_secs() >= 5) {
+        return;
+    }
+    *last = Some(std::time::Instant::now());
+    eprintln!(
+        "[ui-measure] 5s: full={} walks/{} regions  dirty={} walks/{} regions  needy={}",
+        FULL_WALKS.swap(0, Relaxed),
+        FULL_SCANNED.swap(0, Relaxed),
+        DIRTY_WALKS.swap(0, Relaxed),
+        DIRTY_SCANNED.swap(0, Relaxed),
+        NEEDY.swap(0, Relaxed),
+    );
 }
 
 /// Rewrites the texcoords of the backdrops this pass resized, against their settled rects.

@@ -194,16 +194,27 @@ fn set_script_tainted(
 }
 
 /// Run a script with `self` and `args`, `this` set around it; an error is recorded.
-pub(crate) fn fire(lua: &Lua, id: u32, name: &str, args: Vec<Value>) {
+/// Fire an animation script, answering whether a script ran at all: a caller guarding on a state
+/// the script may change only borrows when a script existed (`run.rs`'s anim OnUpdate walk).
+pub(crate) fn fire(lua: &Lua, id: u32, name: &str, args: Vec<Value>) -> bool {
+    // TEMP-DIAG (frame time): under the legs meter, split the anim script fire's μs — the script
+    // lookup, the wrapper/taint/invoke, and count the calls. Remove with the measurement.
+    let prof = crate::script::tick::legs_enabled();
+    let t0 = prof.then(std::time::Instant::now);
     let func = match scripts_of(lua, id).and_then(|s| match s {
         Some(t) => t.get::<Option<Function>>(name),
         None => Ok(None),
     }) {
         Ok(Some(f)) => f,
-        _ => return,
+        _ => return false,
     };
+    let lookup_us = t0.map_or(0, |t| t.elapsed().as_micros() as u64);
+    let t1 = prof.then(std::time::Instant::now);
     let taint = crate::script::taint::script_taint(lua, id | ANIM_TAINT_KEY, name);
-    let outcome = wrapper(lua, id).and_then(|w| {
+    let wrap_us = t1.map_or(0, |t| t.elapsed().as_micros() as u64);
+    let t2 = prof.then(std::time::Instant::now);
+    let wrapper_fn = wrapper(lua, id);
+    let outcome = wrapper_fn.and_then(|w| {
         crate::script::taint::run_as(taint, || {
             crate::script::event::invoke_with_globals(lua, w, &func, None, args)
         })
@@ -211,6 +222,136 @@ pub(crate) fn fire(lua: &Lua, id: u32, name: &str, args: Vec<Value>) {
     if let Err(e) = outcome {
         crate::script::model_mut_of(lua).record_lua_error(&e);
     }
+    if prof {
+        let run_us = t2.map_or(0, |t| t.elapsed().as_micros() as u64);
+        crate::script::update_walk::walk_prof_pub(|p| {
+            p.fire_lookup += lookup_us;
+            p.fire_wrap += wrap_us;
+            p.fire_run += run_us;
+            p.fire_n += 1;
+            let row = p
+                .fire_rows
+                .entry((id, name.to_string()))
+                .and_modify(|(n, t)| {
+                    *n += 1;
+                    *t += run_us + wrap_us;
+                })
+                .or_insert((1, run_us + wrap_us));
+            let _ = row;
+        });
+        // TEMP-DIAG (frame time): name a hot script once — the group/anim names and the owning
+        // region. Remove with the measurement.
+        if run_us + wrap_us > 500 {
+            let (_kind_desc, owner) = super::run::with_store(lua, |s| {
+                    if let Some(g) = s.groups.get(&id) {
+                        (format!("group name={:?} event={name}", g.name), Some(g.owner))
+                    } else if let Some(a) = s.anims.get(&id) {
+                        let gname = s.groups.get(&a.group).and_then(|g| g.name.clone());
+                        (
+                            format!(
+                                "anim name={:?} kind={} group={gname:?} event={name}",
+                                a.name,
+                                a.kind.type_name()
+                            ),
+                            s.groups.get(&a.group).map(|g| g.owner),
+                        )
+                    } else {
+                        (format!("id {id} event={name} unknown"), None)
+                    }
+                });
+                // The owner's name, walked to the first named ancestor: the hot script's UI
+                // parent. A second borrow, after `with_store`'s has ended.
+                let owner_name = owner.and_then(|o| {
+                    let fh = match o {
+                        super::Owner::Frame(fh) => Some(fh),
+                        super::Owner::Region(rh) => {
+                            let mut m = crate::script::model_mut_of(lua);
+                            m.arena.region(rh).map(|r| r.owner)
+                        }
+                    };
+                    fh.and_then(|fh| {
+                        let mut m = crate::script::model_mut_of(lua);
+                        let mut cur = Some(fh);
+                        let mut names = Vec::new();
+                        while let Some(h) = cur {
+                            let Some(f) = m.arena.frame(h) else { break };
+                            if let Some(n) = &f.name {
+                                names.push(n.clone());
+                                break;
+                            }
+                            cur = f.parent;
+                        }
+                        (!names.is_empty()).then(|| names.join(" < "))
+                    })
+                });
+                // Everything needed to name the hot script in one shot: its kind, event, names,
+                // the owner's named ancestor, the script's source position, and the group's
+                // loop state (a legal short REPEAT loop vs a per-frame replay look different).
+                let (kind_desc, _owner) = super::run::with_store(lua, |s| {
+                    if let Some(g) = s.groups.get(&id) {
+                        (
+                            format!(
+                                "group name={:?} event={name} loop_type={} dur={:.3} elapsed={:.3}",
+                                g.name, g.loop_type, g.duration, g.elapsed
+                            ),
+                            Some(g.owner),
+                        )
+                    } else if let Some(a) = s.anims.get(&id) {
+                        let ginfo = s.groups.get(&a.group).map(|g| {
+                            (g.name.clone(), g.owner, g.loop_type, g.duration)
+                        });
+                        let gpart = ginfo.as_ref().map_or(
+                            "group=?".to_string(),
+                            |(n, _o, lt, d)| {
+                                format!("group={n:?} loop_type={lt} gdur={d:.3}")
+                            },
+                        );
+                        (
+                            format!(
+                                "anim name={:?} kind={} dur={:.3} play_state={} {gpart} event={name}",
+                                a.name,
+                                a.kind.type_name(),
+                                a.duration,
+                                a.play_state
+                            ),
+                            ginfo.map(|(_, o, _, _)| o),
+                        )
+                    } else {
+                        (format!("id {id} event={name} unknown"), None)
+                    }
+                });
+                // The script's source position: which addon file, which line, defines it.
+                let i = func.info();
+                let src = format!(
+                    "{}:{}",
+                    i.short_src.as_deref().unwrap_or("?"),
+                    i.line_defined.unwrap_or(0)
+                );
+            // The id-bucket rows print this desc beside every hot id, so a ticker's per-5s
+            // cost is attributable without another pass. Refreshed on every hot fire: the
+            // bucket's own map resets with its window.
+            crate::script::update_walk::walk_prof_pub(|p| {
+                p.fire_desc.insert(
+                    id,
+                    format!("{kind_desc} owner_name={owner_name:?} src={src}"),
+                );
+            });
+            static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u32>>> =
+                std::sync::OnceLock::new();
+            if SEEN
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+                .lock()
+                .map(|mut s| s.insert(id))
+                .unwrap_or(false)
+            {
+                eprintln!(
+                    "[ui-fire] hot id={id} ({kind_desc} owner_name={owner_name:?} src={src}) us={}",
+                    run_us + wrap_us
+                );
+            }
+        }
+    }
+    true
 }
 
 /// The receiver's id, checked to be a live group or animation.

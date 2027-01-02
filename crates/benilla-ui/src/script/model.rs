@@ -1788,33 +1788,45 @@ impl Model {
     }
 
     /// A layout write that names no node; a missed call is caught by `WOW_LAYOUT_VERIFY`.
+    #[track_caller]
     pub(crate) fn touch_layout(&mut self) {
         // It may be any write, an anchor's among them.
         self.touch_protection();
-        self.touch_layout_unnamed();
+        self.touch_layout_at(std::panic::Location::caller());
+    }
+
+    /// [`Self::touch_layout`] with the site named by an enclosing `#[track_caller]` walker, so a
+    /// chain of tracked callers keeps the original write site.
+    fn touch_layout_at(&mut self, at: &'static std::panic::Location<'static>) {
+        self.touch_protection();
+        self.touch_layout_unnamed(at);
     }
 
     /// [`Self::touch_layout`] for a write whose effect on protection its caller accounted for.
-    fn touch_layout_unnamed(&mut self) {
+    fn touch_layout_unnamed(&mut self, at: &'static std::panic::Location<'static>) {
         // Naming nothing, the next resolve derives the graph in full: slow, never wrong.
-        self.give_up_naming();
+        self.give_up_naming(at);
         self.bump_layout_epoch();
     }
 
     /// A write that moved one region's offsets, size or measured extent, not its targets or
     /// liveness; a region missing from the cached graph falls back to `touch_layout`.
+    #[track_caller]
     pub(crate) fn touch_layout_region(&mut self, rh: RegionHandle) {
+        let at = std::panic::Location::caller();
         match self.region_to_id.get(&rh) {
             Some(&id) => self.touch_layout_node(id),
-            None => self.touch_layout(),
+            None => self.touch_layout_at(at),
         }
     }
 
     /// The same for a frame: an anchor offset or size, nothing that moves an edge or the roster.
+    #[track_caller]
     pub(crate) fn touch_layout_frame(&mut self, h: FrameHandle) {
+        let at = std::panic::Location::caller();
         match self.frame_to_id.get(&h) {
             Some(&id) => self.touch_layout_node(id),
-            None => self.touch_layout(),
+            None => self.touch_layout_at(at),
         }
     }
 
@@ -1855,7 +1867,9 @@ impl Model {
 
     /// A write changed frame `h`'s anchor targets; `old` and `new` are its full target lists, so
     /// the cached edges are re-pointed. Falls back to `touch_layout` when the scope refuses.
+    #[track_caller]
     pub(crate) fn touch_layout_retarget_frame(&mut self, h: FrameHandle, old: &[u32], new: &[u32]) {
+        let at = std::panic::Location::caller();
         self.touch_protection_of(self.frame_to_id.get(&h).copied());
         match self.frame_to_id.get(&h).copied() {
             // Not in the graph yet: adopting it takes its current anchors' edges whole.
@@ -1868,17 +1882,19 @@ impl Model {
             {
                 self.touch_layout_node(id);
             }
-            _ => self.touch_layout_unnamed(),
+            _ => self.touch_layout_unnamed(at),
         }
     }
 
     /// `touch_layout_retarget_frame` for a region.
+    #[track_caller]
     pub(crate) fn touch_layout_retarget_region(
         &mut self,
         rh: RegionHandle,
         old: &[u32],
         new: &[u32],
     ) {
+        let at = std::panic::Location::caller();
         self.touch_protection_of(self.region_to_id.get(&rh).copied());
         match self.region_to_id.get(&rh).copied() {
             Some(id) if self.layout_touched.is_some() && !self.layout_scope.has_node(id) => {
@@ -1889,7 +1905,7 @@ impl Model {
             {
                 self.touch_layout_node(id);
             }
-            _ => self.touch_layout_unnamed(),
+            _ => self.touch_layout_unnamed(at),
         }
     }
 
@@ -1956,7 +1972,9 @@ impl Model {
 
     /// Names `id` as what this write moved, while naming is still on. A node the cached graph
     /// lacks is adopted as the full derivation would hold it; one it cannot place gives up naming.
+    #[track_caller]
     fn touch_layout_node(&mut self, id: u32) {
+        let at = std::panic::Location::caller();
         if self.layout_touched.is_some() {
             match self.adopt_layout_node(id) {
                 Adopt::Node => {
@@ -1966,7 +1984,7 @@ impl Model {
                 }
                 // An unanchored region is no node of either path: there is nothing to name.
                 Adopt::NotANode => {}
-                Adopt::Refused => self.give_up_naming(),
+                Adopt::Refused => self.give_up_naming(at),
             }
         }
         self.bump_layout_epoch();
@@ -2067,7 +2085,10 @@ impl Model {
 
     /// Every write that gives up naming comes through here, so the next resolve derives in full.
     /// `WOW_LAYOUT_DERIVE_TRACE=<secs>:<n>` backtraces the first `n` of these after `secs`.
-    fn give_up_naming(&mut self) {
+    fn give_up_naming(&mut self, at: &'static std::panic::Location<'static>) {
+        // A give-up with the ledger still named is the frame's first: it is what forced the
+        // derive; one after it merely rides the already-cleared ledger.
+        tally_give_up(at, self.layout_touched.is_some());
         if self.layout_touched.is_some() && derive_trace_armed() {
             eprintln!(
                 "[layout-derive] the ledger gave up naming, at:\n{}",
@@ -2147,6 +2168,64 @@ fn derive_trace_armed() -> bool {
         && left
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1))
             .is_ok()
+}
+
+/// TEMP-DIAG (frame time): under the legs meter, tally the give-up call sites — every give-up
+/// clears the layout ledger, forcing the next resolve to derive the whole graph, so a per-frame
+/// give-up names the per-frame derive cost. `first` marks a give-up the ledger still named (the
+/// frame's first, what forced the derive); the rest ride an already-cleared ledger. Prints the
+/// top sites every 5 s as `[ui-giveup]`. Remove with the measurement.
+fn tally_give_up(at: &'static std::panic::Location<'static>, first: bool) {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    if !super::tick::legs_enabled() {
+        return;
+    }
+    thread_local! {
+        static FIRST: RefCell<HashMap<&'static std::panic::Location<'static>, u64>> =
+            RefCell::new(HashMap::new());
+        static REST: RefCell<HashMap<&'static std::panic::Location<'static>, u64>> =
+            RefCell::new(HashMap::new());
+        static PRINTED: RefCell<Option<std::time::Instant>> = RefCell::new(None);
+    }
+    if first {
+        FIRST.with(|m| *m.borrow_mut().entry(at).or_insert(0) += 1);
+    } else {
+        REST.with(|m| *m.borrow_mut().entry(at).or_insert(0) += 1);
+    }
+    let due = PRINTED.with(|p| {
+        let mut p = p.borrow_mut();
+        let due = p.is_none_or(|t| t.elapsed().as_secs() >= 5);
+        if due {
+            *p = Some(std::time::Instant::now());
+        }
+        due
+    });
+    if !due {
+        return;
+    }
+    FIRST.with(|f| {
+        REST.with(|r| {
+            let mut f = f.borrow_mut();
+            let mut r = r.borrow_mut();
+            let (nf, nr): (u64, u64) = (f.values().sum(), r.values().sum());
+            let top = |m: &HashMap<&'static std::panic::Location<'static>, u64>| {
+                let mut rows: Vec<_> = m.iter().map(|(k, v)| (*k, *v)).collect();
+                rows.sort_unstable_by_key(|(_, v)| std::cmp::Reverse(*v));
+                rows
+            };
+            let mut line = format!("[ui-giveup] 5s: first={nf} rest={nr}");
+            for (k, v) in top(&f).into_iter().take(4) {
+                line.push_str(&format!("  F {k}={v}"));
+            }
+            for (k, v) in top(&r).into_iter().take(4) {
+                line.push_str(&format!("  R {k}={v}"));
+            }
+            eprintln!("{line}");
+            f.clear();
+            r.clear();
+        })
+    });
 }
 
 // ── The mutation counter ──

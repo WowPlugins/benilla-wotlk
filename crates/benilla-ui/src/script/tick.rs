@@ -75,6 +75,168 @@ pub(crate) mod fired {
 pub(crate) fn fire_event_into(lua: &Lua, event: &str, args: Vec<ScriptValue>) {
     // A host step that holds the lent state raises on its own queue.
     super::world_loan::assert_not_held();
+    if !event_meter_enabled() {
+        meter_body(lua, event, args);
+        return;
+    }
+    meter_enter();
+    meter_body(lua, event, args);
+    meter_exit_note(event);
+}
+
+/// TEMP-DIAG (frame time): `WOW_UI_EVENT=1` meters every event dispatch — per event name the
+/// dispatch count and the accumulated μs of its whole walk, one `[ui-event]` line every 5 s with
+/// the top ten by time. This is how an addon whose event handlers eat the frame is named: the
+/// `[ui-cost]` line shows the tick total, this shows what inside it. Remove with the measurement.
+fn event_meter_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WOW_UI_EVENT").as_deref() == Ok("1"))
+}
+
+/// The meter's window: dispatch depth (a handler firing another event nests a dispatch inside its
+/// parent's walk, whose μs then covers both) and, per event name, the count and the μs.
+struct EventMeter {
+    depth: u32,
+    t0: Option<std::time::Instant>,
+    stats: std::collections::HashMap<String, (u64, u64)>,
+    printed_at: Option<std::time::Instant>,
+}
+
+thread_local! {
+    static METER: std::cell::RefCell<EventMeter> = std::cell::RefCell::new(EventMeter {
+        depth: 0,
+        t0: None,
+        stats: std::collections::HashMap::new(),
+        printed_at: None,
+    });
+}
+
+fn meter_enter() {
+    METER.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.depth == 0 {
+            m.t0 = Some(std::time::Instant::now());
+        }
+        m.depth += 1;
+    });
+}
+
+/// Close one dispatch: credit its whole walk's μs to `event` at depth 0, and print the window's
+/// top when the 5 s elapse. The window clears on print, so each line stands alone.
+fn meter_exit_note(event: &str) {
+    METER.with(|m| {
+        let mut m = m.borrow_mut();
+        m.depth -= 1;
+        if m.depth > 0 {
+            return;
+        }
+        let us = m
+            .t0
+            .take()
+            .map_or(0, |t| t.elapsed().as_micros() as u64);
+        let row = m
+            .stats
+            .entry(event.to_string())
+            .and_modify(|(n, t)| {
+                *n += 1;
+                *t += us;
+            })
+            .or_insert((1, us));
+        let _ = row;
+        if !m.printed_at.is_none_or(|t| t.elapsed().as_secs() >= 5) {
+            return;
+        }
+        let mut rows: Vec<(&String, &(u64, u64))> = m.stats.iter().collect();
+        rows.sort_unstable_by_key(|(_, (_, us))| std::cmp::Reverse(*us));
+        let total_n: u64 = m.stats.values().map(|(n, _)| *n).sum();
+        let total_us: u64 = m.stats.values().map(|(_, us)| *us).sum();
+        let mut line = format!("[ui-event] window n={total_n} us={total_us}");
+        for (name, (n, us)) in rows.iter().take(10) {
+            line.push_str(&format!("  {name}={n}t/{us}us"));
+        }
+        eprintln!("{line}");
+        m.stats.clear();
+        m.printed_at = Some(std::time::Instant::now());
+    });
+}
+
+/// TEMP-DIAG (frame time): `WOW_UI_LEGS=1` times each leg of the tick — the clock, the queued
+/// events, the update walk, the layout drain, the hover repick, the model panes, the minimap
+/// paint — accumulating μs per leg and printing one `[ui-legs]` line every 5 s. This is how the
+/// tick's un-attributed ms are named: `[ui-cost]` shows the tick total, `[ui-event]` and
+/// `[ui-handlers]` show the Lua handlers, this shows what else the tick spends its time on.
+/// Remove with the measurement.
+pub(super) fn legs_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WOW_UI_LEGS").as_deref() == Ok("1"))
+}
+
+struct LegsMeter {
+    mark_at: Option<std::time::Instant>,
+    stats: std::collections::HashMap<&'static str, u64>,
+    frames: u32,
+    printed_at: Option<std::time::Instant>,
+}
+
+thread_local! {
+    static LEGS: std::cell::RefCell<LegsMeter> = std::cell::RefCell::new(LegsMeter {
+        mark_at: None,
+        stats: std::collections::HashMap::new(),
+        frames: 0,
+        printed_at: None,
+    });
+}
+
+/// Open the tick's first span; the caller marks each leg boundary in order.
+fn legs_begin() {
+    if !legs_enabled() {
+        return;
+    }
+    LEGS.with(|m| m.borrow_mut().mark_at = Some(std::time::Instant::now()));
+}
+
+/// Close the span since the last mark into `leg` and open the next.
+pub(super) fn legs_mark(leg: &'static str) {
+    if !legs_enabled() {
+        return;
+    }
+    LEGS.with(|m| {
+        let mut m = m.borrow_mut();
+        legs_mark_inner(&mut m, leg);
+    });
+}
+
+fn legs_mark_inner(m: &mut LegsMeter, leg: &'static str) {
+    let Some(at) = m.mark_at else { return };
+    *m.stats.entry(leg).or_insert(0) += at.elapsed().as_micros() as u64;
+    m.mark_at = Some(std::time::Instant::now());
+}
+
+/// Close the tick and print the window when the 5 s elapse; the window clears on print.
+fn legs_end() {
+    if !legs_enabled() {
+        return;
+    }
+    LEGS.with(|m| {
+        let mut m = m.borrow_mut();
+        legs_mark_inner(&mut m, "tail");
+        m.frames += 1;
+        if !m.printed_at.is_none_or(|t| t.elapsed().as_secs() >= 5) {
+            return;
+        }
+        let total: u64 = m.stats.values().sum();
+        let mut line = format!("[ui-legs] window n={} us={total}", m.frames);
+        for (leg, us) in m.stats.iter() {
+            line.push_str(&format!("  {leg}={us}us"));
+        }
+        eprintln!("{line}");
+        m.stats.clear();
+        m.frames = 0;
+        m.printed_at = Some(std::time::Instant::now());
+    });
+}
+
+fn meter_body(lua: &Lua, event: &str, args: Vec<ScriptValue>) {
     let model_mut = || crate::script::model_mut_of(lua);
     #[cfg(test)]
     fired::note(event, &args);
@@ -148,6 +310,7 @@ impl super::UiScript {
     pub fn tick_layer(&mut self, elapsed: f32, anchor: std::time::Instant, painted: bool) {
         // The clock is no extract input and a drained queue is no change: the mutation count
         // stands ([`ModelCell`]); the events fired below bump it through their verbs.
+        legs_begin();
         let quiet = self.visual_epoch();
         let quiet_at_entry = quiet;
         {
@@ -160,12 +323,15 @@ impl super::UiScript {
         // The socketed item's changes queue first, the reference signalling them as they land.
         self.watch_socket_item();
         // Events queued since the last tick fire before this tick's walk.
+        legs_mark("clock");
         let pending = drain_field!(self, pending_events);
         self.restore_epoch(quiet);
         for (event, args) in pending {
             self.fire_event(&event, args);
         }
+        legs_mark("events");
         self.resolve();
+        legs_mark("layout");
         let tracing = super::epoch_trace::enabled();
         if tracing {
             let _ = self.lua.set_hook(
@@ -188,7 +354,10 @@ impl super::UiScript {
             }
         };
         let in_handlers = if painted {
-            self.update_walk(elapsed, sweep.as_ref())
+            legs_mark("update");
+            let walked = self.update_walk(elapsed, sweep.as_ref());
+            legs_mark("walk");
+            walked
         } else {
             0
         };
@@ -204,11 +373,13 @@ impl super::UiScript {
             }
         };
         self.resolve();
+        legs_mark("layout");
         leg(self, "layout drain");
         let quiet = self.visual_epoch();
         // A frame hid or showed under a still cursor: re-run the hover walk at the saved position,
         // as the pump's tail does on its focus check. The hidden frame's OnLeave already fired, so
         // only the new winner's `OnEnter` fires.
+        legs_mark("hover");
         let repick = {
             let mut model = self.model_mut();
             let due = model.hover_repick;
@@ -222,10 +393,13 @@ impl super::UiScript {
             self.mouse_walk(x, y, true);
         }
         leg(self, "hover repick");
+        legs_mark("panes");
         self.paint_model_panes();
         leg(self, "model panes");
+        legs_mark("minimap");
         super::minimap::paint(&self.lua);
         leg(self, "minimap paint");
+        legs_end();
         // `WOW_UI_HANDLERS=<secs>`: last, so its report covers everything this tick fired.
         self.report_handler_profile(elapsed);
         leg(self, "handler profile");

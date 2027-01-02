@@ -16,6 +16,26 @@ mod cooldown;
 mod quest_blob;
 mod text;
 
+/// TEMP-DIAG (frame time): one sampled `[ui-cost]` line every 30th frame, without the env var.
+/// The paint half owns the print, so it owns the sampler; the tick half's twin only keeps its
+/// laps cheap between rows. Two counters, not one shared one: the halves are called once each,
+/// in order, every frame, so a shared counter would hand the paint half only the odd indices and
+/// `n % 30 == 0` would never fire there. Remove with the measurement.
+fn cost_sample() -> bool {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    const EVERY: u32 = 30;
+    static N: AtomicU32 = AtomicU32::new(0);
+    N.fetch_add(1, Relaxed) % EVERY == 0
+}
+
+/// [`cost_sample`]'s twin for the tick half.
+fn cost_sample_tick() -> bool {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    const EVERY: u32 = 30;
+    static N: AtomicU32 = AtomicU32::new(0);
+    N.fetch_add(1, Relaxed) % EVERY == 0
+}
+
 /// `WOW_UI_COST=1`: one untraced `[ui-cost]` line per frame, each phase's μs and the quad counts.
 pub(crate) fn ui_cost_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -610,64 +630,6 @@ pub(crate) fn ui_layer_painted(
             .is_some()
 }
 
-/// TEMP-DIAG (portrait offset): the unit-frame rects, printed once per process. Remove with the fix.
-fn diag_unit_rects(script: &benilla_ui::script::UiScript) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static DONE: AtomicBool = AtomicBool::new(false);
-    if DONE.load(Ordering::Relaxed) {
-        return;
-    }
-    let Ok(s) = script.eval::<String>(
-        r#"if not TargetFrame then return "" end
-local out = {}
-local function r(f)
-  local a, b, w, h = f:GetRect()
-  return string.format("%.1f,%.1f %.1fx%.1f", a or -9, b or -9, w or -9, h or -9)
-end
-local function st(f)
-  local al = f.GetAlpha and f:GetAlpha() or -1
-  local sh = (f.IsShown and f:IsShown()) and 1 or 0
-  local sc = f.GetScale and f:GetScale() or -1
-  local es = f.GetEffectiveScale and f:GetEffectiveScale() or -1
-  return string.format("a=%.2f sh=%d sc=%.2f es=%.2f", al, sh, sc, es)
-end
-local function walk(f, d, tag)
-  if #out > 140 then return end
-  local nm = (f.GetName and f:GetName()) or "-"
-  local ty = (f.GetObjectType and f:GetObjectType()) or "?"
-  local tex = ""
-  if ty == "Texture" and f.GetTexture then
-    local tc = { f:GetTexCoord() }
-    tex = string.format(" tex=%s tc=%.2f,%.2f,%.2f,%.2f", tostring(f:GetTexture()),
-      tc[1] or 0, tc[2] or 0, tc[3] or 0, tc[4] or 0)
-  end
-  local p = (f.GetParent and f:GetParent())
-  out[#out+1] = string.format("%d%s %s [%s] %s %s par=%s%s", d, tag, nm,
-    ty, r(f), st(f), p and ((p.GetName and p:GetName()) or "?") or "-", tex)
-  if d >= 2 then return end
-  local rs = { f:GetRegions() }
-  for i = 1, #rs do walk(rs[i], d + 1, "R" .. i) end
-  local cs = { f:GetChildren() }
-  for i = 1, #cs do walk(cs[i], d + 1, "C" .. i) end
-end
-out[#out+1] = "UIParent " .. r(UIParent)
-walk(TargetFrame, 0, "TF")
-if TargetFrameTextureFrame then walk(TargetFrameTextureFrame, 0, "QQ") end
-return table.concat(out, "\n")"#,
-    ) else {
-        return;
-    };
-    if s.is_empty() {
-        return;
-    }
-    // One line each: logcat splits whatever it is handed, so only a line that carries the tag
-    // itself can be read back off the device.
-    for line in s.lines() {
-        eprintln!("portrait-diag: {line}");
-    }
-    DONE.store(true, Ordering::Relaxed);
-}
-
 /// [`tick_script`]'s body with the `World` lent to every call into Lua it makes.
 fn tick_lent(
     world: &mut World,
@@ -699,7 +661,9 @@ fn tick_lent(
             }
         }
         // The phase marks feed the `[ui-cost]` line and the hover recorder (`hover_log`).
-        let printing = ui_cost_enabled();
+        // TEMP-DIAG (frame time): also sample one line every 30 frames so the cost can be read off
+        // a device with no way to set `WOW_UI_COST`. Remove with the measurement.
+        let printing = ui_cost_enabled() || cost_sample_tick();
         let cost_on = printing || cost_wanted;
         let solves_before = cost_on.then(|| script.layout_solves());
         let derives_before = cost_on.then(|| script.layout_derivations());
@@ -792,8 +756,6 @@ fn tick_lent(
         }
         drop(measure_span);
         let us_measure = lap();
-        // TEMP-DIAG: the unit-frame rects, printed once per process. Remove with the fix.
-        diag_unit_rects(script);
         // Script errors reach the Lua handler (`_ERRORMESSAGE`, `BasicControls.xml:16`) before
         // the log, so a failing handler lands in this frame's drain.
         script.dispatch_script_errors_to_handler();
@@ -897,7 +859,7 @@ fn paint_measure(
     // The mutation count after the feeds that ran between the two halves.
     let epoch_feeds = script.visual_epoch();
     script.epoch_trace_phase("paint");
-    let printing = ui_cost_enabled();
+    let printing = ui_cost_enabled() || cost_sample();
     let cost_on = printing || ui_cost_wanted.0;
     // What was written since the tick half, above all the nameplate anchors from this frame's
     // camera (`vplates::drive_vplates`); a renamed plate needs its measure too.

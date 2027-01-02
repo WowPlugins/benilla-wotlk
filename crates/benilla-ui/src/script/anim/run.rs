@@ -11,12 +11,27 @@ use super::{
 use crate::script::Model;
 use crate::widget::FrameHandle;
 
-fn with<R>(lua: &Lua, f: impl FnOnce(&mut Model) -> R) -> R {
+pub(crate) fn with<R>(lua: &Lua, f: impl FnOnce(&mut Model) -> R) -> R {
+    // TEMP-DIAG (frame time): under the legs meter, count the anim path's model borrows — the
+    // calls, their total μs, and how much of that is the `model_mut_of` fetch itself. Splits the
+    // anim cost into "borrow overhead" vs "work inside the closure". Remove with the measurement.
+    let prof = crate::script::tick::legs_enabled();
+    let t0 = prof.then(std::time::Instant::now);
     let mut model = crate::script::model_mut_of(lua);
-    f(&mut model)
+    let get_us = t0.map_or(0, |t| t.elapsed().as_micros() as u64);
+    let r = f(&mut model);
+    if prof {
+        let total = t0.map_or(0, |t| t.elapsed().as_micros() as u64);
+        crate::script::update_walk::walk_prof_pub(|p| {
+            p.a_with += total;
+            p.a_mm += get_us;
+            p.awith_n += 1;
+        });
+    }
+    r
 }
 
-fn with_store<R>(lua: &Lua, f: impl FnOnce(&mut AnimStore) -> R) -> R {
+pub(crate) fn with_store<R>(lua: &Lua, f: impl FnOnce(&mut AnimStore) -> R) -> R {
     with(lua, |m| f(&mut m.anims))
 }
 
@@ -390,7 +405,9 @@ fn apply(lua: &Lua, a: u32, progress: f32) {
 }
 
 /// The animation's update (`0x498d50`): done, and the time consumed.
-fn anim_on_update(lua: &Lua, a: u32, elapsed: f32) -> (bool, f32) {
+/// [`anim_on_update`]'s `g` is the owning group: its `stopped` arm (a script fired, and stopped
+/// the whole group) needs the group's loop state, and only borrows when a script actually ran.
+fn anim_on_update(lua: &Lua, g: u32, a: u32, elapsed: f32) -> (bool, f32, bool) {
     let step = with_store(lua, |s| {
         let anim = s.anims.get_mut(&a)?;
         if anim.progress_with_delay >= 1.0 {
@@ -406,15 +423,17 @@ fn anim_on_update(lua: &Lua, a: u32, elapsed: f32) -> (bool, f32) {
         }
     });
     let Some((applied, done, consumed, ran)) = step else {
-        return (true, 0.0);
+        return (true, 0.0, false);
     };
     if !ran {
         if let Some(p) = applied {
             apply(lua, a, p);
         }
-        return (done, consumed);
+        return (done, consumed, false);
     }
-    fire(lua, a, "OnUpdate", vec![Value::Number(f64::from(elapsed))]);
+    let fired = fire(lua, a, "OnUpdate", vec![Value::Number(f64::from(elapsed))]);
+    let stopped = fired
+        && with_store(lua, |s| s.groups.get(&g).is_none_or(|x| x.loop_state == NONE));
     let (smooth, pwd) = with_store(lua, |s| {
         s.anims
             .get(&a)
@@ -422,14 +441,18 @@ fn anim_on_update(lua: &Lua, a: u32, elapsed: f32) -> (bool, f32) {
     });
     apply(lua, a, smooth);
     if pwd < 1.0 {
-        return (false, consumed);
+        return (false, consumed, false);
     }
-    fire(lua, a, "OnFinished", Vec::new());
-    (true, consumed)
+    let fired = fire(lua, a, "OnFinished", Vec::new());
+    let stopped = fired
+        && with_store(lua, |s| s.groups.get(&g).is_none_or(|x| x.loop_state == NONE));
+    (true, consumed, stopped)
 }
 
 /// The loop-state advance (`0x49b470`): the next order, or the end of a pass: finish, or loop.
-fn advance_loop_state(lua: &Lua, g: u32, elapsed: f32, remaining: f32) {
+/// Answers whether the restart parked leftover time as OVERRUN — the caller ends the frame's
+/// walk of the group then, before the flag is cleared for the parked animation's draw.
+fn advance_loop_state(lua: &Lua, g: u32, elapsed: f32, remaining: f32) -> bool {
     enum Next {
         Play(Vec<u32>),
         Finish(bool),
@@ -471,29 +494,29 @@ fn advance_loop_state(lua: &Lua, g: u32, elapsed: f32, remaining: f32) {
         group.progress = 0.0;
         let state = group.loop_state;
         let current = group.current;
-        let lists = group.lists.clone();
+        let play = group.lists.get(current as usize).cloned().unwrap_or_default();
         let overrun = group.flags & OVERRUN != 0;
-        for (i, l) in lists.iter().enumerate() {
-            for a in l {
-                if let Some(a) = s.anims.get_mut(a) {
-                    a.loop_state = state;
-                    a.elapsed = 0.0;
-                    a.progress_with_delay = 0.0;
-                    a.play_state = 0;
-                    a.progress = 0.0;
-                }
+        // Reset every animation of the group, not only the ordered ones: an animation with no
+        // order slot sits in no list, and if the restart left it at progress 1 it would report
+        // done — and fire OnFinished — again on every pass, forever.
+        for a in &group.anims {
+            if let Some(a) = s.anims.get_mut(a) {
+                a.loop_state = state;
+                a.elapsed = 0.0;
+                a.progress_with_delay = 0.0;
+                a.play_state = 0;
+                a.progress = 0.0;
             }
-            let _ = i;
         }
-        let play = lists.get(current as usize).cloned().unwrap_or_default();
         Some(Next::Loop(play, state, overrun))
     });
     match next {
-        None => {}
+        None => false,
         Some(Next::Play(list)) => {
             for a in list {
                 anim_play(lua, a);
             }
+            false
         }
         Some(Next::Finish(finishing)) => {
             fire(lua, g, "OnUpdate", vec![Value::Number(f64::from(elapsed))]);
@@ -506,6 +529,7 @@ fn advance_loop_state(lua: &Lua, g: u32, elapsed: f32, remaining: f32) {
                 notify_end(lua, g);
                 with_store(lua, |s| reset_group(s, g));
             }
+            false
         }
         Some(Next::Loop(play, state, overrun)) => {
             for a in &play {
@@ -528,6 +552,7 @@ fn advance_loop_state(lua: &Lua, g: u32, elapsed: f32, remaining: f32) {
                     }
                 });
             }
+            overrun
         }
     }
 }
@@ -560,22 +585,20 @@ fn apply_done_orders(lua: &Lua, g: u32, reverse: bool) {
     }
 }
 
-/// The group's update work (`0x49c350`).
-fn do_group_update_work(lua: &Lua, g: u32, elapsed: f32) {
-    let Some((reverse, paused)) = with_store(lua, |s| {
-        s.groups
-            .get(&g)
-            .map(|x| (x.loop_state == REVERSE, x.flags & PAUSED != 0))
-    }) else {
-        return;
-    };
+/// The group's update work (`0x49c350`). `reverse`/`paused` come from [`group_on_update`]'s
+/// borrow; the caller guarantees the group exists and is live.
+fn do_group_update_work(lua: &Lua, g: u32, elapsed: f32, reverse: bool, paused: bool) {
     if !reverse {
         apply_done_orders(lua, g, false);
     }
     if paused {
         let list = with_store(lua, |s| s.list(g));
-        for a in list {
-            let p = with_store(lua, |s| s.anims.get(&a).map_or(0.0, |x| x.smooth_progress));
+        let ps: Vec<f32> = with_store(lua, |s| {
+            list.iter()
+                .map(|&a| s.anims.get(&a).map_or(0.0, |x| x.smooth_progress))
+                .collect()
+        });
+        for (&a, &p) in list.iter().zip(&ps) {
             apply(lua, a, p);
         }
         let (owner, offset) = with_store(lua, |s| {
@@ -609,10 +632,10 @@ fn do_group_update_work(lua: &Lua, g: u32, elapsed: f32) {
             let mut finished = true;
             let mut stopped = false;
             for a in list {
-                let (done, consumed) = anim_on_update(lua, a, remaining);
-                if with_store(lua, |s| {
-                    s.groups.get(&g).is_none_or(|x| x.loop_state == NONE)
-                }) {
+                // The stop guard rides inside `anim_on_update`: only a fired script can stop
+                // the group mid-walk, so the borrow happens only when a script actually ran.
+                let (done, consumed, hit) = anim_on_update(lua, g, a, remaining);
+                if hit {
                     stopped = true;
                     break;
                 }
@@ -624,7 +647,12 @@ fn do_group_update_work(lua: &Lua, g: u32, elapsed: f32) {
             }
             remaining -= max_consumed;
             if finished {
-                advance_loop_state(lua, g, elapsed, remaining);
+                // The reference parks the leftover time as OVERRUN and stops this frame's walk
+                // of the group (`0x49c350`): a loop restart does not burn the frame's remaining
+                // time in more passes, so a 0.01 s ticker fires once per frame, not per pass.
+                if advance_loop_state(lua, g, elapsed, remaining) {
+                    break;
+                }
             }
             let stop = with_store(lua, |s| {
                 s.is_done(g)
@@ -647,13 +675,16 @@ fn do_group_update_work(lua: &Lua, g: u32, elapsed: f32) {
 
 /// The group's update (`0x49c760`).
 fn group_on_update(lua: &Lua, g: u32, elapsed: f32) {
-    let idle = with_store(lua, |s| {
-        s.is_done(g) || s.groups.get(&g).is_none_or(|x| x.loop_state == NONE)
-    });
-    if idle {
+    let Some((reverse, paused)) = with_store(lua, |s| {
+        let grp = s.groups.get(&g)?;
+        if s.is_done(g) || grp.loop_state == NONE {
+            return None;
+        }
+        Some((grp.loop_state == REVERSE, grp.flags & PAUSED != 0))
+    }) else {
         return;
-    }
-    do_group_update_work(lua, g, elapsed);
+    };
+    do_group_update_work(lua, g, elapsed, reverse, paused);
     if with_store(lua, |s| s.is_done(g)) {
         return;
     }
@@ -723,6 +754,7 @@ pub(crate) fn animated_frames(m: &Model) -> Vec<FrameHandle> {
 /// then on each region in link order, restoring an alpha-animated owner's saved byte
 /// (`0x48eba0`), then the update pass the same way, each owner's groups in creation order.
 pub(crate) fn update_frame(lua: &Lua, h: FrameHandle, elapsed: f32) {
+    let prof = crate::script::tick::legs_enabled();
     let owners: Vec<Owner> = {
         let m = lua
             .app_data_ref::<crate::script::ModelCell>()
@@ -751,11 +783,21 @@ pub(crate) fn update_frame(lua: &Lua, h: FrameHandle, elapsed: f32) {
             }
         });
     }
+    let mut n_groups = 0usize;
     for owner in owners {
         let groups = with_store(lua, |s| s.groups_of(owner));
+        n_groups += groups.len();
         for g in groups {
             group_on_update(lua, g, elapsed);
         }
+    }
+    // TEMP-DIAG (frame time): under the legs meter, count the walk's animation volume, so the
+    // anim cost splits into "many cheap groups" vs "few dear ones". Remove with the measurement.
+    if prof {
+        crate::script::update_walk::walk_prof_pub(|p| {
+            p.anim_calls += 1;
+            p.anim_groups += n_groups as u64;
+        });
     }
 }
 

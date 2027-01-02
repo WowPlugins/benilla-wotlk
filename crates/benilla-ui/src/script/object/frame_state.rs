@@ -465,6 +465,12 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
             // and truncates `alpha × 255` to a byte (`0x49fa46`).
             let alpha = (alpha.clamp(0.0, 1.0) * 255.0) as u8;
             let mut model = crate::script::model_mut_of(lua);
+            // The unchanged own byte is the frequent case (repeated fades, per-frame resets):
+            // the subtree walk and the paint marks are owed only by a real change, which
+            // `set_alpha`'s own early return already skips.
+            if model.arena.frame(h).is_some_and(|f| f.alpha == alpha) {
+                return Ok(());
+            }
             // Paint only: the alpha carries down the subtree, whose targets the extract re-reads.
             let targets = model.arena.subtree_targets(h);
             model.paint_mut(&targets).arena.set_alpha(h, alpha);

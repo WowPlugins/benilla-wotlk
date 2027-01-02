@@ -41,6 +41,34 @@ const CONFIG_DIRNAME: &str = "benilla-config";
 const ROOT_FILE: &str = "wow-root.txt";
 const HOST_FILE: &str = "wow-host.txt";
 
+/// TEMP-DIAG (on-device debugging): `<base>/debug-env.txt`, one `KEY=VALUE` per line, exported
+/// into the process environment at startup. Android has no shell to hand a process an env var,
+/// so every `WOW_UI_*` instrument (the cost lines, the pick probe) is otherwise unreachable on
+/// the device; this file makes them reachable without a rebuild per measurement. Blank lines and
+/// `#` comments are skipped, a malformed line is logged and ignored. Remove with the
+/// instruments.
+const DEBUG_ENV_FILE: &str = "debug-env.txt";
+
+/// Export [`DEBUG_ENV_FILE`]'s lines. Called before anything reads the environment.
+fn apply_debug_env(base: &std::path::Path) {
+    let Ok(text) = std::fs::read_to_string(base.join(DEBUG_ENV_FILE)) else {
+        return;
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        match line.split_once('=') {
+            Some((k, v)) if !k.trim().is_empty() => {
+                std::env::set_var(k.trim(), v.trim());
+                eprintln!("android: debug-env {}={}", k.trim(), v.trim());
+            }
+            _ => eprintln!("android: {DEBUG_ENV_FILE}: not KEY=VALUE: {line:?}"),
+        }
+    }
+}
+
 /// The first non-blank line of `<dir>/<name>`, trimmed; `None` when absent or empty.
 fn read_line(dir: &std::path::Path, name: &str) -> Option<String> {
     let text = std::fs::read_to_string(dir.join(name)).ok()?;
@@ -120,6 +148,7 @@ fn main() {
     // primary external volume on the overwhelming majority of real devices.
     let package = "com.benilla.wotlk"; // must match applicationId in android/app/build.gradle.kts
     let base = std::path::PathBuf::from(format!("/sdcard/Android/media/{package}"));
+    apply_debug_env(&base);
 
     let wow_data = read_line(&base, ROOT_FILE)
         .filter(|root| std::path::Path::new(root).is_dir())
