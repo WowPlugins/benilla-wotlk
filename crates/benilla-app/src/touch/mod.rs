@@ -79,6 +79,18 @@ mod joystick;
 pub(crate) mod overlay;
 pub(crate) mod vmouse;
 
+/// The touch diagnosis, debug builds only (`cfg!(debug_assertions)`, so the installed dev
+/// package logs and the release strips it): one line per claim and per gesture trigger, for
+/// `adb logcat`. A gesture that fails on the device reads its own trail — the claim's role,
+/// which branch fired, what the virtual mouse queued — without a rebuild per hypothesis.
+macro_rules! touch_trace {
+    ($($arg:tt)*) => {
+        if cfg!(debug_assertions) {
+            eprintln!($($arg)*);
+        }
+    };
+}
+
 /// What a finger was claimed for on touchdown. Assigned once; never reassigned.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Role {
@@ -504,6 +516,22 @@ pub(crate) fn classify_touches(
             Role::Look
         };
 
+        // A drag that starts on a small control — the claim's own rule above — stays a drag: the
+        // wheel pane beneath it (a plugin's backdrop, the world frame) never outranks the button
+        // the thumb is on. The scroll test is the *dispatch's* answer (`wheel_script_hit`, a
+        // script behind the flag), not the flag alone: a pane whose chrome carries the flag
+        // without a script would be walked past at dispatch time, the notch falling to the world
+        // frame's zoom — the camera's zoom, where a scroll was asked.
+        let scroll = role == Role::Ui
+            && ui_share.is_some_and(|share| share > BUTTON_SHARE_MAX)
+            && wheel_hit_at(glass.script.as_deref(), win_h, pos);
+        touch_trace!(
+            "[touch] claim id={} role={role:?} at=({:.0},{:.0}) ui_share={ui_share:?} scroll={scroll}",
+            t.id(),
+            pos.x,
+            pos.y
+        );
+
         fingers.active.push(Finger {
             id: t.id(),
             role,
@@ -516,7 +544,7 @@ pub(crate) fn classify_touches(
             looking: false,
             long_fired: false,
             drag,
-            scroll: role == Role::Ui && wheel_hit_at(glass.script.as_deref(), win_h, pos),
+            scroll,
         });
     }
 
@@ -613,13 +641,19 @@ pub(crate) fn classify_touches(
                     // receipt from `CopyToClipboard`), and the right click the hold would
                     // otherwise fire on the world stays silent. The touchdown point, not the
                     // thumb's drift: the message is the one the finger came down on.
-                    if !copy_chat_message_at(
+                    let chat = copy_chat_message_at(
                         &mut glass.clipboard,
                         glass.script.as_deref(),
                         win_h,
                         wl_display,
                         f.start,
-                    ) {
+                    );
+                    touch_trace!(
+                        "[touch] look-hold id={} age={:.2} chat={chat}",
+                        f.id,
+                        f.age
+                    );
+                    if !chat {
                         vm.tap(f.pos, MouseButton::Right);
                     }
                 }
@@ -680,9 +714,39 @@ pub(crate) fn classify_touches(
                 pointer.pos = Some(f.pos);
                 // The cursor follows the UI finger while it lives over the interface: the feed
                 // prefers the system cursor to the finger, and a world tap's stale point would
-                // otherwise read as where the finger is not.
-                if touches.just_pressed(f.id) || f.pos != f.last {
+                // otherwise read as where the finger is not. A scroll finger's moves are its own
+                // exception — the touchdown aim parks the cursor on the pane it landed on, and
+                // the wheel dispatches there for the whole gesture: a wheel that followed the
+                // thumb would fall off the pane's rect mid-slide and hand the notch to the world
+                // frame (the camera's zoom), while a wheel op that re-aimed would double the op
+                // count per scrolling frame and grow the one-per-frame queue for the gesture.
+                if touches.just_pressed(f.id) || (f.pos != f.last && !f.scroll) {
                     vm.aim(f.pos);
+                }
+                // The hold's right click first, and whether the finger reads as a scroll pane's
+                // or not: a resting thumb is a long-press (the bag item's menu, the player
+                // frame's menu, the action button's auto-cast), and the scroll verdict is about
+                // *moving* travel, not about resting. Before the fix the scroll branch's
+                // `continue` ran ahead of this, so a finger mis-read as a scroll pane's — one
+                // wheel-enabled frame's rect under a UI control — lost the menu gesture whole.
+                // The travel cap is the tap budget itself, so hold and drag stay disjoint: a
+                // thumb that has slid past the budget is a drag (or a scroll), never a hold.
+                if !f.dragging
+                    && !f.long_fired
+                    && f.age >= tap_secs
+                    && f.travel <= cfg.tap_max_px
+                {
+                    f.long_fired = true;
+                    touch_trace!(
+                        "[touch] ui-hold id={} age={:.2} travel={:.0} scroll={} right at=({:.0},{:.0})",
+                        f.id,
+                        f.age,
+                        f.travel,
+                        f.scroll,
+                        f.start.x,
+                        f.start.y
+                    );
+                    vm.click(f.start, MouseButton::Right);
                 }
                 if f.scroll {
                     // A finger on a pane that answers the wheel scrolls it: each frame's travel
@@ -695,7 +759,13 @@ pub(crate) fn classify_touches(
                     // finger landed on out from under itself.
                     let lines = (f.pos.y - f.last.y) / SCROLL_PX_PER_NOTCH;
                     if lines != 0.0 {
-                        vm.scroll(f.pos, lines);
+                        touch_trace!(
+                            "[touch] scroll id={} at=({:.0},{:.0}) lines={lines:.3}",
+                            f.id,
+                            f.pos.x,
+                            f.pos.y
+                        );
+                        vm.scroll(lines);
                     }
                     continue;
                 }
@@ -705,20 +775,14 @@ pub(crate) fn classify_touches(
                 // the aim above, the lift releases ([`Role::Ui`]'s retire).
                 if !f.dragging && !f.long_fired && f.travel > cfg.tap_max_px {
                     f.dragging = true;
+                    touch_trace!(
+                        "[touch] ui-drag id={} travel={:.0} press at=({:.0},{:.0})",
+                        f.id,
+                        f.travel,
+                        f.start.x,
+                        f.start.y
+                    );
                     vm.press(f.start, MouseButton::Left, true);
-                }
-                // The hold's right click, past the tap budget on a finger that has not dragged:
-                // the bag item's menu, the action button's auto-cast — while the thumb still
-                // holds, and the lift then owes no click (`long_fired`). No parked exit: the
-                // finger is still down, and a pointer that left by itself would take the very
-                // tooltip the hold is asking for with it.
-                else if !f.dragging
-                    && !f.long_fired
-                    && f.age >= tap_secs
-                    && f.travel <= cfg.tap_max_px * 3.0
-                {
-                    f.long_fired = true;
-                    vm.click(f.start, MouseButton::Right);
                 }
             }
         }
@@ -752,10 +816,29 @@ pub(crate) fn classify_touches(
                     let scrolled = f.scroll && f.travel > cfg.tap_max_px;
                     if !scrolled {
                         if f.dragging {
+                            touch_trace!(
+                                "[touch] ui-lift id={} drag release at=({:.0},{:.0})",
+                                f.id,
+                                f.pos.x,
+                                f.pos.y
+                            );
                             vm.press(f.pos, MouseButton::Left, false);
                         } else if !f.long_fired {
+                            touch_trace!(
+                                "[touch] ui-tap id={} age={:.2} travel={:.0} click at=({:.0},{:.0})",
+                                f.id,
+                                f.age,
+                                f.travel,
+                                f.start.x,
+                                f.start.y
+                            );
                             vm.click(f.start, MouseButton::Left);
                         }
+                    } else {
+                        touch_trace!(
+                            "[touch] ui-lift id={} scrolled, no click",
+                            f.id
+                        );
                     }
                     // The hand is gone, so the pointer goes with it (the reference touch port's
                     // `Leave`): the cursor leaves the frame it just clicked. Without this it stayed
@@ -880,16 +963,18 @@ fn ui_hit_share(
     Some(covered / (win_w * win_h))
 }
 
-/// Does a wheel notch at `pos` (logical px, y-down) land on a frame? The touch arbiter's test for
-/// "this finger's drag is a scroll": a quest log, a chat pane, a guild list answer the wheel, and a
-/// finger dragged over one expects the list to move, not the thing under it to be dragged. Same
-/// coordinate conversion as [`ui_hit_share`] — window px through the seam scale into root units.
+/// Does a wheel notch at `pos` (logical px, y-down) reach a script — the dispatch's own answer,
+/// [`UiScript::wheel_script_hit`], the one `OnMouseWheel` would run through. The touch arbiter's
+/// test for "this finger's drag is a scroll": a quest log, a chat pane, a guild list answer the
+/// wheel, and a finger dragged over one expects the list to move, not the thing under it to be
+/// dragged. Same coordinate conversion as [`ui_hit_share`] — window px through the seam scale
+/// into root units.
 fn wheel_hit_at(script: Option<&benilla_ui::script::UiScript>, win_h: f32, pos: Vec2) -> bool {
     let Some(script) = script else {
         return false;
     };
     let s = crate::ui_host::script::seam_scale(win_h);
-    script.wheel_hit(pos.x / s, (win_h - pos.y) / s)
+    script.wheel_script_hit(pos.x / s, (win_h - pos.y) / s)
 }
 
 /// The chat message under `start` (logical px, y-down, the touchdown point) onto the pasteboard,

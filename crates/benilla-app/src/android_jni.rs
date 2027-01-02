@@ -646,9 +646,12 @@ mod imp {
             let string = env
                 .call_method(&text, "toString", "()Ljava/lang/String;", &[])?
                 .l()?;
-            // A plain local ref: the wrapper's drop deleting it is fine, nothing stores it.
+            // A plain local ref: the wrapper's drop deleting it is fine, nothing stores it. The
+            // read binds to a local before the block tail, or the `JavaStr`'s borrow outlives
+            // the temporary that drops it (E0597 on the android target only).
             let java = unsafe { jni::objects::JString::from_raw(string.as_raw()) };
-            Ok(Some(env.get_string(&java)?.to_string_lossy().into_owned()))
+            let text = env.get_string(&java)?.to_string_lossy().into_owned();
+            Ok(Some(text))
         })
         .flatten()
     }

@@ -59,8 +59,10 @@ struct AndroidClipboard;
 impl Pasteboard for AndroidClipboard {
     fn read_text(&mut self) -> Result<Option<String>, String> {
         // `None` is an empty (or declined) clip, a real failure is the shim's absent activity.
-        crate::android_jni::clipboard_get_text()
-            .ok_or_else(|| "the activity's clipboard read failed".to_string())
+        match crate::android_jni::clipboard_get_text() {
+            Some(text) => Ok(Some(text)),
+            None => Err("the activity's clipboard read failed".to_string()),
+        }
     }
 
     fn write_text(&mut self, text: &str) -> Result<(), String> {

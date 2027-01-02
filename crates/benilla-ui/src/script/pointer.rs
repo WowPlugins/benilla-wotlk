@@ -323,6 +323,16 @@ impl UiScript {
         Some((model.frame_to_id.get(&fh).copied()?, scripted(fh)))
     }
 
+    /// Whether a wheel notch at `(x, y)` would be answered by a script — [`Self::mouse_wheel`]'s
+    /// own dispatch, the world-handle arm closed. The touch arbiter's scroll claim needs the
+    /// dispatch's answer, not the flag-only [`Self::wheel_hit`]'s: a flag-only hit also covers a
+    /// scroll pane's chrome, which carries the flag without a script, and a finger told "scroll"
+    /// there sends notches the dispatch walks straight past to the world frame — the camera's
+    /// zoom, where a scroll was asked.
+    pub fn wheel_script_hit(&self, x: f32, y: f32) -> bool {
+        self.wheel_taker(x, y).is_some_and(|(_, scripted)| scripted)
+    }
+
     /// [`Self::hit_test_frame`] as a frame id, the id the app and the Lua bindings use.
     pub fn hit_test(&self, x: f32, y: f32) -> Option<u32> {
         let hit = self.hit_test_frame(x, y)?;

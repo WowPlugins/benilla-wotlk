@@ -1048,6 +1048,13 @@ pub(crate) fn run_input_pass(
                         .and_then(UiScript::world_frame_rect)
                         .is_some_and(|w| w.wheel)
                 });
+                // The diagnosis: whether the pane under the finger took the notch or the world
+                // (the camera's zoom) did — a scroll that zooms instead of scrolling points here.
+                if cfg!(debug_assertions) {
+                    eprintln!(
+                        "[wheel] steps={steps} walked={walked:?} to_world={to_world}"
+                    );
+                }
                 // `sup`: the Super deviation (module doc). The dev overlay keeps its own wheel.
                 if !in_world || !to_world || sup || p.egui.as_ref().is_some_and(|e| e.0) {
                     continue;

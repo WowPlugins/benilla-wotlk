@@ -28,6 +28,29 @@
 
 use benilla_app::BuildId;
 
+/// Kills the process the way both exits here mean to. `std::process::exit` first runs the C
+/// runtime's atexit sweep, and the sweep tears down the first run's statics on *this* thread:
+/// `bevy::android::ANDROID_APP` holds the first `AndroidApp`, whose teardown frees the first
+/// activity's global reference through the JNIEnv recorded on another thread — the JNI check
+/// aborts on exactly that (`in call to DeleteGlobalRef`), and the process dies as a crash
+/// instead of the clean exit the relaunch guard means to be. `_exit` skips the sweep: the
+/// process dies here and the kernel reclaims everything, which is what this exit says anyway —
+/// there is no state worth flushing (stderr goes nowhere on the device, the run loop has
+/// already returned).
+fn kill_process(code: i32) -> ! {
+    #[cfg(target_os = "android")]
+    {
+        unsafe extern "C" {
+            fn _exit(status: i32) -> !;
+        }
+        unsafe { _exit(code) }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        std::process::exit(code)
+    }
+}
+
 /// Subdirectory names inside the app's external files dir. Matched to what a player finds if
 /// they browse there with a file manager — kept identical in spirit to the desktop
 /// `WOW_DATA`/`benilla-config` names so the two platforms document the same way.
@@ -118,7 +141,7 @@ fn main() {
     static RUN_LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if RUN_LIVE.swap(true, std::sync::atomic::Ordering::SeqCst) {
         eprintln!("android: relaunched over a live run — exiting the process for a fresh start");
-        std::process::exit(0);
+        kill_process(0);
     }
 
     set_device_window_mode();
@@ -220,5 +243,5 @@ fn main() {
         benilla_app::AppExit::Success => 0,
         _ => 1,
     };
-    std::process::exit(code);
+    kill_process(code);
 }

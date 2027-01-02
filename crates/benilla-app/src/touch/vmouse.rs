@@ -51,10 +51,16 @@ pub(crate) enum MouseOp {
     /// hover edge must die with the hand ([`VirtualMouse::clear`]) — while a world tap's exit
     /// lingers ([`VirtualMouse::tap`]).
     Clear,
-    /// A wheel notch at `pos`: a finger dragged over a pane that answers the wheel is a scroll,
-    /// and the pane's own `OnMouseWheel` handler does the moving. `lines` is a line-delta, the
-    /// shape winit hands a trackpad, so the UI's notch accumulator prices it like any other.
-    Wheel { lines: f32, pos: Vec2 },
+    /// A wheel notch: a finger dragged over a pane that answers the wheel is a scroll, and the
+    /// pane's own `OnMouseWheel` handler does the moving. `lines` is a line-delta, the shape
+    /// winit hands a trackpad, so the UI's notch accumulator prices it like any other. The
+    /// wheel dispatches wherever the cursor already stands — the arbiter aims it once, at the
+    /// touchdown point, and this op carries no position of its own: a wheel that re-aimed would
+    /// add a second op per scrolling frame (and the queue, drained one op a frame, would grow
+    /// for the whole gesture), and a wheel that followed the finger would fall off the pane's
+    /// rect the moment the thumb slid past it and hand the notch to the world frame — the
+    /// camera's zoom, where a scroll was asked.
+    Wheel { lines: f32 },
 }
 
 /// The queued operations the arbiter's taps produced, drained one per frame.
@@ -138,11 +144,12 @@ impl VirtualMouse {
         self.queue.push_back(MouseOp::Move(pos));
     }
 
-    /// One wheel notch at `pos`, the cursor aimed there first: the finger's drag over a pane that
-    /// answers the wheel. Queued like every other op, so the pane's `OnMouseWheel` reads the
-    /// cursor where the finger is — the handler scrolls the pane under the pointer.
-    pub(crate) fn scroll(&mut self, pos: Vec2, lines: f32) {
-        self.queue.push_back(MouseOp::Wheel { lines, pos });
+    /// One wheel notch, the cursor left where it stands: the arbiter aims it at the touchdown
+    /// point once (a touch scroll is anchored to the pane the finger came down on, however far
+    /// the thumb slides), and the pane's `OnMouseWheel` reads the cursor there. Queued like
+    /// every other op, one notch a frame.
+    pub(crate) fn scroll(&mut self, lines: f32) {
+        self.queue.push_back(MouseOp::Wheel { lines });
     }
 
     /// Drops everything queued: a world the session just left must not eat a stale tap
@@ -186,6 +193,10 @@ pub(crate) fn run(
         }
         return;
     };
+    // The diagnosis ([`super::touch_trace`]'s channel): which op left the queue, so a gesture
+    // that died silently on the device shows whether the arbiter queued anything at all.
+    #[cfg(debug_assertions)]
+    eprintln!("[vmouse] {op:?}");
     let Ok((entity, mut window)) = windows.single_mut() else {
         vm.queue.clear();
         return;
@@ -214,8 +225,9 @@ pub(crate) fn run(
             vm.exit_at = None;
             window.set_cursor_position(None);
         }
-        MouseOp::Wheel { lines, pos } => {
-            aim(&mut window, &mut cursor_events, entity, pos);
+        MouseOp::Wheel { lines } => {
+            // No aim: the cursor stays where the arbiter parked it (the touchdown point), so
+            // the pane dispatch reads the finger's starting place however far it has slid.
             wheel_events.write(bevy::input::mouse::MouseWheel {
                 unit: bevy::input::mouse::MouseScrollUnit::Line,
                 x: 0.0,
