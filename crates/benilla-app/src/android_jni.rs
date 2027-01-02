@@ -28,6 +28,12 @@
 //!   (`/sys/class/power_supply/battery/`) the desktop path reads are **root-only on modern
 //!   devices** — MIUI denies them even to `adb shell` — so the pill would show only the FPS
 //!   without this. `None` on any failure; the caller hides the watts, never fakes them.
+//!
+//! * [`clipboard_set_text`] / [`clipboard_get_text`] — the activity's `ClipboardManager`
+//!   (`Context.CLIPBOARD_SERVICE`), the OS pasteboard `textinput/clipboard.rs` binds on Android:
+//!   arboard has no Android backend at all, so the JNI shim is the backend. Android 10+ lets only
+//!   the foreground app read a clip — the game is the foreground app whenever its UI asks — so a
+//!   copy typed in game reads back in game.
 
 #[cfg(target_os = "android")]
 mod imp {
@@ -548,6 +554,105 @@ mod imp {
         .flatten()
     }
 
+    /// Put `text` on the activity's clipboard, `true` when the platform accepted it. Any JNI
+    /// failure is `false` — the pasteboard is a courtesy surface, and the caller's copy note is
+    /// worth a line of log, not a panic.
+    pub fn clipboard_set_text(text: &str) -> bool {
+        with_activity_env(|env, activity| {
+            // `Context.CLIPBOARD_SERVICE`, the literal the framework's own constant names.
+            let service = env.new_string("clipboard")?;
+            let manager = env
+                .call_method(
+                    activity,
+                    "getSystemService",
+                    "(Ljava/lang/String;)Ljava/lang/Object;",
+                    &[JValue::Object(&service)],
+                )?
+                .l()?;
+            if manager.is_null() {
+                return Ok(false);
+            }
+            // `ClipData.newPlainText(label, text)`: a plain-text clip, the MIME the other apps'
+            // paste targets all take.
+            let label = env.new_string("benilla")?;
+            let content = env.new_string(text)?;
+            let clip = env
+                .call_static_method(
+                    "android/content/ClipData",
+                    "newPlainText",
+                    "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;",
+                    &[JValue::Object(&label), JValue::Object(&content)],
+                )?
+                .l()?;
+            env.call_method(
+                &manager,
+                "setPrimaryClip",
+                "(Landroid/content/ClipData;)V",
+                &[JValue::Object(&clip)],
+            )?;
+            Ok(true)
+        })
+        .unwrap_or(false)
+    }
+
+    /// The clipboard's text, or `None` when it holds none, holds a non-text item, or the read was
+    /// declined — Android 10+ answers a background read with an *empty* clip rather than a
+    /// failure, so the empty answer and the declined one are indistinguishable here and both are
+    /// "nothing to paste".
+    pub fn clipboard_get_text() -> Option<String> {
+        with_activity_env(|env, activity| {
+            let service = env.new_string("clipboard")?;
+            let manager = env
+                .call_method(
+                    activity,
+                    "getSystemService",
+                    "(Ljava/lang/String;)Ljava/lang/Object;",
+                    &[JValue::Object(&service)],
+                )?
+                .l()?;
+            if manager.is_null() {
+                return Ok(None);
+            }
+            let has = env.call_method(&manager, "hasPrimaryClip", "()Z", &[])?.z()?;
+            if !has {
+                return Ok(None);
+            }
+            let clip = env
+                .call_method(&manager, "getPrimaryClip", "()Landroid/content/ClipData;", &[])?
+                .l()?;
+            if clip.is_null() {
+                return Ok(None);
+            }
+            let item = env
+                .call_method(
+                    &clip,
+                    "getItemAt",
+                    "(I)Landroid/content/ClipData$Item;",
+                    &[JValue::Int(0)],
+                )?
+                .l()?;
+            if item.is_null() {
+                return Ok(None);
+            }
+            let text = env
+                .call_method(&item, "getText", "()Ljava/lang/CharSequence;", &[])?
+                .l()?;
+            if text.is_null() {
+                return Ok(None);
+            }
+            // The CharSequence reads back through `toString`, the one read every clip item's
+            // text answers (`ClipData.Item#coerceToText` is what a paste target runs, and its
+            // plain branch is this).
+            let string = env
+                .call_method(&text, "toString", "()Ljava/lang/String;", &[])?
+                .l()?;
+            // A plain local ref: the wrapper's drop deleting it is fine, nothing stores it.
+            let java = unsafe { jni::objects::JString::from_raw(string.as_raw()) };
+            Ok(Some(env.get_string(&java)?.to_string_lossy().into_owned()))
+        })
+        .flatten()
+    }
+
     /// The sticky broadcast's `charge_counter` (µAh remaining), sampled each `battery_watts`
     /// call. The drain across two samples prices the draw where the service's own µA is
     /// unavailable.
@@ -632,6 +737,17 @@ mod imp {
 
     /// Nothing to open off Android: the settings panel that calls this is Android's own.
     pub fn open_mapping_page() {}
+
+    /// Always `false` off Android: a desktop box writes its clipboard through `textinput`'s
+    /// arboard/smithay backends, not a JNI shim.
+    pub fn clipboard_set_text(_text: &str) -> bool {
+        false
+    }
+
+    /// Always `None` off Android: the desktop pasteboard is `textinput`'s, not the activity's.
+    pub fn clipboard_get_text() -> Option<String> {
+        None
+    }
 }
 
 pub use imp::*;

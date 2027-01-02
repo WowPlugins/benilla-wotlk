@@ -115,6 +115,11 @@ mod chat_send;
 mod chat_types;
 mod chat_window;
 mod class_list;
+// `clipboard`: `CopyToClipboard(text)`, the markup-stripping verb over the host's pasteboard.
+mod clipboard;
+// The strip shared with the app's other copy paths (the touch layer's chat long-press rides the
+// same one): a pasted message is what the chat prints, never the markup it was built with.
+pub use clipboard::clean_markup;
 mod clip;
 mod colorselect;
 mod combat_log;
@@ -1274,6 +1279,7 @@ fn install_in_game(lua: &Lua) -> mlua::Result<()> {
     addon_message::install(lua)?;
     chat_send::install(lua)?;
     class_list::install(lua)?;
+    clipboard::install(lua)?;
     static_constants::install(lua)?;
     chat_types::install(lua)?;
     chat_misc::install(lua)?;

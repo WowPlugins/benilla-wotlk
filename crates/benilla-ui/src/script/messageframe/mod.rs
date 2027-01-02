@@ -9,7 +9,7 @@
 //! read are shared here.
 
 use crate::layout::Rect;
-use crate::order::ZTarget;
+use crate::order::{self, ZTarget};
 use crate::script::object::frame_handle_of;
 use crate::widget::{FrameHandle, InsertMode, KindState, MessageLine};
 
@@ -487,6 +487,66 @@ impl UiScript {
         }
     }
 
+    /// The frame's message bands, topmost first, laid exactly as [`Self::emit_message_lines`]
+    /// draws them: each `(rect, line)`, the band's rect in root units (y-up), the stack anchored
+    /// per `insert_mode` and a scrolling frame's `scroll_offset`. A faded line keeps its band (it
+    /// reserves the space it no longer paints), so the caller filters on `alpha` itself.
+    pub(crate) fn message_bands(
+        model: &Model,
+        fh: FrameHandle,
+        fr: Rect,
+        paint: FramePaint,
+    ) -> Vec<(Rect, &MessageLine)> {
+        let Some(frame) = model.arena.frame(fh) else {
+            return Vec::new();
+        };
+        // (lines, index of the message on the anchored row, which edge it hangs off).
+        let (lines, top_index, from_top): (&std::collections::VecDeque<MessageLine>, usize, bool) =
+            match &frame.kind_state {
+                KindState::ScrollingMessage(smf) => (
+                    &smf.lines,
+                    smf.lines.len().saturating_sub(1 + smf.scroll_offset),
+                    matches!(smf.insert_mode, InsertMode::Top),
+                ),
+                KindState::Message(mf) => (
+                    &mf.lines,
+                    mf.lines.len().saturating_sub(1),
+                    matches!(mf.insert_mode, InsertMode::Top),
+                ),
+                _ => return Vec::new(),
+            };
+        if lines.is_empty() {
+            return Vec::new();
+        }
+        let font = Self::message_frame_font(model, fh);
+        // The dialogue-text step: the bands and the glyphs draw at the height the rows measured.
+        let font_step = super::dialog_font::dialogue_scale(model, Some(fh));
+        // The resolved rect is scaled and the font height is frame-local, so the pitch scales.
+        let pitch = font.height.map_or(14.0, |h| h * font_step) * paint.scale;
+        let gap = font.spacing * paint.scale;
+        if pitch <= 0.0 || fr.top <= fr.bottom {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut used = 0.0f32; // px used from the anchored edge
+        for idx in (0..=top_index).rev() {
+            if used >= fr.top - fr.bottom {
+                break; // the next band starts outside the frame
+            }
+            let line = &lines[idx];
+            let rows = f32::from(line.rows.max(1));
+            let band_h = rows * pitch + (rows - 1.0) * gap;
+            let (bottom, top) = if from_top {
+                (fr.top - used - band_h, fr.top - used)
+            } else {
+                (fr.bottom + used, fr.bottom + used + band_h)
+            };
+            used += band_h + gap;
+            out.push((Rect::new(bottom, fr.left, top, fr.right), line));
+        }
+        out
+    }
+
     /// Push one [`QuadContent::Text`] per visible message of either class, its `rows` lines a block
     /// of `rows × height + (rows − 1) × spacing`, one spacing from the next: a MessageFrame steps
     /// `height + spacing` (`0x968790`), a scrolling frame anchors each message's string one spacing
@@ -508,36 +568,14 @@ impl UiScript {
         let Some(frame) = model.arena.frame(fh) else {
             return;
         };
-        // (lines, index of the message on the anchored row, which edge it hangs off).
-        let (lines, top_index, from_top): (&std::collections::VecDeque<MessageLine>, usize, bool) =
-            match &frame.kind_state {
-                KindState::ScrollingMessage(smf) => (
-                    &smf.lines,
-                    smf.lines.len().saturating_sub(1 + smf.scroll_offset),
-                    matches!(smf.insert_mode, InsertMode::Top),
-                ),
-                KindState::Message(mf) => (
-                    &mf.lines,
-                    mf.lines.len().saturating_sub(1),
-                    matches!(mf.insert_mode, InsertMode::Top),
-                ),
-                _ => return,
-            };
-        if lines.is_empty() {
-            return;
-        }
         let font = Self::message_frame_font(model, fh);
-        // The dialogue-text step: the bands and the glyphs draw at the height the rows measured.
         let font_step = super::dialog_font::dialogue_scale(model, Some(fh));
         let own_justify = match &frame.kind_state {
             KindState::ScrollingMessage(s) => s.justify,
             KindState::Message(s) => s.justify,
-            _ => None,
+            _ => return,
         };
-        // The resolved rect is scaled and the font height is frame-local, so the pitch scales.
-        let pitch = font.height.map_or(14.0, |h| h * font_step) * paint.scale;
-        let gap = font.spacing * paint.scale;
-        if pitch <= 0.0 || fr.top <= fr.bottom {
+        if font.height.map_or(14.0, |h| h * font_step) * paint.scale <= 0.0 || fr.top <= fr.bottom {
             return;
         }
         // Clip to the frame, intersected with any ScrollFrame ancestor's clip.
@@ -545,27 +583,14 @@ impl UiScript {
             Some(c) => super::clip::intersect_rect(c, fr),
             None => fr,
         });
-        let mut used = 0.0f32; // px used from the anchored edge
-        for idx in (0..=top_index).rev() {
-            if used >= fr.top - fr.bottom {
-                break; // the next band starts outside the frame
-            }
-            let line = &lines[idx];
-            let rows = f32::from(line.rows.max(1));
-            let band_h = rows * pitch + (rows - 1.0) * gap;
-            let (bottom, top) = if from_top {
-                (fr.top - used - band_h, fr.top - used)
-            } else {
-                (fr.bottom + used, fr.bottom + used + band_h)
-            };
-            used += band_h + gap;
+        for (rect, line) in Self::message_bands(model, fh, fr, paint) {
             if line.alpha <= 0.0 {
                 continue; // faded: holds its rows, draws nothing
             }
             out.push(ExtractedQuad {
                 target: ZTarget::Frame(fh),
                 z,
-                rect: Some(Rect::new(bottom, fr.left, top, fr.right)),
+                rect: Some(rect),
                 alpha: paint.alpha,
                 clip: line_clip,
                 content: QuadContent::Text {
@@ -600,5 +625,47 @@ impl UiScript {
                 scale: paint.scale,
             });
         }
+    }
+
+    /// The chat message the point rests on, its band the one [`Self::message_bands`] lays, the
+    /// geometry the extract paints with — a touch long-press over the chat asks this to copy the
+    /// message under the thumb. The walk runs topmost frame first (the hover walk's order), each
+    /// visible `ScrollingMessageFrame` whose rect holds the point; a faded line's empty band and
+    /// a `MessageFrame`'s stack (the errors frame, not a copy surface) answer nothing.
+    pub fn chat_message_at(&self, x: f32, y: f32) -> Option<String> {
+        super::object::layout_methods::settle(&self.lua);
+        let model = self.model_ref();
+        let sorted = order::traversal(&model.arena);
+        for fh in order::walk_order(&sorted, &model.arena) {
+            let Some(frame) = model.arena.frame(fh) else {
+                continue;
+            };
+            if !matches!(frame.kind_state, KindState::ScrollingMessage(_)) {
+                continue;
+            }
+            if !model.arena.is_visible(fh) {
+                continue;
+            }
+            let Some(&fr) = model.resolved.get(&fh) else {
+                continue;
+            };
+            if !(fr.left..=fr.right).contains(&x) || !(fr.bottom..=fr.top).contains(&y) {
+                continue;
+            }
+            // The extract's band scale is the owner frame's effective scale.
+            let paint = super::layout::FramePaint {
+                alpha: 1.0,
+                scale: super::object::layout_methods::eff_scale(&model, fh),
+            };
+            for (band, line) in Self::message_bands(&model, fh, fr, paint) {
+                if line.alpha > 0.0
+                    && (band.left..=band.right).contains(&x)
+                    && (band.bottom..=band.top).contains(&y)
+                {
+                    return Some(line.text.clone());
+                }
+            }
+        }
+        None
     }
 }

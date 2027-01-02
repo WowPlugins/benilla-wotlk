@@ -1129,6 +1129,36 @@ fn answer_step(
                     }
                 }
             }
+            // `CopyToClipboard(text)`: the markup-free text onto the OS pasteboard, written on
+            // the main thread's world, whose `HostClipboard` owns the backend (arboard, smithay
+            // or the Android JNI shim).
+            HostAsk::CopyToClipboard(text) => {
+                use bevy::window::{PrimaryWindow, RawHandleWrapper};
+                let written = crate::ui_host::script::safe_world::with_world(|world| {
+                    // The Wayland backend needs winit's own connection; every other backend
+                    // answers `None` here and ignores it.
+                    let handle = world
+                        .query_filtered::<Option<&RawHandleWrapper>, With<PrimaryWindow>>()
+                        .single(world)
+                        .ok()
+                        .flatten();
+                    let wl_display =
+                        crate::ui_host::textinput::wayland_display(handle);
+                    let Some(mut clipboard) = world
+                        .get_non_send_resource_mut::<crate::ui_host::textinput::HostClipboard>(
+                        )
+                    else {
+                        return false;
+                    };
+                    clipboard.write(wl_display, &text);
+                    true
+                });
+                Some(if written.unwrap_or(false) {
+                    HostAnswer::Done
+                } else {
+                    HostAnswer::Declined
+                })
+            }
             // Answered above, outside the borrow.
             HostAsk::MinimapTrack(_) | HostAsk::WorldFrameExit | HostAsk::MaskProfanity(_) => None,
         }

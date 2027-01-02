@@ -20,8 +20,8 @@ trait Pasteboard {
 }
 
 /// The desktop pasteboards: macOS, Windows, and Linux/X11 (the Wayland half is below). arboard
-/// has no Android backend at all, so a phone build never compiles this leg; [`NoClipboard`]
-/// stands in there until a JNI ClipboardManager shim exists.
+/// has no Android backend at all, so a phone build never compiles this leg; the phone binds
+/// [`AndroidClipboard`] instead, and iOS runs [`NoClipboard`].
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 impl Pasteboard for arboard::Clipboard {
     fn read_text(&mut self) -> Result<Option<String>, String> {
@@ -49,13 +49,40 @@ impl Pasteboard for arboard::Clipboard {
     }
 }
 
-/// Android/iOS: no OS clipboard backend yet (arboard has none, and no JNI ClipboardManager shim
-/// exists). A no-op backend stands in, so EditBox copy/cut/paste chords log a name and do
-/// nothing instead of failing to compile.
-#[cfg(any(target_os = "android", target_os = "ios"))]
+/// Android: the activity's ClipboardManager over the JNI shim ([`crate::android_jni`]; arboard
+/// has no Android backend at all). Android 10+ lets only the foreground app read a clip — the
+/// game is the foreground app whenever its UI asks, so an in-game copy reads back in game.
+#[cfg(target_os = "android")]
+struct AndroidClipboard;
+
+#[cfg(target_os = "android")]
+impl Pasteboard for AndroidClipboard {
+    fn read_text(&mut self) -> Result<Option<String>, String> {
+        // `None` is an empty (or declined) clip, a real failure is the shim's absent activity.
+        crate::android_jni::clipboard_get_text()
+            .ok_or_else(|| "the activity's clipboard read failed".to_string())
+    }
+
+    fn write_text(&mut self, text: &str) -> Result<(), String> {
+        if crate::android_jni::clipboard_set_text(text) {
+            Ok(())
+        } else {
+            Err("the activity's clipboard write failed".to_string())
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        "jni/ClipboardManager"
+    }
+}
+
+/// iOS: no OS clipboard backend yet (no JNI shim to borrow, and no UIPasteboard binding). A
+/// no-op backend stands in, so EditBox copy/cut/paste chords log a name and do nothing instead
+/// of failing to compile.
+#[cfg(target_os = "ios")]
 struct NoClipboard;
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(target_os = "ios")]
 impl Pasteboard for NoClipboard {
     fn read_text(&mut self) -> Result<Option<String>, String> {
         Ok(None)
@@ -110,8 +137,8 @@ pub(crate) fn wayland_display(handle: Option<&RawHandleWrapper>) -> Option<*mut 
     }
 }
 
-/// Off the Wayland-capable platforms the backend is [`arboard`] (desktop) or [`NoClipboard`]
-/// (the phones, where arboard has no backend).
+/// Off the Wayland-capable platforms the backend is [`arboard`] (desktop), [`AndroidClipboard`]
+/// (the phone's JNI shim), or [`NoClipboard`] (iOS).
 #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "android")))))]
 pub(crate) fn wayland_display(_handle: Option<&RawHandleWrapper>) -> Option<*mut c_void> {
     None
@@ -173,7 +200,9 @@ impl HostClipboard {
                     None
                 }
             },
-            #[cfg(any(target_os = "android", target_os = "ios"))]
+            #[cfg(target_os = "android")]
+            None => Some(Box::new(AndroidClipboard)),
+            #[cfg(target_os = "ios")]
             None => Some(Box::new(NoClipboard)),
         };
         if let Some(backend) = &self.backend {

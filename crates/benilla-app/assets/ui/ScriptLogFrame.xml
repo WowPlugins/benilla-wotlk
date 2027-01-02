@@ -207,6 +207,19 @@
             end
             DEFAULT_CHAT_FRAME:AddMessage("Script log cleared.", 1.0, 1.0, 0.0)
         end
+
+        -- The selected error's copy: the full text, traceback and all, through `CopyToClipboard`,
+        -- whose chat receipt tells the player it took. No selection, nothing to copy; the detail
+        -- box's Ctrl+C still copies whatever the box holds selected.
+        function BenillaScriptLog_Copy()
+            if not BenillaScriptLogSelected then return end
+            for _, row in ipairs(BenillaScriptLog.rows) do
+                if row.seq == BenillaScriptLogSelected then
+                    CopyToClipboard(row.message)
+                    return
+                end
+            end
+        end
     ]]></Script>
 
     <!-- One list row: the `#N xCount` column, then the message head. -->
@@ -358,7 +371,12 @@
             </ScrollFrame>
 
             <!-- The art's two button sockets, where the class trainer's Train and Exit sit
-                 (Blizzard_TrainerUI.xml:481-513). -->
+                 (Blizzard_TrainerUI.xml:481-513), with the copy beside them. -->
+            <Button name="BenillaScriptLogCopyButton" inherits="UIPanelButtonTemplate" text="Copy">
+                <Size><AbsDimension x="80" y="22"/></Size>
+                <Anchors><Anchor point="CENTER" relativePoint="TOPLEFT"><Offset><AbsDimension x="143" y="-420"/></Offset></Anchor></Anchors>
+                <Scripts><OnClick>BenillaScriptLog_Copy()</OnClick></Scripts>
+            </Button>
             <Button name="BenillaScriptLogClearButton" inherits="UIPanelButtonTemplate" text="Clear">
                 <Size><AbsDimension x="80" y="22"/></Size>
                 <Anchors><Anchor point="CENTER" relativePoint="TOPLEFT"><Offset><AbsDimension x="224" y="-420"/></Offset></Anchor></Anchors>

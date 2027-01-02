@@ -371,6 +371,21 @@ pub(crate) struct PanelHands<'w> {
     pub(crate) radial: Option<ResMut<'w, crate::pad::PadMapper>>,
 }
 
+/// The window, the UI engine and the OS pasteboard in one parameter: the arbiter sits exactly at
+/// Bevy's sixteen-argument ceiling, so the aim reads (`ui_hit_share`, `wheel_hit_at`) and the chat
+/// long-press's clipboard write ride together.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct TouchGlass<'w, 's> {
+    /// The window the gestures live on, with its raw handle for the Wayland clipboard backend.
+    window: Query<'w, 's, (&'static Window, Option<&'static bevy::window::RawHandleWrapper>), With<PrimaryWindow>>,
+    /// The UI engine, for the hit tests the claims and a chat long-press ask. An `Option` like
+    /// the panel hands — not every harness builds the UI.
+    script: Option<NonSend<'w, benilla_ui::script::UiScript>>,
+    /// The pasteboard a chat long-press's copy writes. `NonSend`: no backend is `Sync` (X11's
+    /// connection, NSPasteboard's main thread, the JNI env's thread).
+    clipboard: NonSendMut<'w, crate::ui_host::textinput::HostClipboard>,
+}
+
 /// The arbiter. Runs once per frame, before anything reads touch state.
 #[expect(
     clippy::too_many_arguments,
@@ -383,8 +398,7 @@ pub(crate) fn classify_touches(
     cfg: Res<JoystickCfg>,
     // `ResMut`: the drag publishes into it (the offsets), while the claims read it.
     mut prefs: ResMut<UiPrefs>,
-    window: Query<&Window, With<PrimaryWindow>>,
-    script: Option<NonSend<benilla_ui::script::UiScript>>,
+    mut glass: TouchGlass,
     mut fingers: ResMut<Fingers>,
     // The stick's two outputs in one parameter (the arbiter is at Bevy's parameter ceiling).
     mut stick: StickOut,
@@ -410,7 +424,7 @@ pub(crate) fn classify_touches(
     *look = TouchLook::default();
     *pointer = TouchPointer::default();
 
-    let Ok(window) = window.single() else {
+    let Ok((window, raw_handle)) = glass.window.single() else {
         fingers.active.clear();
         anchor.centre = None;
         return;
@@ -423,6 +437,9 @@ pub(crate) fn classify_touches(
 
     let dt = time.delta_secs();
     let (win_w, win_h) = (window.width(), window.height());
+    // The Wayland backend's connection, for the chat long-press's copy; every other backend
+    // answers `None` here and ignores it.
+    let wl_display = crate::ui_host::textinput::wayland_display(raw_handle);
 
     // ── 1. Claim newly-pressed fingers ──────────────────────────────────────────────────────
     //
@@ -439,7 +456,7 @@ pub(crate) fn classify_touches(
         // point covers. A small button outranks the stick ([`BUTTON_SHARE_MAX`]); a full-screen
         // container must not — the stick's zone-first claim is what keeps the left thumb alive
         // under an addon's transparent backdrop.
-        let ui_share = ui_hit_share(script.as_deref(), win_w, win_h, pos);
+        let ui_share = ui_hit_share(glass.script.as_deref(), win_w, win_h, pos);
 
         // A finger on a floating control carries its drag target and the control's offset
         // snapshot at touchdown; the drag adds the travel to that snapshot (the publish pass
@@ -499,7 +516,7 @@ pub(crate) fn classify_touches(
             looking: false,
             long_fired: false,
             drag,
-            scroll: role == Role::Ui && wheel_hit_at(script.as_deref(), win_h, pos),
+            scroll: role == Role::Ui && wheel_hit_at(glass.script.as_deref(), win_h, pos),
         });
     }
 
@@ -591,7 +608,20 @@ pub(crate) fn classify_touches(
                 // no tap (`long_fired`), nor a look: the hold is the gesture.
                 if !f.looking && !f.long_fired && f.age >= tap_secs {
                     f.long_fired = true;
-                    vm.tap(f.pos, MouseButton::Right);
+                    // A chat long-press is a copy, not a context menu: the message band under
+                    // the touchdown point goes to the pasteboard (with its own chat-frame
+                    // receipt from `CopyToClipboard`), and the right click the hold would
+                    // otherwise fire on the world stays silent. The touchdown point, not the
+                    // thumb's drift: the message is the one the finger came down on.
+                    if !copy_chat_message_at(
+                        &mut glass.clipboard,
+                        glass.script.as_deref(),
+                        win_h,
+                        wl_display,
+                        f.start,
+                    ) {
+                        vm.tap(f.pos, MouseButton::Right);
+                    }
                 }
                 if !f.long_fired {
                     look.delta += (f.pos - f.last) * cfg.look_scale;
@@ -860,6 +890,31 @@ fn wheel_hit_at(script: Option<&benilla_ui::script::UiScript>, win_h: f32, pos: 
     };
     let s = crate::ui_host::script::seam_scale(win_h);
     script.wheel_hit(pos.x / s, (win_h - pos.y) / s)
+}
+
+/// The chat message under `start` (logical px, y-down, the touchdown point) onto the pasteboard,
+/// `true` when a message band was there to copy. Same coordinate conversion as
+/// [`wheel_hit_at`] — window px through the seam scale into root units, y flipped. The pasteboard
+/// writes back `CopyToClipboard`'s chat receipt, so the thumb's work shows; a hand on the world
+/// copies nothing and fires nothing.
+fn copy_chat_message_at(
+    clipboard: &mut crate::ui_host::textinput::HostClipboard,
+    script: Option<&benilla_ui::script::UiScript>,
+    win_h: f32,
+    wl_display: Option<*mut std::ffi::c_void>,
+    start: Vec2,
+) -> bool {
+    let Some(script) = script else {
+        return false;
+    };
+    let s = crate::ui_host::script::seam_scale(win_h);
+    let Some(text) = script.chat_message_at(start.x / s, (win_h - start.y) / s) else {
+        return false;
+    };
+    // The band's text is the line as printed, markup and all: the same strip `CopyToClipboard`
+    // runs, so a pasted message is what the chat shows, never the codes it was built with.
+    clipboard.write(wl_display, &benilla_ui::script::clean_markup(&text));
+    true
 }
 
 /// A gesture's time budget at this frame's rate: the env's reading at 60 Hz, floored at `frames`

@@ -121,6 +121,10 @@ pub enum HostAsk {
     /// A verb's copy of a text through the profanity masker (`0x509a50`), which tests
     /// `profanityFilter` itself: `Masked`, the text as it leaves it.
     MaskProfanity(String),
+    /// `CopyToClipboard(text)`'s markup-free text, for the host's OS pasteboard: the engine has
+    /// no clipboard of its own, and the app's `HostClipboard` is the one surface every backend
+    /// (arboard, smithay, the Android JNI shim) hangs off.
+    CopyToClipboard(String),
 }
 
 /// Where the walk's cursor fell for the Minimap's track update.

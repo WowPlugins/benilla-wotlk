@@ -33,6 +33,7 @@ mod language;
 mod layout_gate;
 mod lua_library_casts;
 mod measure;
+mod message_hit;
 mod minimap;
 mod model_clock;
 mod modelframe;
