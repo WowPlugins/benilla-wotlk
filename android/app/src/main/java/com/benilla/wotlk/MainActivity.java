@@ -1,5 +1,6 @@
 package com.benilla.wotlk;
 
+import android.content.Intent;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -48,6 +49,8 @@ public class MainActivity extends GameActivity {
     private static native void nativePadKey(int keyCode, int action);
     /** One axis of one pad motion event, in Android's own units. */
     private static native void nativePadAxis(int axis, float value);
+    /** The IME's editor action ({@code EditorInfo.IME_ACTION_*}); the send key's press. */
+    private static native void nativeImeAction(int action);
 
     /** Let go of everything: centred sticks, triggers up, every held button released. */
     private static native void nativePadReset();
@@ -80,6 +83,22 @@ public class MainActivity extends GameActivity {
             return true;
         }
         return super.dispatchKeyEvent(event);
+    }
+
+    /**
+     * The IME's action key (the keyboard's 发送 / 完成 button), forwarded to the game and then
+     * passed on to the stock plumbing unchanged.
+     *
+     * <p>The action key never reaches the game through winit: the action rides
+     * {@code InputEvent.TextAction} on the native side, which winit's Android backend drops, so
+     * a chat line the player had typed sat in the box however many times send was pressed. This
+     * override is the one hook the client owns on that path; the Rust side turns the action into
+     * the Enter press the game's text surfaces read.
+     */
+    @Override
+    public void onEditorAction(int action) {
+        nativeImeAction(action);
+        super.onEditorAction(action);
     }
 
     /**
@@ -130,10 +149,30 @@ public class MainActivity extends GameActivity {
      * Without this the last sample would stand for ever and the character would keep walking while
      * the player is somewhere else. (A time-based timeout in the native side cannot do this job: it
      * cannot tell "held still" from "gone silent", and would stop anyone holding the stick.)
+     *
+     * <p>The keep-alive service is the connection's half of the same moment: a frozen process cannot
+     * run the net write thread's 30 s pings, and the server drops a world session that stops
+     * answering. The service runs for exactly the span the client is backgrounded, and is stopped
+     * again in {@code onResume}.
      */
     @Override
     protected void onPause() {
         nativePadReset();
+        // `startForegroundService`, not `startService`: the moment `onPause` runs the app is
+        // already leaving the foreground, where a plain start is an IllegalStateException on
+        // API 26+. The service calls `startForeground` before returning, so the contract holds.
+        startForegroundService(new Intent(this, KeepAliveService.class));
         super.onPause();
+    }
+
+    /**
+     * The keep-alive's whole span is the pause: back in the foreground, the process runs the net
+     * thread itself, so the notice has nothing to stand for. Stopping a service that was never
+     * started is a quiet no-op (the app's first resume).
+     */
+    @Override
+    protected void onResume() {
+        super.onResume();
+        stopService(new Intent(this, KeepAliveService.class));
     }
 }

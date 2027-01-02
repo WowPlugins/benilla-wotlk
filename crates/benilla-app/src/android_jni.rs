@@ -497,6 +497,57 @@ mod imp {
         .flatten()
     }
 
+    /// The battery's charge as a percentage of full, off the same sticky broadcast
+    /// [`battery_watts`] prices: the `level`/`scale` extras every Android build carries.
+    /// `None` when the broadcast will not answer or the extras say nothing usable.
+    pub fn battery_level() -> Option<u8> {
+        with_activity_env(|env, activity| {
+            let action = env.new_string("android.intent.action.BATTERY_CHANGED")?;
+            let filter = env.new_object(
+                "android/content/IntentFilter",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&action)],
+            )?;
+            let intent = env
+                .call_method(
+                    activity,
+                    "registerReceiver",
+                    "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;)Landroid/content/Intent;",
+                    &[JValue::Object(&JObject::null()), JValue::Object(&filter)],
+                )?
+                .l()?;
+            if intent.is_null() {
+                return Ok(None);
+            }
+            let label = env.new_string("level")?;
+            let level = env
+                .call_method(
+                    &intent,
+                    "getIntExtra",
+                    "(Ljava/lang/String;I)I",
+                    &[JValue::Object(&label), JValue::Int(-1)],
+                )?
+                .i()?;
+            let label = env.new_string("scale")?;
+            // The scale is 100 on every build this answers on, read rather than assumed.
+            let scale = env
+                .call_method(
+                    &intent,
+                    "getIntExtra",
+                    "(Ljava/lang/String;I)I",
+                    &[JValue::Object(&label), JValue::Int(0)],
+                )?
+                .i()?;
+            if level < 0 || scale <= 0 {
+                return Ok(None);
+            }
+            // Rounded, then clamped: a driver that answers 105 has no percent worth showing.
+            let pct = ((level * 100 + scale / 2) / scale).clamp(0, 100) as u8;
+            Ok(Some(pct))
+        })
+        .flatten()
+    }
+
     /// The sticky broadcast's `charge_counter` (µAh remaining), sampled each `battery_watts`
     /// call. The drain across two samples prices the draw where the service's own µA is
     /// unavailable.
@@ -571,6 +622,11 @@ mod imp {
 
     /// Always `None` off Android: a desktop box has no battery status broadcast.
     pub fn battery_charging() -> Option<bool> {
+        None
+    }
+
+    /// Always `None` off Android: a desktop box has no battery percent to report.
+    pub fn battery_level() -> Option<u8> {
         None
     }
 

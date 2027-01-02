@@ -212,16 +212,30 @@ impl ScriptSelect<'_, '_> {
 
     /// `TargetNearestInteractable()`: the pad's interaction key. Keeps the selection while it is
     /// still in reach and usable, else takes the nearest unit in front of the character — see
-    /// [`scan::interact_pick`] for why its rules are not the TAB cycler's.
+    /// [`scan::interact_pick`] for why its rules are not the TAB cycler's — and when no unit
+    /// answers, the nearest GameObject the use gate admits, the chest, herb node or ground quest
+    /// item the reference right-clicks (see [`scan::interact_object_pick`]).
     pub(crate) fn target_interactable(&mut self, ui: &mut UiEvents) {
         let engaged = self.commit.engaged();
-        scan::interact_pick(
+        // The unit scan first: a selection the button can act on — the corpse just made, the
+        // NPC the player stood next to — keeps the whole press. The pick answers whether it
+        // found this press an owner.
+        if scan::interact_pick(
             &self.scan,
             self.commit.selection.as_mut(),
             &mut self.commit.seam,
             engaged,
             ui,
-        );
+        ) {
+            return;
+        }
+        // Units gave the press nothing: the object attempt rides in, used by the same path
+        // DeclineQuest's object use rides. The selection is untouched — a game object cannot be
+        // targeted, and the script's own `UnitExists` answers false on the object path, exactly
+        // as the reference's mouse on a chest leaves the target alone.
+        if let Some(guid) = scan::interact_object_pick(&self.scan) {
+            self.interact_object(guid, ui);
+        }
     }
 
     /// `TargetDirectionEnemy` / `TargetDirectionFriend` (`0x5252d0`, callback `0x518f40`).

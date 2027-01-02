@@ -67,8 +67,8 @@ const PILL_Z: u64 = u64::MAX - 10;
 /// The pill's unfloated height, logical px, at scale 1.0; the width fits the gauge, the readout
 /// and a two-character layer's name in one row.
 const PILL_H: f32 = 34.0;
-/// The pill's unfloated width, logical px, at scale 1.0 — room for `▮▮▮ 61 fps | ▭ 1.2 W | • L2层`.
-const PILL_W: f32 = 246.0;
+/// The pill's unfloated width, logical px, at scale 1.0 — room for `▮▮▮ 61 fps | ▭ 61% 1.2W | • L2层`.
+const PILL_W: f32 = 252.0;
 /// The pill's inset from the top-left corner at scale 1.0 — the corner the right thumb never
 /// steers through and the overlay column doesn't own.
 const MARGIN: f32 = 14.0;
@@ -97,12 +97,14 @@ const CHARGE: [f32; 4] = [0.50, 0.86, 0.45, 0.95];
 
 /// The monitor's rolling numbers. A `None` watts is "the device does not say", not zero; on a
 /// charger it says `charging` instead, because the current a plugged-in phone reports is the
-/// charge going in and pricing it would show the charger's watts.
+/// charge going in and pricing it would show the charger's watts. The level is the one reading
+/// a phone always has: the sticky battery broadcast's own percent of full.
 #[derive(Resource, Debug)]
 pub(crate) struct HudMonitor {
     fps: f32,
     watts: Option<f32>,
     charging: bool,
+    level: Option<u8>,
     frames: u32,
     window_start: f32,
     started: bool,
@@ -114,6 +116,7 @@ impl Default for HudMonitor {
             fps: 0.0,
             watts: None,
             charging: false,
+            level: None,
             frames: 0,
             window_start: 0.0,
             started: false,
@@ -147,23 +150,27 @@ fn gauge(fps: f32) -> (usize, [f32; 4]) {
     }
 }
 
-/// What the battery block says: the draw in watts, the word for a charger (whose current is the
-/// charge going in, not a draw), or nothing at all when the device reports neither — a pill with
-/// no reading makes no claim rather than inventing one.
+/// What the battery block says: the charge percent when the device reports a level (the one
+/// reading every phone has), the draw in watts beside it when the driver prices one, the word
+/// for a charger whose level it hides, or nothing at all when the device reports neither — a
+/// pill with no reading makes no claim rather than inventing one. On a charger the level stands
+/// alone: the cell's green fill is the charger's word, and the draw is the charge going in.
 fn battery_text(hud: &HudMonitor) -> Option<String> {
-    match (hud.watts, hud.charging) {
-        (Some(w), _) => Some(format!("{w:.1} W")),
-        (None, true) => Some("充电中".to_string()),
-        (None, false) => None,
+    match (hud.level, hud.watts, hud.charging) {
+        (Some(pct), Some(w), false) => Some(format!("{pct}% {w:.1}W")),
+        (Some(pct), _, _) => Some(format!("{pct}%")),
+        (None, Some(w), _) => Some(format!("{w:.1} W")),
+        (None, None, true) => Some("充电中".to_string()),
+        (None, None, false) => None,
     }
 }
 
-/// The battery cell's colour: the charger's green, a white cell with a draw to report, and a dim
-/// grey one for a device that says nothing (a desktop box, a phone whose driver is closed).
+/// The battery cell's colour: the charger's green, a white cell with a reading to report, and a
+/// dim grey one for a device that says nothing (a desktop box, a phone whose driver is closed).
 fn battery_colour(hud: &HudMonitor) -> [f32; 4] {
     if hud.charging {
         CHARGE
-    } else if hud.watts.is_some() {
+    } else if hud.level.is_some() || hud.watts.is_some() {
         [0.90, 0.90, 0.90, 0.80]
     } else {
         [0.60, 0.60, 0.60, 0.35]
@@ -202,6 +209,7 @@ fn sample(mut hud: ResMut<HudMonitor>, time: Res<Time>, prefs: Res<UiPrefs>) {
                 hud.charging = crate::android_jni::battery_charging().unwrap_or(false);
             }
         }
+        hud.level = battery_level();
     }
 }
 
@@ -222,6 +230,19 @@ fn battery_watts() -> Option<f32> {
     let cur: f64 = cur.trim().parse().ok()?;
     let vol: f64 = vol.trim().parse().ok()?;
     Some(((cur.abs() * vol.abs()) / 1e12) as f32)
+}
+
+/// The battery's charge as a percent of full, from whichever surface the device offers: Android
+/// asks the sticky battery broadcast ([`crate::android_jni::battery_level`], the `level`/`scale`
+/// extras every build carries) and falls back to the sysfs `capacity` node for the devices that
+/// still expose it. Unreadable is `None` — the pill then says what it can, or nothing.
+fn battery_level() -> Option<u8> {
+    #[cfg(target_os = "android")]
+    if let Some(pct) = crate::android_jni::battery_level() {
+        return Some(pct);
+    }
+    let cap = std::fs::read_to_string("/sys/class/power_supply/battery/capacity").ok()?;
+    cap.trim().parse::<u8>().ok().filter(|&pct| pct <= 100)
 }
 
 /// The pill's paint: a hairline-trimmed body, a frame-rate gauge, the count, the battery's cell
@@ -328,7 +349,7 @@ fn paint(
     if layer.is_some() {
         quads.overlays.push(UiQuad {
             rect: Rect::from_center_size(
-                Vec2::new(pill.min.x + 180.0 * s, pill.center().y),
+                Vec2::new(pill.min.x + 186.0 * s, pill.center().y),
                 Vec2::splat(5.0 * s),
             ),
             z_key: PILL_Z + 1,
@@ -339,7 +360,7 @@ fn paint(
     }
 
     // The two rules that cut the row into its three blocks.
-    for x in [74.0, 170.0] {
+    for x in [74.0, 178.0] {
         quads.overlays.push(quad(
             Rect::new(
                 pill.min.x + x * s,
@@ -406,10 +427,10 @@ fn paint(
         segment(&mut quads, &format!("{:.0}", hud.fps), 24.0, 74.0, 16.0, TEXT);
         if let Some(watts) = battery_text(&hud) {
             let color = if hud.charging { CHARGE } else { TEXT };
-            segment(&mut quads, &watts, 102.0, 168.0, 16.0, color);
+            segment(&mut quads, &watts, 102.0, 174.0, 16.0, color);
         }
         if let Some(layer) = layer {
-            segment(&mut quads, layer, 186.0, 240.0, 16.0, TEXT);
+            segment(&mut quads, layer, 192.0, 244.0, 16.0, TEXT);
         }
     }
 }
@@ -459,8 +480,9 @@ mod tests {
         assert!(!hit(Vec2::new(win.x * 0.5, win.y * 0.5), win, &p));
     }
 
-    /// The battery block: the draw when the driver reports one, the word for a charger (whose
-    /// current is the charge going in, not a draw), and nothing at all when the device is silent.
+    /// The battery block: the charge percent when the device reports a level (with the draw
+    /// beside it when the driver prices one), the word for a charger whose level it hides, and
+    /// nothing at all when the device is silent.
     #[test]
     fn the_battery_block_says_what_the_device_reports() {
         let mut hud = HudMonitor {
@@ -468,17 +490,27 @@ mod tests {
             watts: Some(1.23),
             ..default()
         };
-        assert_eq!(battery_text(&hud).as_deref(), Some("1.2 W"));
+        // A level and a draw: the percent leads, the watts ride beside it.
+        hud.level = Some(61);
+        assert_eq!(battery_text(&hud).as_deref(), Some("61% 1.2W"));
         assert_eq!(battery_colour(&hud), [0.90, 0.90, 0.90, 0.80]);
-        // A charger has no draw to price, and the pill says so rather than showing the charger's.
+        // A charger has no draw to price, and the green cell is the charger's word.
         hud.watts = None;
         hud.charging = true;
-        assert_eq!(battery_text(&hud).as_deref(), Some("充电中"));
+        assert_eq!(battery_text(&hud).as_deref(), Some("61%"));
         assert_eq!(battery_colour(&hud), CHARGE);
-        // Nothing reported (a desktop box, a phone whose driver is closed): no claim, dim cell.
+        // No level (a device the broadcast is silent on): the draw alone.
+        hud.level = None;
         hud.charging = false;
+        hud.watts = Some(1.23);
+        assert_eq!(battery_text(&hud).as_deref(), Some("1.2 W"));
+        // Nothing reported (a desktop box, a phone whose driver is closed): no claim, dim cell.
+        hud.watts = None;
         assert_eq!(battery_text(&hud), None);
         assert_eq!(battery_colour(&hud), [0.60, 0.60, 0.60, 0.35]);
+        // The word for a charger with no level either.
+        hud.charging = true;
+        assert_eq!(battery_text(&hud).as_deref(), Some("充电中"));
     }
 
     /// The gauge's bands: three segments at sixty, two while a rate holds, one in a slideshow —

@@ -151,7 +151,7 @@ impl Plugin for PadPlugin {
             // a unit: after the touch arbiter, which fills the same frame state, and the press
             // band's first step; ahead of the pass that spends what this wrote
             // ([`crate::synth::apply`]).
-            (reload_profile, poll_pad)
+            (reload_profile, ring_exit, poll_pad)
                 .chain()
                 .in_set(crate::ui_host::script::UiPress)
                 .after(crate::touch::classify_touches)
@@ -996,6 +996,10 @@ pub(crate) struct PadMapper {
     /// — and both sets end in the same [`key_edge`] calls.
     stick_keys: Vec<KeyCode>,
     radial: Option<Radial>,
+    /// The touch layer's pick of the wheel ([`Self::radial_touch_pick`]): the wedge index to run
+    /// when the next poll comes around, `None` when nothing is owed. Spent where the command
+    /// layer lives, so a touch pick runs the same path a stick pick does.
+    touch_pick: Option<usize>,
     /// The buttons an add-on owns this frame (`Benilla.gp.consume`): their presses resolve to
     /// nothing, and a hold already running is let go as the add-on takes them.
     consumed: std::collections::HashSet<GamepadButton>,
@@ -1046,6 +1050,31 @@ impl PadMapper {
         self.radial = None;
     }
 
+    /// The touch layer aims the ring: `dir` is the finger's offset from the wheel's centre in the
+    /// pad's own y-up convention, and the highlight follows it with the stick aim's hysteresis.
+    /// A thumb resting near a wedge boundary holds the highlight still, as on the stick.
+    pub(crate) fn radial_touch_aim(&mut self, dir: Vec2) {
+        if let Some(radial) = self.radial.as_mut() {
+            radial.selected = Some(radial_aim(dir, RADIAL_ITEMS.len(), radial.selected));
+            radial.moved = true;
+        }
+    }
+
+    /// The touch layer's tap on the wheel: the wedge the finger last aimed at is picked, spent by
+    /// the next [`Self::poll`] where the command layer lives. A finger that never aimed (a tap on
+    /// the hub) closes the wheel without a command, as a pick of nothing.
+    pub(crate) fn radial_touch_pick(&mut self) {
+        if let Some(radial) = self.radial.take() {
+            self.touch_pick = radial.selected;
+        }
+    }
+
+    /// The touch layer's lift outside the wheel: the finger's own exit, exactly [`Self::
+    /// cancel_radial`].
+    pub(crate) fn radial_touch_cancel(&mut self) {
+        self.cancel_radial();
+    }
+
     /// Advance one frame. `dt` is the frame time in seconds.
     fn poll(&mut self, sample: &PadSample, profile: &PadProfile, dt: f32) -> PadFrame {
         // A trigger's press is its travel: a pad that reports the trigger on an axis alone — the
@@ -1084,6 +1113,12 @@ impl PadMapper {
 
         // The ring owns the sticks and the buttons while it is up; movement keeps working under it,
         // so a player can walk the ring.
+        // The touch layer's pick spends here, before the wheel's own frame: it closed the ring by
+        // taking it, and its command runs in this frame's taps, exactly a stick pick's.
+        if let Some(i) = self.touch_pick.take() {
+            out.taps
+                .push(Target::Command(RADIAL_ITEMS[i].1.to_string()));
+        }
         if self.radial.is_some() {
             self.step_radial(left, sample, profile, dt, &mut out);
             return out;
@@ -1335,6 +1370,15 @@ impl PadMapper {
                 .push(Target::Command(RADIAL_ITEMS[i].1.to_string()));
         }
     }
+}
+
+/// Which logical key exits the ring: the desktop's Escape, and — its Android stand-in — the
+/// phone's back key, which winit maps to `BrowserBack` with no physical key code.
+fn is_ring_exit(key: &Key) -> bool {
+    matches!(
+        key,
+        Key::Escape | Key::BrowserBack
+    )
 }
 
 /// Which of `n` equal wedges a direction points into, wedge 0 centred on straight up, clockwise.
@@ -1641,6 +1685,35 @@ fn pad_edges(prev: &GamepadView, view: &GamepadView) -> Vec<(&'static str, Vec<S
     out
 }
 
+/// The ring's keyboard exits: the desktop's Escape, and — its Android stand-in — the phone's
+/// back key, whose press arrives as a key event with no physical key code and the logical key
+/// `BrowserBack` (winit's Android mapping). One system of their own, ahead of [`poll_pad`]:
+/// a message's reader and writer cannot share one system, and the poll already writes the key
+/// edges its `key` rows ask for.
+///
+/// Nothing else consumes a back press, so cancelling the wheel is the whole of what it does
+/// here; on the desktop the ESC ladder runs its own course on the same press, as it always did.
+fn ring_exit(
+    mapper: Option<ResMut<PadMapper>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut key_back: MessageReader<KeyboardInput>,
+) {
+    let Some(mut mapper) = mapper else {
+        return;
+    };
+    // The wheel owns the screen only while it stands; the read below spends its cursor either
+    // way, so an early return would strand the first frames' presses unread — read, then gate.
+    let back = key_back
+        .read()
+        .any(|ev| ev.state == ButtonState::Pressed && is_ring_exit(&ev.logical_key));
+    if mapper.radial_state().is_none() {
+        return;
+    }
+    if keys.just_pressed(KeyCode::Escape) || back {
+        mapper.cancel_radial();
+    }
+}
+
 /// Publish this frame's pad input: the command layer's holds and taps, the keyboard edges a
 /// `key` row asks for, and the mouse clicks a `mouse` row or the pad's own pointer asks for.
 #[allow(clippy::too_many_arguments)]
@@ -1734,13 +1807,8 @@ fn poll_pad(
         ui.outgoing = Some(snapshot_pad(&profile, &mapper, Some(&sample), &mut ui));
         return;
     }
-    // The keyboard's Escape drops the ring. The pad's own exits are the east button and the ring's
-    // own button pressed again, and neither is where a hand at a keyboard goes; the escape is
-    // read here, not in `PadMapper`, because the ring is the pad's state and the keyboard is not —
-    // one comparison, and the ring stays the pad's to own.
-    if keys.just_pressed(KeyCode::Escape) {
-        mapper.cancel_radial();
-    }
+    // The ring's keyboard exits live in [`ring_exit`], a system of their own: a message's reader
+    // and writer cannot share one system, and the poll already writes the key edges.
     let frame = mapper.poll(&sample, &profile, time.delta_secs());
     if frame.smart {
         ui.smart = true;
@@ -1875,9 +1943,12 @@ pub(crate) fn publish_pad(world: &mut World) {
 /// reputation/at-war question and says nothing about health, so a freshly killed mob was sent to
 /// `AttackTarget` and the body could never be looted with this button.
 ///
-/// A game object (a chest, a herb node) is the one thing no scan reaches for — the reference picks
-/// those with the mouse — so a chest with nothing else around still needs the pointer
-/// (`mouse <button> right`); one the player has already selected is used by the first branch.
+/// A game object (a chest, a herb node) is the thing the unit scan cannot select — the reference
+/// picks those with the mouse — so after the unit scan answers nothing, the smart key's second
+/// pick is the nearest GameObject the use gate admits, used by the same path DeclineQuest's
+/// object use rides ([`crate::target::scan::interact_object_pick`]); an object cannot hold the
+/// selection, so the script's own `UnitExists` answers false on the object path and the use has
+/// already happened inside the scan call.
 const SMART_ACTION: &str = "\
 TargetNearestInteractable()
 if UnitExists(\"target\") then

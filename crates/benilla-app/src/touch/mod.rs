@@ -35,6 +35,7 @@
 //! | [`Role::Overlay`] | touchdown inside an overlay button's circle ([`overlay::hit`]) or on the HUD pill ([`crate::android_hud::hit`]) | nothing while held; a tap on lift publishes [`overlay::OverlayTap`], a past-tap-budget move drags the control |
 //! | [`Role::Ui`] | touchdown over a mouse-enabled UI frame | the virtual mouse's click and drag ([`vmouse`]); [`TouchPointer`] → the UI pointer (the hover feed) |
 //! | [`Role::Look`] | anything else | [`TouchLook`] → camera yaw/pitch, and the world's taps, double taps and holds (the virtual mouse's). One finger turns the body (right-click's job); two or more orbit the camera only (left-click's — `TouchLook::finger_count` is how `player::camera` tells them apart) |
+//! | [`Role::Radial`] | the pad's ring ([`crate::pad`]'s `radial`) is up | the wheel's pick: the finger's offset from the ring's centre aims the highlight, the lift decides — a lift inside the wheel picks the wedge it last aimed at, one outside cancels |
 //!
 //! # The gestures, as the reference touch port has them
 //!
@@ -93,6 +94,9 @@ pub(crate) enum Role {
     Settings,
     /// Driving the UI pointer (this finger came down over a mouse-enabled frame).
     Ui,
+    /// The pad's ring is up: this finger steers and picks the wheel (see [`crate::pad`]'s
+    /// `radial`). The wash dims the world, so every finger belongs to the wheel while it stands.
+    Radial,
     /// Free-swipe camera look, and — if it barely moves before lifting — a world tap.
     Look,
 }
@@ -134,14 +138,11 @@ pub(crate) struct Finger {
     /// jumps under the thumb. `None` when the finger claimed nothing draggable.
     pub drag: Option<(DragTarget, Vec2)>,
     /// This interface finger came down on a pane that answers the wheel, so its drag is a
-    /// **scroll** and not a click: the finger's vertical travel is spent on `OnMouseWheel` notches
-    /// ([`SCROLL_PX_PER_NOTCH`]) instead of pressing the left button. Decided once, at touchdown,
-    /// from the wheel's own hit test — a drag that starts on a button and slides over a list stays
-    /// a drag.
+    /// **scroll** and not a click: the finger's vertical travel is paid out as fractional wheel
+    /// notches ([`SCROLL_PX_PER_NOTCH`]) instead of pressing the left button. Decided once, at
+    /// touchdown, from the wheel's own hit test — a drag that starts on a button and slides over
+    /// a list stays a drag.
     pub scroll: bool,
-    /// The travel not yet paid out as notches, px. Signed the way the screen's y runs (down is
-    /// positive), so an upward drag scrolls the pane down, as a thumb on glass expects.
-    pub scroll_px: f32,
 }
 
 /// Which floating control an [`Role::Overlay`] finger came down on — the drag's write target.
@@ -365,6 +366,9 @@ impl Plugin for TouchPlugin {
 pub(crate) struct PanelHands<'w> {
     pub(crate) settings: Option<ResMut<'w, crate::android_settings::AndroidSettings>>,
     pub(crate) pad_pointer: Option<ResMut<'w, crate::pad::PadPointer>>,
+    /// The pad's mapper, for the ring: the arbiter claims a finger for it and its state machine
+    /// spends the pick. An `Option` like the rest — not every test app builds the pad.
+    pub(crate) radial: Option<ResMut<'w, crate::pad::PadMapper>>,
 }
 
 /// The arbiter. Runs once per frame, before anything reads touch state.
@@ -396,8 +400,9 @@ pub(crate) fn classify_touches(
     // reach of the first is the world's right click — the double tap's interact/attack.
     mut last_tap: Local<Option<(Vec2, f64)>>,
     // An `Option` because the settings plugin is not in every test app's build, the same shape
-    // the input pass's loading-cover read takes. `ResMut`: the panel's drag scroll writes it, and
-    // the pad's pointer is moved by a finger while it is up.
+    // the input pass's loading-cover read takes. `ResMut`: the panel's drag scroll writes it,
+    // the pad's pointer is moved by a finger while it is up, and the ring's finger steers the
+    // pad's wheel.
     mut hands: PanelHands,
 ) {
     // Reset the per-frame outputs. The *fingers* persist; their published effects do not.
@@ -445,6 +450,12 @@ pub(crate) fn classify_touches(
             // [`crate::android_settings`]'s module doc. The claim is re-derived on release from
             // the stored position, so the panel's buttons may move under a held finger freely.
             Role::Settings
+        } else if hands.radial.as_deref().is_some_and(|m| m.radial_state().is_some()) {
+            // The pad's ring owns the glass while it is up — the wash dims the world and the
+            // wheel's own exits are the lift's, so every finger belongs to the wheel. Before the
+            // stick and the UI hit-test for the same modal reason the settings panel claims
+            // first: a wheel half covering the stick's corner must still aim from there.
+            Role::Radial
         } else if let Some(tap) = overlay::hit(pos, Vec2::new(win_w, win_h), &prefs) {
             // A button claims its finger before the FrameXML hit-test — see the module doc on
             // the mirror-image ordering. Which button the tap lands on is re-derived from the
@@ -489,7 +500,6 @@ pub(crate) fn classify_touches(
             long_fired: false,
             drag,
             scroll: role == Role::Ui && wheel_hit_at(script.as_deref(), win_h, pos),
-            scroll_px: 0.0,
         });
     }
 
@@ -589,6 +599,23 @@ pub(crate) fn classify_touches(
                     look.finger_count += 1;
                 }
             }
+            Role::Radial => {
+                // The wheel's aim: the finger's offset from the ring's centre, flipped into the
+                // pad's y-up convention, is the direction the highlight follows — the same
+                // hysteresis the stick's aim rides, so a thumb resting near a wedge boundary
+                // holds the highlight still. The wheel's geometry is the paint's own
+                // ([`crate::ui_radial::ring_geometry`]), so a finger and a wheel never disagree
+                // about where an entry sits. Inside the hub the finger aims nothing: a thumb
+                // resting at the middle is reading, not steering.
+                if let Some(mapper) = hands.radial.as_deref_mut() {
+                    let (centre, radius) = crate::ui_radial::ring_geometry(Vec2::new(win_w, win_h));
+                    let from_centre = f.pos - centre;
+                    if from_centre.length() <= radius && from_centre.length() > radius * 0.25 {
+                        let dir = Vec2::new(from_centre.x, -from_centre.y);
+                        mapper.radial_touch_aim(dir);
+                    }
+                }
+            }
             Role::Settings => {
                 // The panel's column scrolls with the drag: the finger's y delta moves the
                 // content, clamped to the panel's surplus ([`crate::android_settings::max_scroll`]
@@ -628,16 +655,17 @@ pub(crate) fn classify_touches(
                     vm.aim(f.pos);
                 }
                 if f.scroll {
-                    // A finger on a pane that answers the wheel scrolls it: the travel is paid out
-                    // in notches, one per [`SCROLL_PX_PER_NOTCH`], and nothing is pressed — a
-                    // press here would drag whatever the finger landed on (a list row, a slider)
-                    // out from under itself. The wheel op carries the finger's point, so the pane
-                    // under the pointer is the one that scrolls.
-                    f.scroll_px += f.pos.y - f.last.y;
-                    while f.scroll_px.abs() >= SCROLL_PX_PER_NOTCH {
-                        let step = SCROLL_PX_PER_NOTCH * f.scroll_px.signum();
-                        f.scroll_px -= step;
-                        vm.scroll(f.pos, step.signum());
+                    // A finger on a pane that answers the wheel scrolls it: each frame's travel
+                    // is paid out as a *fraction* of a notch — the UI's notch accumulator
+                    // ([`crate::host::bindings::WheelNotches`]) carries the fraction between
+                    // frames — so the pane advances in even proportion to the finger instead of
+                    // sitting still for frames and jumping whole notches. One op per frame, so a
+                    // fast flick never queues a backlog that keeps scrolling after the finger
+                    // has stopped. Nothing is pressed — a press here would drag whatever the
+                    // finger landed on out from under itself.
+                    let lines = (f.pos.y - f.last.y) / SCROLL_PX_PER_NOTCH;
+                    if lines != 0.0 {
+                        vm.scroll(f.pos, lines);
                     }
                     continue;
                 }
@@ -752,6 +780,21 @@ pub(crate) fn classify_touches(
                         }
                     }
                 }
+                Role::Radial => {
+                    // The lift decides: a finger that ends inside the wheel picks the wedge it
+                    // last aimed at (a bare tap aims on its touchdown frame, so a tap is a pick);
+                    // one that ends outside cancels the ring, the finger's own ESC. Whatever the
+                    // pad's stick was doing, the wheel is closed by the same hand that steered it.
+                    if let Some(mapper) = hands.radial.as_deref_mut() {
+                        let (centre, radius) =
+                            crate::ui_radial::ring_geometry(Vec2::new(win_w, win_h));
+                        if (f.pos - centre).length() <= radius {
+                            mapper.radial_touch_pick();
+                        } else {
+                            mapper.radial_touch_cancel();
+                        }
+                    }
+                }
                 Role::Joystick => {
                     anchor.centre = None;
                 }
@@ -768,11 +811,11 @@ const DOUBLE_TAP_SECS: f64 = 0.3;
 /// And within this distance of the first tap's point (`inilla-core`'s 40 pt reach).
 const DOUBLE_TAP_PX: f32 = 40.0;
 
-/// How far a finger travels over a scroll pane before it pays out one wheel notch. Stock
-/// `ScrollFrameTemplate_OnMouseWheel` moves half a pane per notch and the faux lists move a row, so
-/// this is the finger's price for either: a drag across half a phone's height scrolls a pane's
-/// worth, which is what a thumb expects and what the wheel's own handlers can express.
-const SCROLL_PX_PER_NOTCH: f32 = 48.0;
+/// How much finger travel pays out one wheel notch. Stock `ScrollFrameTemplate_OnMouseWheel`
+/// moves half a pane per notch and the faux lists move a row, so this is the finger's price for
+/// either — a thumb's worth of travel a pane's movement, halved from the first reading of 48 so a
+/// slow drag pays out twice as often and never sits still between jumps.
+const SCROLL_PX_PER_NOTCH: f32 = 24.0;
 
 /// A small mouse-enabled frame's ceiling, as its share of the window's area: at or under it the
 /// touch arbiter ranks the hit over the movement stick. An action button lands far under

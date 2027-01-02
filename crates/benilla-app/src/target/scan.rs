@@ -939,9 +939,9 @@ pub(super) fn interact_pick(
     seam: &mut crate::units::creature_anim::AttackSeam,
     engaged: bool,
     sink: &mut dyn crate::windows::action::signals::SignalSink,
-) {
+) -> bool {
     let Ok((self_entity, self_tf, self_store, self_guid)) = scan.self_q.single() else {
-        return;
+        return false;
     };
     let me = self_guid.map(|g| g.0);
     let origin = self_tf.translation;
@@ -986,13 +986,13 @@ pub(super) fn interact_pick(
         if let Ok((entity, net, guid_c, tf, store)) = scan.units.get(current) {
             if entity != self_entity && matches!(net.kind, EntityKind::Unit | EntityKind::Player) {
                 if is_corpse(store) {
-                    return;
+                    return true;
                 }
                 if rank_of(guid_c.0, store)
                     .and_then(|rank| interact_cost(origin, ahead, tf.translation, rank))
                     .is_some()
                 {
-                    return;
+                    return true;
                 }
             }
         }
@@ -1008,10 +1008,10 @@ pub(super) fn interact_pick(
         cands.push((entity, guid_c.0, tf.translation, rank));
     }
     let Some((entity, guid, rank)) = best_interact(origin, ahead, &cands) else {
-        return;
+        return false;
     };
     if selection.guid == Some(guid) {
-        return;
+        return true;
     }
     let outcome = commit(
         selection,
@@ -1024,7 +1024,7 @@ pub(super) fn interact_pick(
         rank == RANK_ENEMY,
         sink,
     );
-    let _ = outcome;
+    outcome.changed
 }
 
 /// What one candidate costs the interaction key: its distance, times [`BEHIND_COST`] when it
@@ -1070,6 +1070,85 @@ fn best_interact(
         }
     }
     best.map(|(_, entity, guid, rank)| (entity, guid, rank))
+}
+
+/// `GAMEOBJECT_TYPE_CHEST` (3): the chest and, in 3.3.5a, every herb node and mineral vein —
+/// the server's own word for "walk up and gather this".
+const GO_TYPE_CHEST: u32 = 3;
+/// `GAMEOBJECT_TYPE_QUESTGIVER` (2): the ground quest item and the quest-bearing object.
+const GO_TYPE_QUESTGIVER: u32 = 2;
+/// `GAMEOBJECT_BYTES_1`'s state byte 0, active/open: a chest or a node already used.
+const GO_STATE_ACTIVE: u32 = 0;
+/// The same byte's 2, active-alt: the state a chest drops to once its loot is gone.
+const GO_STATE_ACTIVE_ALT: u32 = 2;
+
+/// Whether a GameObject's own bytes say "already used": a chest or a quest giver whose state
+/// byte is active (0) or active-alt (2) is the chest the player opened, the node they gathered
+/// — the use is gone even where the object lingers. `None` (the byte never sent, a fresh
+/// spawn's absent field) stays usable, and any other type keeps whatever state it has: a door
+/// reads 0 while shut.
+fn go_already_used(go_type: u32, state: Option<u32>) -> bool {
+    matches!(go_type, GO_TYPE_CHEST | GO_TYPE_QUESTGIVER)
+        && matches!(state, Some(GO_STATE_ACTIVE) | Some(GO_STATE_ACTIVE_ALT))
+}
+
+/// The interaction key's object attempt: the nearest GameObject in front of the character that
+/// the use gate admits — the chest, the herb node, the ground quest item the reference
+/// right-clicks, the one thing no unit scan reaches for. Runs only after [`interact_pick`]
+/// produced nothing: a selection the button can act on keeps the whole press, and an object
+/// never steals it.
+///
+/// The gate is the hover cursor's own ([`go_highlightable`], the same check the reference's
+/// right-click use sits behind), so a trap or a fishing bobber is refused the way the pointer
+/// refuses it, and a creator-only object without its template passes the same way the cursor
+/// passes it — the server, not the button, carries the finer verdicts. The ranking is the unit
+/// pick's ([`best_interact`]): nearest first, behind penalised, [`INTERACT_RANGE`] is the reach
+/// and [`RANK_INTERACT`] the rank, because "walk up and use" is what an object is here too.
+pub(super) fn interact_object_pick(scan: &TargetScan) -> Option<u64> {
+    let Ok((self_entity, self_tf, self_store, _)) = scan.self_q.single() else {
+        return None;
+    };
+    let origin = self_tf.translation;
+    let ahead = {
+        let f = self_tf.forward();
+        Vec2::new(f.x, f.z).normalize_or_zero()
+    };
+    let mut cands: Vec<(Entity, u64, Vec3, u8)> = Vec::new();
+    for (entity, net, guid_c, tf, store) in &scan.units {
+        if entity == self_entity || !matches!(net.kind, EntityKind::GameObject) {
+            continue;
+        }
+        let Some(store) = store else {
+            continue;
+        };
+        let go_type = store.0.gameobject_type_id() as u32;
+        if go_already_used(go_type, store.0.gameobject_state()) {
+            continue;
+        }
+        let creator = store
+            .0
+            .gameobject_created_by()
+            .and_then(|g| scan.index.as_ref().and_then(|i| i.0.get(&g)).copied())
+            .and_then(|e| scan.stores.get(e).ok());
+        let reaction = super::ring::gameobject_reaction(
+            scan.factions.as_deref(),
+            &scan.reputations,
+            super::party_of(scan.group.as_deref()),
+            creator,
+            store.0.gameobject_faction(),
+            self_store,
+        );
+        let overrides = super::cursor_mode::GoOverrides {
+            channel_owned: false,
+            creator_refused: super::cursor_mode::creator_only_refuses(None, store, self_store),
+            trap_open: false,
+        };
+        if !super::cursor_mode::go_highlightable(store, Some(reaction), overrides) {
+            continue;
+        }
+        cands.push((entity, guid_c.0, tf.translation, RANK_INTERACT));
+    }
+    best_interact(origin, ahead, &cands).map(|(_, guid, _)| guid)
 }
 
 /// One press on either side, as every `TargetNearest*` shim shares: score the live world, pool by
@@ -1891,6 +1970,26 @@ mod tests {
         );
         let pick = best_interact(Vec3::ZERO, ahead, &[body, enemy]);
         assert_eq!(pick.map(|(_, guid, _)| guid), Some(0xB0D7));
+    }
+
+    /// The object attempt's state byte: a chest or a quest giver that reads active (0) or
+    /// active-alt (2) is the one the player already opened or gathered, never a candidate; a
+    /// fresh spawn whose byte never arrived, a ready (1) chest, and any other type's state stay
+    /// usable.
+    #[test]
+    fn an_opened_chest_is_not_a_candidate() {
+        use super::{GO_TYPE_CHEST, GO_TYPE_QUESTGIVER, go_already_used};
+        // The chest the player opened.
+        assert!(go_already_used(GO_TYPE_CHEST, Some(0)));
+        // The herb node the player gathered (also a chest in 3.3.5a), dropped to active-alt.
+        assert!(go_already_used(GO_TYPE_CHEST, Some(2)));
+        // The ground quest item the player already picked up.
+        assert!(go_already_used(GO_TYPE_QUESTGIVER, Some(0)));
+        // A ready chest, a gathering node waiting, a spawn whose byte never arrived.
+        assert!(!go_already_used(GO_TYPE_CHEST, Some(1)));
+        assert!(!go_already_used(GO_TYPE_CHEST, None));
+        // A door reads 0 while shut: not a chest, so its state is not the use's word.
+        assert!(!go_already_used(0, Some(0)));
     }
 
     /// Beyond five yards a body is not a candidate at all: picking it would have the button act on

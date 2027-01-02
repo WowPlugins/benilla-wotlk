@@ -352,6 +352,12 @@ fn ring_radius(win: Vec2) -> f32 {
     RING_FRACTION * win.x.min(win.y)
 }
 
+/// The wheel's centre and radius for a window: the touch arbiter's hit test reads the same
+/// numbers this paint draws, so a finger and a wheel never disagree about where an entry sits.
+pub(crate) fn ring_geometry(win: Vec2) -> (Vec2, f32) {
+    (win * 0.5, ring_radius(win))
+}
+
 /// The centre of entry `i` of `n` on a wheel of `radius` about `centre`: clockwise from straight
 /// up, the order [`crate::pad`]'s `radial_index` picks in. Screen y is down, so up is `-y`.
 fn slot_centre(i: usize, n: usize, centre: Vec2, radius: f32) -> Vec2 {

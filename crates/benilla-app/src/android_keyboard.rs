@@ -58,10 +58,18 @@ impl Plugin for AndroidKeyboardPlugin {
         #[cfg(target_os = "android")]
         app.add_message::<bevy::window::Ime>().add_systems(
             Update,
-            ime_commit
-                .in_set(crate::ui_host::script::UiPress)
-                .before(crate::android_settings::take_typed)
-                .before(crate::host::bindings::BindingSet),
+            (
+                ime_commit
+                    .in_set(crate::ui_host::script::UiPress)
+                    .before(crate::android_settings::take_typed)
+                    .before(crate::host::bindings::BindingSet),
+                // The action key (the IME's 发送/完成), the one press the input connection never
+                // commits as text (see [`ime_action_send`]).
+                ime_action_send
+                    .in_set(crate::ui_host::script::UiPress)
+                    .before(crate::android_settings::take_typed)
+                    .before(crate::host::bindings::BindingSet),
+            ),
         );
     }
 }
@@ -126,6 +134,78 @@ fn ime_commit(
 /// edges — never "because a field has focus" (see the module doc on why that scheme lost).
 #[derive(Resource, Default)]
 pub(crate) struct SoftKeyboardVisible(pub(crate) bool);
+
+#[cfg(target_os = "android")]
+mod ime_action {
+    /// The action the activity's editor callback has handed over and the game has not spent
+    /// yet, `-1` when none. One slot, not a queue: the action key is a press, not a stream,
+    /// and a second press before the first is spent means exactly one Enter anyway.
+    static PENDING: std::sync::Mutex<i32> = std::sync::Mutex::new(-1);
+
+    /// `MainActivity.nativeImeAction(int action)`: the IME's editor action (`EditorInfo`'s
+    /// `IME_ACTION_*`), forwarded whole from the activity's `onEditorAction` override.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_benilla_wotlk_MainActivity_nativeImeAction(
+        _env: *mut core::ffi::c_void,
+        _class: *mut core::ffi::c_void,
+        action: i32,
+    ) {
+        if let Ok(mut pending) = PENDING.lock() {
+            *pending = action;
+        }
+    }
+
+    /// The pending action, if any, spent on the read.
+    pub(crate) fn take() -> Option<i32> {
+        let mut pending = PENDING
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *pending >= 0 {
+            Some(std::mem::replace(&mut *pending, -1))
+        } else {
+            None
+        }
+    }
+}
+
+/// The IME's action key — the 发送 (send) / 完成 (done) button at the keyboard's corner — turned
+/// into the Enter press every text surface already reads.
+///
+/// The action key never goes through the input connection as text: the IME calls
+/// `performEditorAction`, GameTextInput hands it to the activity's editor callback, and winit's
+/// Android backend drops it (`InputEvent::TextAction` matches no arm there) — so a chat line the
+/// player had typed sat in the box however many times the send key was pressed. The activity's
+/// `onEditorAction` override forwards the action to [`ime_action`], and this spends it as the
+/// same two key edges a hardware Enter sends. Only the actions a keyboard's action key really
+/// takes are spent (`GO`/`SEARCH`/`SEND`/`NEXT`/`DONE`/`PREVIOUS`); `NONE` and `UNSPECIFIED` are
+/// not presses.
+#[cfg(target_os = "android")]
+fn ime_action_send(
+    mut keys: MessageWriter<bevy::input::keyboard::KeyboardInput>,
+    window: Query<Entity, With<bevy::window::PrimaryWindow>>,
+) {
+    use bevy::input::ButtonState;
+    use bevy::input::keyboard::{Key, KeyCode};
+    let Some(action) = ime_action::take() else {
+        return;
+    };
+    if !(2..=7).contains(&action) {
+        return;
+    }
+    let Some(window) = window.iter().next() else {
+        return;
+    };
+    for state in [ButtonState::Pressed, ButtonState::Released] {
+        keys.write(bevy::input::keyboard::KeyboardInput {
+            key_code: KeyCode::Enter,
+            logical_key: Key::Enter,
+            state,
+            text: None,
+            repeat: false,
+            window,
+        });
+    }
+}
 
 /// A module other than the overlay button asking the keyboard up or down — the settings screen
 /// (its input field is why the screen opened, so it raises the keyboard with itself) requests

@@ -23,6 +23,18 @@
          refuse it, which is not this build's channel. -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
 
+    <!-- The background keep-alive (KeepAliveService): the client's net write thread pings the
+         server every 30 s, and a frozen process cannot run it, so the server drops a world
+         session left in the background for a minute. A foreground service keeps the process out
+         of the cached-app freezer for exactly as long as the activity is paused. `targetSdk` 34
+         requires a declared type; `specialUse` is the catch-all for a game client that has no
+         other FGS category, with the subtype property Play review reads. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- The keep-alive's own notification; without it Android 13+ hides the notice but the
+         service still runs — declared so the player can see the state they are paying for. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
     <!-- A pad is what this build adds; touch stays the input every phone has, so the app installs
          on a phone with none. -->
     <uses-feature
@@ -87,5 +99,16 @@
             android:exported="true"
             android:label="@string/pad_title"
             android:theme="@style/PadTheme" />
+
+        <!-- The background keep-alive: started when the activity pauses, stopped when it resumes
+             (see MainActivity). `exported` is false — nothing outside the app starts it. -->
+        <service
+            android:name="com.benilla.wotlk.KeepAliveService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps the game's server connection alive while the client is in the background" />
+        </service>
     </application>
 </manifest>
